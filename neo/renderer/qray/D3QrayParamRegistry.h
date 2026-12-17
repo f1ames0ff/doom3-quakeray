@@ -50,6 +50,7 @@ struct QrayHostExtras
     std::string audioHrtf = "neutral";
     int32_t audioAcoustics = 1;
     bool audioAcousticsOverride = false;
+    float audioOcclusion = 1.0f;
 
     bool operator==(const QrayHostExtras &) const = default;
 };

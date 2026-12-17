@@ -729,6 +729,7 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         { "qray_audio_hrtf", nullptr, QrayParamGroup::Physics, QrayParamType::String, 0.0f, 0.0f, nullptr, "HRTF profile name (mirrors s_qrayHrtfProfile)", false, false, &FmtAudioHrtf, &ParseAudioHrtf },
         { "qray_audio_acoustics", nullptr, QrayParamGroup::Physics, QrayParamType::Int, 0.0f, 2.0f, "0=off,1=subtle,2=normal", "Ray-probed acoustic EFX mode (mirrors s_qrayAcousticsMode)", false, false, &FmtHostInt<&QrayHostExtras::audioAcoustics>, &ParseHostInt<&QrayHostExtras::audioAcoustics, 0, 2> },
         { "qray_audio_acoustics_override", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Override native Doom 3 EFX zones with procedural acoustics", false, false, &FmtHostBool<&QrayHostExtras::audioAcousticsOverride>, &ParseHostBool<&QrayHostExtras::audioAcousticsOverride> },
+        { "qray_audio_occlusion", nullptr, QrayParamGroup::Physics, QrayParamType::Float, 0.0f, 1.0f, nullptr, "Wall/portal occlusion strength (mirrors s_qrayOcclusion)", false, false, &FmtHostFloat<&QrayHostExtras::audioOcclusion>, &ParseHostFloat<&QrayHostExtras::audioOcclusion, 0, 1000> },
 
         // 12. Debug
         QRAY_FLOAT("qray_no_textures", "rt_no_textures", Debug, noTextures, 0.0, 1.0, false, false, "Gray lighting diagnostic mode (1=flat white albedo without textures)"),

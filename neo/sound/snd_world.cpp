@@ -125,6 +125,10 @@ void idSoundWorldLocal::Init( idRenderWorld *renderWorld ) {
 	slowmoActive		= false;
 	slowmoSpeed			= 0;
 	enviroSuitActive	= false;
+	underwaterActive	= false;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_SetUnderwater( false );
+#endif
 }
 
 /*
@@ -804,7 +808,7 @@ set at maxDistance
 */
 static const int MAX_PORTAL_TRACE_DEPTH = 10;
 
-void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTrace_t *prevStack, const int soundArea, const float dist, const idVec3& soundOrigin, idSoundEmitterLocal *def ) {
+void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTrace_t *prevStack, const int soundArea, const float dist, const idVec3& soundOrigin, idSoundEmitterLocal *def, int blockers ) {
 
 	if ( dist >= def->distance ) {
 		// we can't possibly hear the sound through this chain of portals
@@ -816,6 +820,7 @@ void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTr
 		if ( fullDist < def->distance ) {
 			def->distance = fullDist;
 			def->spatializedOrigin = soundOrigin;
+			def->portalBlockers = blockers;
 		}
 		return;
 	}
@@ -949,7 +954,8 @@ void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTr
 		idVec3 tlen = source - soundOrigin;
 		float tlenLength = tlen.LengthFast();
 
-		ResolveOrigin( stackDepth+1, &newStack, otherArea, dist+tlenLength+occlusionDistance, source, def );
+		ResolveOrigin( stackDepth+1, &newStack, otherArea, dist+tlenLength+occlusionDistance, source, def,
+					   blockers + ( ( re.blockingBits & ( PS_BLOCK_VIEW | PS_BLOCK_AIR ) ) ? 1 : 0 ) );
 	}
 }
 
@@ -1877,9 +1883,11 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 			const int voiceSlot = soundSystemLocal.FindOpenALSourceSlot( chan->openalSource );
 			const float voiceDistM = ( !global ) ? ( spatializedOriginInMeters - listenerPos ).Length() : 0.0f;
 			const bool voiceStereo = ( chan->leadinSample && chan->leadinSample->objectInfo.nChannels == 2 );
+			const float voiceOcclusion = noOcclusion ? 0.0f : sound->qrayOcclusion;
 			const bool qrayEfxApplied = QrayAudio_ApplyVoiceAcoustic(
 				chan->openalSource, voiceSlot, ( global || omni ), voiceStereo,
-				soundSystemLocal.efxloaded, voiceDistM, maxd, enviroSuitActive );
+				soundSystemLocal.efxloaded, voiceDistM, maxd, enviroSuitActive,
+				voiceOcclusion, shader->GetQrayClass() );
 			if ( !qrayEfxApplied && idSoundSystemLocal::useEFXReverb ) {
 				if (enviroSuitActive) {
 					alSourcei(chan->openalSource, AL_DIRECT_FILTER, listenerFilters[0]);
@@ -2296,4 +2304,16 @@ idSoundWorldLocal::SetEnviroSuit
 */
 void idSoundWorldLocal::SetEnviroSuit( bool active ) {
 	enviroSuitActive = active;
+}
+
+/*
+=================
+idSoundWorldLocal::SetUnderwater
+=================
+*/
+void idSoundWorldLocal::SetUnderwater( bool active ) {
+	underwaterActive = active;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_SetUnderwater( active );
+#endif
 }

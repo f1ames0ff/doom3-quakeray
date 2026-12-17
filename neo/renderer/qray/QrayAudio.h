@@ -16,11 +16,15 @@ void QrayAudio_Shutdown(void);
 void QrayAudio_OnMapUnload(void);
 void QrayAudio_ConfigureSource(ALuint source);
 void QrayAudio_DetachSource(ALuint source);
+void QrayAudio_SetUnderwater(bool underwater);
+bool QrayAudio_ShouldComputeOcclusion(bool mapHasNativeEfx);
+float QrayAudio_ComputeOcclusion(const float listenerOriginQu[3], const float sourceOriginQu[3]);
 void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float floatTimeSec);
 void QrayAudio_TickEfxAudioThread(float dtSec);
+// sourceClass matches QrAudioSourceClass: 0=default, 1=heavy_weapon, 2=explosion.
 bool QrayAudio_ApplyVoiceAcoustic(ALuint source, int slotIndex, bool isGlobalOrOmni, bool isStereo,
                                   bool mapHasNativeEfx, float distMeters, float maxDistMeters,
-                                  bool enviroSuit);
+                                  bool enviroSuit, float occlusion, int sourceClass);
 bool QrayAudio_ShouldResetDevice(void);
 void QrayAudio_ClearResetModified(void);
 

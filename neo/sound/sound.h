@@ -108,6 +108,7 @@ public:
 	virtual const soundShaderParms_t *GetParms() const;
 	virtual int				GetNumSounds() const;
 	virtual const char *	GetSound( int index ) const;
+	int						GetQrayClass() const { return qrayClass; }
 
 	virtual bool			CheckShakesAndOgg( void ) const;
 
@@ -126,6 +127,7 @@ private:
 	idStr					desc;						// description
 	bool					errorDuringParse;
 	float					leadinVolume;				// allows light breaking leadin sounds to be much louder than the broken loop
+	int						qrayClass;					// 0=default, 1=heavy weapon, 2=explosion (QuakeRay acoustic class)
 
 	idSoundSample *	leadins[SOUND_MAX_LIST_WAVS];
 	int						numLeadins;
@@ -260,6 +262,7 @@ public:
 	virtual void			SetSlowmo( bool active ) = 0;
 	virtual void			SetSlowmoSpeed( float speed ) = 0;
 	virtual void			SetEnviroSuit( bool active ) = 0;
+	virtual void			SetUnderwater( bool active ) = 0;
 };
 
 

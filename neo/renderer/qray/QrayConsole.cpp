@@ -162,6 +162,10 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
     {
         host.audioAcousticsOverride = c->GetBool();
     }
+    if (const idCVar *c = FindCvar("s_qrayOcclusion"))
+    {
+        host.audioOcclusion = c->GetFloat();
+    }
     return host;
 }
 
@@ -289,6 +293,7 @@ void PushStateToLegacyCvars(const QrayRuntimeBridgeState &state, bool syncUpscal
     SetLegacyCvarQuietString("s_qrayHrtfProfile", state.host.audioHrtf.c_str());
     SetLegacyCvarQuietInt("s_qrayAcousticsMode", state.host.audioAcoustics);
     SetLegacyCvarQuietBool("s_qrayAcousticsOverride", state.host.audioAcousticsOverride);
+    SetLegacyCvarQuietFloat("s_qrayOcclusion", state.host.audioOcclusion);
 
     SetLegacyCvarQuietBool("r_qrayNoTextures", state.settings.noTextures > 0.0f);
     SetLegacyCvarQuietFloat("r_qrayExposureBias", state.settings.exposureBias);
@@ -393,6 +398,10 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
     {
         state.host.audioAcousticsOverride = c->GetBool();
     }
+    else if (std::strcmp(legacyName, "s_qrayOcclusion") == 0)
+    {
+        state.host.audioOcclusion = std::clamp(c->GetFloat(), 0.0f, 1.0f);
+    }
 
     c->ClearModified();
     return true;
@@ -402,7 +411,7 @@ const char *const kLegacyCvarNames[] = {
     "r_qrayNoTextures", "r_qrayExposureBias", "r_qrayTonemap", "r_qrayEmissionBoost",
     "r_qrayTruelight", "r_qrayUpscaler", "r_qrayMinLuminance", "r_qrayLightScale",
     "r_qrayUseMapLights", "r_qrayLegacyFlares", "r_qrayPhysics", "s_qrayAudio",
-    "s_qrayHrtfProfile", "s_qrayAcousticsMode", "s_qrayAcousticsOverride",
+    "s_qrayHrtfProfile", "s_qrayAcousticsMode", "s_qrayAcousticsOverride", "s_qrayOcclusion",
 };
 
 void PrintSingleParamRow(const QrayParamDesc &desc, const idCVar *cvar,

@@ -474,6 +474,8 @@ void idPlayerView::SingleView( idUserInterface *hud, const renderView_t *view ) 
 
 	// place the sound origin for the player
 	gameSoundWorld->PlaceListener( view->vieworg, view->viewaxis, player->entityNumber + 1, gameLocal.slow.time, hud ? hud->State().GetString( "location" ) : "Undefined" );
+	idPhysics_Player *playerPhysics = static_cast<idPhysics_Player *>( player->GetPlayerPhysics() );
+	gameSoundWorld->SetUnderwater( playerPhysics != NULL && playerPhysics->GetWaterLevel() == WATERLEVEL_HEAD );
 
 	// if the objective system is up, don't do normal drawing
 	if ( player->objectiveSystemOpen ) {

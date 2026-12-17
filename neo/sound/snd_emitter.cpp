@@ -31,6 +31,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld.h"
 
 #include "sound/snd_local.h"
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+#include "renderer/qray/QrayAudio.h"
+#endif
 
 /*
 ===================
@@ -374,6 +377,12 @@ void idSoundEmitterLocal::Clear( void ) {
 	distance = 0.0f;
 
 	lastValidPortalArea = -1;
+	portalBlockers = 0;
+	qrayOcclusion = 0.0f;
+	qrayOcclusionListener.Zero();
+	qrayOcclusionSource.Zero();
+	qrayOcclusionTime = -1;
+	qrayOcclusionBlockers = -1;
 
 	playing = false;
 	hasShakes = false;
@@ -540,6 +549,9 @@ void idSoundEmitterLocal::Spatialize( idVec3 listenerPos, int listenerArea, idRe
 	if ( realDistance >= maxDistance ) {
 		// no way to possibly hear it
 		distance = realDistance;
+		portalBlockers = 0;
+		qrayOcclusion = 0.0f;
+		qrayOcclusionTime = -1;
 		return;
 	}
 
@@ -547,34 +559,64 @@ void idSoundEmitterLocal::Spatialize( idVec3 listenerPos, int listenerArea, idRe
 	// work out virtual origin and distance, which may be from a portal instead of the actual origin
 	//
 	distance = maxDistance * METERS_TO_DOOM;
-	if ( listenerArea == -1 ) {		// listener is outside the world
-		return;
-	}
-	if ( rw ) {
-		// we have a valid renderWorld
-		int soundInArea = rw->PointInArea( origin );
-		if ( soundInArea == -1 ) {
-			if ( lastValidPortalArea == -1 ) {		// sound is outside the world
+	portalBlockers = 0;
+	if ( listenerArea != -1 ) {
+		if ( rw ) {
+			// we have a valid renderWorld
+			int soundInArea = rw->PointInArea( origin );
+			if ( soundInArea == -1 ) {
+				if ( lastValidPortalArea != -1 ) {
+					soundInArea = lastValidPortalArea;
+				}
+			}
+			if ( soundInArea == -1 ) {
+				// sound is outside the world
 				distance = realDistance;
 				spatializedOrigin = origin;			// sound is in our area
-				return;
+			} else {
+				lastValidPortalArea = soundInArea;
+				if ( soundInArea == listenerArea ) {
+					distance = realDistance;
+					spatializedOrigin = origin;			// sound is in our area
+				} else {
+					soundWorld->ResolveOrigin( 0, NULL, soundInArea, 0.0f, origin, this, 0 );
+					distance /= METERS_TO_DOOM;
+				}
 			}
-			soundInArea = lastValidPortalArea;
-		}
-		lastValidPortalArea = soundInArea;
-		if ( soundInArea == listenerArea ) {
+		} else {
+			// no portals available
 			distance = realDistance;
 			spatializedOrigin = origin;			// sound is in our area
-			return;
 		}
-
-		soundWorld->ResolveOrigin( 0, NULL, soundInArea, 0.0f, origin, this );
-		distance /= METERS_TO_DOOM;
-	} else {
-		// no portals available
-		distance = realDistance;
-		spatializedOrigin = origin;			// sound is in our area
 	}
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	const int now = soundWorld ? soundWorld->gameMsec : 0;
+	const idVec3 listenerQu = soundWorld ? soundWorld->listenerQU : idVec3( 0.0f, 0.0f, 0.0f );
+	if ( listenerArea == -1 || !QrayAudio_ShouldComputeOcclusion( soundSystemLocal.efxloaded ) ) {
+		qrayOcclusion = 0.0f;
+		qrayOcclusionTime = -1;
+	} else if ( qrayOcclusionTime < 0 || now < qrayOcclusionTime ||
+		   portalBlockers != qrayOcclusionBlockers ||
+		   ( listenerQu - qrayOcclusionListener ).LengthSqr() > 64.0f ||
+		   ( origin - qrayOcclusionSource ).LengthSqr() > 64.0f ||
+		   ( now - qrayOcclusionTime ) > 250 ) {
+		float occlusion = QrayAudio_ComputeOcclusion( listenerQu.ToFloatPtr(), origin.ToFloatPtr() );
+		if ( portalBlockers > 0 ) {
+			float portalOcclusion = 1.0f - expf( -0.85f * (float)portalBlockers );
+			if ( portalOcclusion > occlusion ) {
+				occlusion = portalOcclusion;
+			}
+		}
+		qrayOcclusion = idMath::ClampFloat( 0.0f, 1.0f, occlusion );
+		qrayOcclusionListener = listenerQu;
+		qrayOcclusionSource = origin;
+		qrayOcclusionTime = now;
+		qrayOcclusionBlockers = portalBlockers;
+	}
+#else
+	qrayOcclusion = 0.0f;
+#endif
 }
 
 /*

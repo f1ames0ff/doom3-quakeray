@@ -43,6 +43,7 @@ void idSoundShader::Init( void ) {
 	numEntries = 0;
 	numLeadins = 0;
 	leadinVolume = 0;
+	qrayClass = 0;
 	altSound = NULL;
 }
 
@@ -162,6 +163,8 @@ bool idSoundShader::ParseShader( idLexer &src ) {
 
 	speakerMask = 0;
 	altSound = NULL;
+	qrayClass = 0;
+	bool qrayClassExplicit = false;
 
 	for( i = 0; i < SOUND_MAX_LIST_WAVS; i++ ) {
 		leadins[i] = NULL;
@@ -257,6 +260,23 @@ bool idSoundShader::ParseShader( idLexer &src ) {
 			parms.soundClass = src.ParseInt();
 			if ( parms.soundClass < 0 || parms.soundClass >= SOUND_MAX_CLASSES ) {
 				src.Warning( "SoundClass out of range" );
+				return false;
+			}
+		}
+		// QuakeRay acoustic source class
+		else if ( !token.Icmp( "qrayClass" ) ) {
+			if ( !src.ExpectAnyToken( &token ) ) {
+				return false;
+			}
+			qrayClassExplicit = true;
+			if ( !token.Icmp( "default" ) ) {
+				qrayClass = 0;
+			} else if ( !token.Icmp( "heavy_weapon" ) || !token.Icmp( "heavy" ) ) {
+				qrayClass = 1;
+			} else if ( !token.Icmp( "explosion" ) || !token.Icmp( "explosive" ) ) {
+				qrayClass = 2;
+			} else {
+				src.Warning( "Unknown qrayClass '%s'", token.c_str() );
 				return false;
 			}
 		}
@@ -363,6 +383,28 @@ bool idSoundShader::ParseShader( idLexer &src ) {
 
 	if ( parms.shakes > 0.0f ) {
 		CheckShakesAndOgg();
+	}
+
+	if ( !qrayClassExplicit ) {
+		idStr lowerName( GetName() );
+		lowerName.ToLower();
+		if ( lowerName.Find( "explosion" ) >= 0 ||
+			 lowerName.Find( "explode" ) >= 0 ||
+			 lowerName.Find( "detonat" ) >= 0 ||
+			 lowerName.Find( "blast" ) >= 0 ) {
+			qrayClass = 2;
+		} else if ( lowerName.Find( "chaingun" ) >= 0 ||
+					lowerName.Find( "chain_gun" ) >= 0 ||
+					lowerName.Find( "plasma" ) >= 0 ||
+					lowerName.Find( "rocket" ) >= 0 ||
+					lowerName.Find( "bfg" ) >= 0 ||
+					lowerName.Find( "soulcube" ) >= 0 ||
+					lowerName.Find( "flamethrower" ) >= 0 ||
+					lowerName.Find( "grenade" ) >= 0 ||
+					lowerName.Find( "doublebarrel" ) >= 0 ||
+					lowerName.Find( "double_barrel" ) >= 0 ) {
+			qrayClass = 1;
+		}
 	}
 
 	return true;
