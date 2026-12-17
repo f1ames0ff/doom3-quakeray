@@ -12,6 +12,7 @@
 #include "renderer/qray/QrayConsole.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayFog.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
 
@@ -689,6 +690,7 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayFog_Reset();
     QrayPhysics_OnWorldFreed();
 
     if (activeInst)
@@ -828,6 +830,7 @@ void QrayScene_DestroyGpuResources(void)
 {
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayFog_Reset();
 
     if (QrInstance inst = QrayBackend_GetInstance())
     {

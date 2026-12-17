@@ -1,6 +1,7 @@
 #include "D3Proc.h"
 
 #include "Assets.h"
+#include "D3Fog.h"
 #include "D3ImageDecoder.h"
 #include "D3Material.h"
 #include "D3Model.h"
@@ -1665,6 +1666,172 @@ void AppendLightsFromEntities(const std::vector<MapEntity> &entities, const Edit
     }
 }
 
+bool IsD3FogLightEntity(const MapEntity &ent, const D3MaterialLibrary *matLib)
+{
+    if (ToLowerAscii(ent.Get("classname")) != "light")
+    {
+        return false;
+    }
+    if (ent.Get("start_off") == "1" || ent.Get("cinematic") == "1" ||
+        ent.Get("parallel") == "1")
+    {
+        return false;
+    }
+    const std::string texNorm = NormalizeD3MaterialName(ent.Get("texture"));
+    const D3MaterialDef *matDef = (matLib && !texNorm.empty()) ? matLib->Find(texNorm) : nullptr;
+    return texNorm.rfind("fogs/", 0) == 0 || (matDef && matDef->isFogLight);
+}
+
+void AppendD3SpriteMarkersFromEntities(const std::vector<MapEntity> &entities, EditorScene &scene)
+{
+    scene.spriteMarkers.clear();
+    for (const MapEntity &ent : entities)
+    {
+        const std::string className = ent.Get("classname");
+        const std::string lowerClass = ToLowerAscii(className);
+        std::string spriteModel;
+        if (lowerClass == "func_smoke")
+        {
+            spriteModel = NormalizeEditorAssetPath(ent.Get("smoke"));
+            if (spriteModel.empty())
+            {
+                continue;
+            }
+            spriteModel = ToLowerAscii(spriteModel);
+        }
+        else if (lowerClass == "func_emitter")
+        {
+            spriteModel = NormalizeEditorAssetPath(ent.Get("model"));
+            if (spriteModel.empty() || !EndsWithInsensitive(spriteModel, ".prt"))
+            {
+                continue;
+            }
+            spriteModel = ToLowerAscii(spriteModel);
+        }
+        else
+        {
+            continue;
+        }
+
+        float origin[3]{};
+        if (std::sscanf(ent.Get("origin").c_str(), "%f %f %f", &origin[0], &origin[1],
+                        &origin[2]) != 3)
+        {
+            continue;
+        }
+        float rot[3][3]{};
+        float direction[3] = { 0.0f, 0.0f, 1.0f };
+        if (ParseDoom3RotationOrAngle(ent, rot))
+        {
+            const float lenSq = rot[0][0] * rot[0][0] + rot[0][1] * rot[0][1] +
+                                rot[0][2] * rot[0][2];
+            if (lenSq > 1e-8f && std::isfinite(lenSq))
+            {
+                const float inv = 1.0f / std::sqrt(lenSq);
+                direction[0] = rot[0][0] * inv;
+                direction[1] = rot[0][1] * inv;
+                direction[2] = rot[0][2] * inv;
+            }
+        }
+
+        EditorSpriteMarker marker;
+        marker.className = className.empty() ? lowerClass : className;
+        marker.spriteModel = spriteModel;
+        const std::string targetName = !ent.Get("targetname").empty()
+                                           ? ent.Get("targetname")
+                                           : ent.Get("name");
+        std::string groupTag = lowerClass;
+        if (!targetName.empty())
+        {
+            groupTag += ":" + targetName;
+        }
+        else
+        {
+            const size_t slash = spriteModel.find_last_of('/');
+            groupTag += ":" + (slash == std::string::npos ? spriteModel
+                                                          : spriteModel.substr(slash + 1));
+        }
+        marker.groupTag = groupTag;
+        std::memcpy(marker.origin, origin, sizeof(origin));
+        std::memcpy(marker.direction, direction, sizeof(direction));
+        scene.spriteMarkers.push_back(std::move(marker));
+    }
+
+    std::vector<EditorSpriteMarker> &markers = scene.spriteMarkers;
+    for (size_t i = 0; i < markers.size(); ++i)
+    {
+        float nearest2 = 1e30f;
+        for (size_t j = 0; j < markers.size(); ++j)
+        {
+            if (i == j)
+            {
+                continue;
+            }
+            const float dx = markers[i].origin[0] - markers[j].origin[0];
+            const float dy = markers[i].origin[1] - markers[j].origin[1];
+            const float dz = markers[i].origin[2] - markers[j].origin[2];
+            nearest2 = std::min(nearest2, dx * dx + dy * dy + dz * dz);
+        }
+        const float nearestMeters = std::sqrt(nearest2) / kEditorUnitsPerMeter;
+        markers[i].suggestRadius = std::clamp(0.45f * nearestMeters, 0.3f, 1.5f);
+    }
+}
+
+bool BuildD3FogZoneFromEntity(const MapEntity &ent, const D3MaterialLibrary *matLib,
+                              D3FogZoneMeters &outZone)
+{
+    if (!IsD3FogLightEntity(ent, matLib))
+    {
+        return false;
+    }
+
+    float basePos[3]{};
+    const std::string originStr =
+        (ent.Has("light_origin") && !ent.Get("light_origin").empty()) ? ent.Get("light_origin")
+                                                                     : ent.Get("origin");
+    if (std::sscanf(originStr.c_str(), "%f %f %f", &basePos[0], &basePos[1], &basePos[2]) != 3)
+    {
+        return false;
+    }
+    if (!std::isfinite(basePos[0]) || !std::isfinite(basePos[1]) || !std::isfinite(basePos[2]))
+    {
+        return false;
+    }
+
+    float rot[3][3]{};
+    ParseDoom3RotationOrAngle(ent, rot, true);
+
+    float radius[3] = { 300.0f, 300.0f, 300.0f };
+    const std::string radiusStr = ent.Get("light_radius");
+    if (!radiusStr.empty())
+    {
+        ParseVec3String(radiusStr, radius, 300.0f, 300.0f, 300.0f);
+    }
+    else if (ent.Has("light"))
+    {
+        const float r = std::strtof(ent.Get("light").c_str(), nullptr);
+        radius[0] = radius[1] = radius[2] = (r > 0.0f ? r : 300.0f);
+    }
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!std::isfinite(radius[axis]) || std::fabs(radius[axis]) <= 1e-4f)
+        {
+            radius[axis] = 300.0f;
+        }
+    }
+
+    float tint[3] = { 1.0f, 1.0f, 1.0f };
+    if (ent.Has("_color"))
+    {
+        ParseVec3String(ent.Get("_color"), tint, 1.0f, 1.0f, 1.0f);
+    }
+
+    float boundsMin[3];
+    float boundsMax[3];
+    d3fog::ComputeLightBoxBounds(basePos, rot, radius, boundsMin, boundsMax);
+    return d3fog::BuildFogZoneMeters(boundsMin, boundsMax, tint, 1.0f, outZone);
+}
+
 void PopulateProcGeometryFromVerts(const ProcSurface &surf, std::vector<QrVertex> &outVerts)
 {
     outVerts.resize(surf.verts.size());
@@ -2098,6 +2265,7 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
 
         BakeStaticMapEntities(entities, namedSubmodels, options, sourceName,
                               options.includeInlineSubmodels, &builder, nullptr);
+        AppendD3SpriteMarkersFromEntities(entities, scene);
 
         // Strict Pitfall 3/4 compliance: populate scene.lights ONLY when parseBspLights == true
         if (options.parseBspLights)
@@ -2147,6 +2315,35 @@ bool ExtractD3ProcLightsMemory(const std::vector<uint8_t> &bytes, const std::str
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(options.assets);
     const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
     AppendLightsFromEntities(entities, scene, matLib, outLights);
+    return true;
+}
+
+bool ExtractD3FogZonesMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
+                             const EditorSceneLoadOptions &options,
+                             std::vector<D3FogZoneMeters> &outZones)
+{
+    outZones.clear();
+    if (!IsDoom3ProcMemory(bytes))
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> mapBytes;
+    if (!LoadCompanionMapBytes(sourceName, options, mapBytes))
+    {
+        return true;
+    }
+
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(options.assets);
+    const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+    for (const MapEntity &ent : entities)
+    {
+        D3FogZoneMeters zone;
+        if (BuildD3FogZoneFromEntity(ent, matLib.get(), zone))
+        {
+            outZones.push_back(zone);
+        }
+    }
     return true;
 }
 

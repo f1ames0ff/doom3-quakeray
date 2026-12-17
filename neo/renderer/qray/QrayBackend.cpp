@@ -13,6 +13,7 @@
 #include "renderer/qray/QrayScene.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayFog.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/D3DynamicWinding.h"
@@ -177,7 +178,7 @@ void Cmd_QrayStats_f(const idCmdArgs &)
     const EditorSceneRuntime &rt = QrayScene_GetRuntime();
     uint64_t ignoreFpvLightId = 0ull;
     QrayLights_GetIgnoreFpvShadowLightId(&ignoreFpvLightId);
-    common->Printf("  Scene: staticSurfs=%zu overlays=%zu bakedStatic=%zu lastDynSurfs=%u rigidHits=%u instanced=%u rigidCache=%u fpvSurfs=%u lastFx=%u staticAreaLights=%zu dynAreaLights=%zu authoredLights=%zu lastLights=%u ignoreFpvLight=%llu worldReady=%d tonemap=%s minLum=%.3f skyType=%d\n",
+    common->Printf("  Scene: staticSurfs=%zu overlays=%zu bakedStatic=%zu lastDynSurfs=%u rigidHits=%u instanced=%u rigidCache=%u fpvSurfs=%u lastFx=%u staticAreaLights=%zu dynAreaLights=%zu authoredLights=%zu lastLights=%u fogVolumes=%u ignoreFpvLight=%llu worldReady=%d tonemap=%s minLum=%.3f skyType=%d\n",
                    rt.scene.surfaces.size(), rt.scene.overlaySurfaces.size(),
                    QrayScene_GetBakedStaticEntityCount(),
                    QrayDynamics_GetLastUploadedSurfaces(),
@@ -189,6 +190,7 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                    QrayDynamics_GetEmissiveLights().size(),
                    rt.scene.lights.size() + rt.customLights.size(),
                    QrayLights_GetLastUploadedLights(),
+                   QrayFog_GetLastUploadedFogVolumes(),
                    static_cast<unsigned long long>(ignoreFpvLightId),
                    QrayScene_HasLoadedWorld() ? 1 : 0,
                    QrayScene_GetTonemapName(), QrayScene_GetMinLuminance(), rt.settings.skyType);
@@ -939,6 +941,7 @@ void QrayBackend_Shutdown(void)
     }
 
     g_acquireWorker.Stop();
+    QrayFog_Reset();
     QrayScene_DestroyGpuResources();
     QrayUi_DestroyGpuResources();
 
@@ -1185,6 +1188,7 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const auto t3 = std::chrono::steady_clock::now();
 
                     QrayLights_UploadView(vd);
+                    QrayFog_UploadView(vd);
                     const auto t4 = std::chrono::steady_clock::now();
 
                     QrayEffects_UploadView(vd);

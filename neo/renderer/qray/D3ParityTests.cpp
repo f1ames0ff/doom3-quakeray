@@ -2672,6 +2672,13 @@ nodes { 1
 }
 {
 "classname" "light"
+"origin" "400 0 0"
+"texture" "fogs/basicfog"
+"light_radius" "80 160 240"
+"_color" "0.5 0.25 1"
+}
+{
+"classname" "light"
 "origin" "0 0 50"
 "texture" "lights/test_blend"
 }
@@ -2679,6 +2686,18 @@ nodes { 1
 "classname" "light"
 "origin" "0 0 60"
 "_color" "0 0 0"
+}
+{
+"classname" "func_smoke"
+"origin" "64 128 192"
+"smoke" "particles/steam_smoke.prt"
+"targetname" "vent1"
+}
+{
+"classname" "func_emitter"
+"origin" "-64 0 32"
+"model" "particles/steam_jet.prt"
+"angle" "90"
 }
 )";
     WriteFileBytes(tmpDir / "maps/test_lights.proc", procText.data(), procText.size());
@@ -2727,6 +2746,70 @@ nodes { 1
                    std::fabs(sp.angleInner - expectedOuter * 0.65f) < 0.05f,
                "spotlight direction rotated & cone angles derived from target/right/up");
     }
+
+    Expect(synScene.spriteMarkers.size() == 2u,
+           "LoadD3ProcSceneMemory extracts func_smoke/func_emitter map entities into spriteMarkers");
+    if (synScene.spriteMarkers.size() == 2u)
+    {
+        const EditorSpriteMarker &smokeMarker = synScene.spriteMarkers[0];
+        const EditorSpriteMarker &emitterMarker = synScene.spriteMarkers[1];
+        Expect(smokeMarker.className == "func_smoke" &&
+                   smokeMarker.spriteModel == "particles/steam_smoke.prt" &&
+                   std::fabs(smokeMarker.origin[0] - 64.0f) < 1e-3f &&
+                   std::fabs(smokeMarker.origin[1] - 128.0f) < 1e-3f &&
+                   std::fabs(smokeMarker.origin[2] - 192.0f) < 1e-3f &&
+                   smokeMarker.groupTag == "func_smoke:vent1",
+               "func_smoke marker carries origin, particle decl and group tag");
+        Expect(emitterMarker.className == "func_emitter" &&
+                   emitterMarker.spriteModel == "particles/steam_jet.prt" &&
+                   std::fabs(emitterMarker.direction[0]) < 1e-3f &&
+                   std::fabs(emitterMarker.direction[1] - 1.0f) < 1e-3f &&
+                   std::fabs(emitterMarker.direction[2]) < 1e-3f,
+               "func_emitter marker derives direction from angle");
+    }
+
+    std::vector<D3FogZoneMeters> fogZones;
+    Expect(ExtractD3FogZonesMemory(synProcBytes, "maps/test_lights.proc", loadOpts, fogZones) &&
+               fogZones.size() == 2u,
+           "ExtractD3FogZonesMemory converts map fog-light entities into local fog zones");
+    if (fogZones.size() == 2u)
+    {
+        const D3FogZoneMeters &z0 = fogZones[0];
+        const D3FogZoneMeters &z1 = fogZones[1];
+        Expect(std::fabs(z0.pointA[0] + 7.5f) < 1e-3f &&
+                   std::fabs(z0.pointB[0] - 7.5f) < 1e-3f &&
+                   std::fabs(z0.pointA[2] - (-6.5f)) < 1e-3f &&
+                   std::fabs(z0.pointB[2] - 8.5f) < 1e-3f &&
+                   std::fabs(z0.halfExtinctionDistance - 12.5f) < 1e-3f &&
+                   std::fabs(z0.color[0] - 1.0f) < 1e-3f,
+               "default Doom 3 fog-light box/color/distance converted to meters");
+        Expect(std::fabs(z1.pointA[0] - 8.0f) < 1e-3f &&
+                   std::fabs(z1.pointB[0] - 12.0f) < 1e-3f &&
+                   std::fabs(z1.pointA[1] + 4.0f) < 1e-3f &&
+                   std::fabs(z1.pointB[1] - 4.0f) < 1e-3f &&
+                   std::fabs(z1.pointA[2] + 6.0f) < 1e-3f &&
+                   std::fabs(z1.pointB[2] - 6.0f) < 1e-3f &&
+                   std::fabs(z1.color[0] - 0.5f) < 1e-3f &&
+                   std::fabs(z1.color[1] - 0.25f) < 1e-3f &&
+                   std::fabs(z1.color[2] - 1.0f) < 1e-3f,
+               "custom light_radius and _color preserved in fog zone");
+    }
+
+    D3FogZoneMeters unitZone;
+    const float unitMin[3] = { 0.0f, 0.0f, 0.0f };
+    const float unitMax[3] = { 80.0f, 160.0f, 240.0f };
+    const float unitRgb[3] = { 0.4f, 0.6f, 0.8f };
+    const bool okDefaultAlpha =
+        d3fog::BuildFogZoneMeters(unitMin, unitMax, unitRgb, 1.0f, unitZone) &&
+        std::fabs(unitZone.pointB[0] - 2.0f) < 1e-4f &&
+        std::fabs(unitZone.pointB[1] - 4.0f) < 1e-4f &&
+        std::fabs(unitZone.pointB[2] - 6.0f) < 1e-4f &&
+        std::fabs(unitZone.halfExtinctionDistance - 12.5f) < 1e-4f;
+    const bool okAlphaDistance =
+        d3fog::BuildFogZoneMeters(unitMin, unitMax, unitRgb, 800.0f, unitZone) &&
+        std::fabs(unitZone.halfExtinctionDistance - 20.0f) < 1e-4f;
+    Expect(okDefaultAlpha && okAlphaDistance,
+           "fog distance uses 500-unit default for alpha<=1 and alpha as distance for >1");
 
     std::vector<std::array<float, 3>> staticOrigins;
     Expect(ExtractD3ProcStaticMapLightOriginsMemory(synProcBytes, "maps/test_lights.proc", loadOpts,

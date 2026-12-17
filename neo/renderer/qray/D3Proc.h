@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Scene.h"
+#include "D3Fog.h"
 
 #include <array>
 #include <cstdint>
@@ -67,6 +68,10 @@ bool ExtractD3ProcStaticMapLightOriginsMemory(const std::vector<uint8_t> &bytes,
                                              const std::string &sourceName,
                                              const EditorSceneLoadOptions &options,
                                              std::vector<std::array<float, 3>> &outOrigins);
+
+bool ExtractD3FogZonesMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
+                             const EditorSceneLoadOptions &options,
+                             std::vector<D3FogZoneMeters> &outZones);
 
 struct D3BakedStaticEntity
 {

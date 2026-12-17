@@ -25,6 +25,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -32,6 +33,12 @@
 
 idCVar r_qrayLegacyFlares("r_qrayLegacyFlares", "0", CVAR_RENDERER | CVAR_ARCHIVE,
                           "QuakeRay legacy Doom 3 fake raster light flares (0=off, 1=on)");
+idCVar r_qrayVolumetricSmoke("r_qrayVolumetricSmoke", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+                             "Render Doom 3 smoke particle stages through QuakeRay volumetric SMOKE pipeline");
+idCVar r_qraySmokeWindSpeed("r_qraySmokeWindSpeed", "0.35", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                            "Wind advection speed for volumetric smoke noise (m/s)");
+idCVar r_qraySmokeWindDir("r_qraySmokeWindDir", "0.45 0.2 0.87", CVAR_RENDERER | CVAR_ARCHIVE,
+                          "Global wind direction for volumetric smoke");
 
 namespace
 {
@@ -40,6 +47,8 @@ constexpr uint32_t kMaxEffectDrawsPerFrame = 2400u;
 uint32_t g_lastUploadedEffects = 0;
 
 QrInstance g_fxInstance = nullptr;
+QrInstance g_smokeWindInstance = nullptr;
+QrFloat3D g_smokeWindDir = { { 0.45f, 0.2f, 0.87f } };
 std::unordered_map<idCinematic *, QrMaterial> g_cinematicMats;
 std::unordered_map<const idImage *, QrMaterial> g_cleanAdditiveMats;
 std::unordered_map<const idImage *, QrMaterial> g_screenEmissiveAdditiveMats;
@@ -866,6 +875,225 @@ bool SurfaceOverlapsSpectrumLight(const drawSurf_t *ds,
     return false;
 }
 
+void UpdateSmokeWindSettings(QrInstance inst)
+{
+    if (!inst)
+    {
+        return;
+    }
+    QrFloat3D parsed = { { 0.45f, 0.2f, 0.87f } };
+    float x = 0.45f;
+    float y = 0.2f;
+    float z = 0.87f;
+    if (std::sscanf(r_qraySmokeWindDir.GetString(), "%f %f %f", &x, &y, &z) == 3 &&
+        std::isfinite(x) && std::isfinite(y) && std::isfinite(z))
+    {
+        parsed.data[0] = x;
+        parsed.data[1] = y;
+        parsed.data[2] = z;
+    }
+    if (g_smokeWindInstance != inst ||
+        g_smokeWindDir.data[0] != parsed.data[0] ||
+        g_smokeWindDir.data[1] != parsed.data[1] ||
+        g_smokeWindDir.data[2] != parsed.data[2])
+    {
+        if (qrSetSmokeWindDirection(inst, &parsed) == QR_SUCCESS)
+        {
+            g_smokeWindInstance = inst;
+            g_smokeWindDir = parsed;
+        }
+    }
+}
+
+bool UploadVolumetricSmokeStage(QrInstance inst, const viewDef_t *vd,
+                                const shaderStage_t *pStage, const float stageColor[4],
+                                const idDrawVert *srcVerts,
+                                const std::vector<std::array<float, 3>> &worldPts,
+                                const std::vector<uint32_t> &indices, int nVerts,
+                                float colorScale)
+{
+    if (!inst || !vd || !pStage || !srcVerts || nVerts < 4 || (nVerts % 4) != 0 ||
+        indices.empty() || (indices.size() % 6) != 0)
+    {
+        return false;
+    }
+    const size_t quadCount = static_cast<size_t>(nVerts / 4);
+    if (indices.size() / 6 != quadCount)
+    {
+        return false;
+    }
+    for (size_t q = 0; q < quadCount; ++q)
+    {
+        const uint32_t b = static_cast<uint32_t>(q * 4);
+        const uint32_t *idx = indices.data() + q * 6;
+        if (idx[0] != b || idx[1] != b + 2 || idx[2] != b + 3 ||
+            idx[3] != b || idx[4] != b + 3 || idx[5] != b + 1)
+        {
+            return false;
+        }
+    }
+
+    struct SmokePuff
+    {
+        float centerMeters[3];
+        float sizeMeters;
+        uint32_t packedColor;
+        float alpha;
+        uint32_t cluster;
+        float distanceSq;
+    };
+    std::vector<SmokePuff> puffs;
+    puffs.reserve(quadCount);
+    const float *vieworg = &vd->renderView.vieworg.x;
+
+    for (size_t q = 0; q < quadCount; ++q)
+    {
+        const int base = static_cast<int>(q * 4);
+        const auto &w0 = worldPts[static_cast<size_t>(base + 0)];
+        const auto &w1 = worldPts[static_cast<size_t>(base + 1)];
+        const auto &w2 = worldPts[static_cast<size_t>(base + 2)];
+        const auto &w3 = worldPts[static_cast<size_t>(base + 3)];
+        float cx = 0.25f * (w0[0] + w1[0] + w2[0] + w3[0]);
+        float cy = 0.25f * (w0[1] + w1[1] + w2[1] + w3[1]);
+        float cz = 0.25f * (w0[2] + w1[2] + w2[2] + w3[2]);
+
+        const float dxw = w1[0] - w0[0];
+        const float dyw = w1[1] - w0[1];
+        const float dzw = w1[2] - w0[2];
+        const float dxh = w2[0] - w0[0];
+        const float dyh = w2[1] - w0[1];
+        const float dzh = w2[2] - w0[2];
+        const float halfWidthUnits = 0.5f * std::sqrt(dxw * dxw + dyw * dyw + dzw * dzw);
+        const float halfHeightUnits = 0.5f * std::sqrt(dxh * dxh + dyh * dyh + dzh * dzh);
+        const float sizeMeters =
+            EditorMetersLength(0.5f * (halfWidthUnits + halfHeightUnits));
+        if (!std::isfinite(sizeMeters) || sizeMeters <= 0.01f)
+        {
+            continue;
+        }
+
+        const idDrawVert &sv = srcVerts[base];
+        float vr = 1.0f;
+        float vg = 1.0f;
+        float vb = 1.0f;
+        float va = 1.0f;
+        if (pStage->vertexColor == SVC_MODULATE)
+        {
+            vr = sv.color[0] / 255.0f;
+            vg = sv.color[1] / 255.0f;
+            vb = sv.color[2] / 255.0f;
+            va = sv.color[3] / 255.0f;
+        }
+        else if (pStage->vertexColor == SVC_INVERSE_MODULATE)
+        {
+            vr = 1.0f - (sv.color[0] / 255.0f);
+            vg = 1.0f - (sv.color[1] / 255.0f);
+            vb = 1.0f - (sv.color[2] / 255.0f);
+            va = sv.color[3] / 255.0f;
+        }
+        const float scale = 2.5f * std::max(0.0f, colorScale);
+        const float cr = stageColor[0] * vr * scale;
+        const float cg = stageColor[1] * vg * scale;
+        const float cb = stageColor[2] * vb * scale;
+        const float ca = std::clamp(stageColor[3] * va, 0.0f, 1.0f);
+        if (ca <= 0.003f || (cr + cg + cb) <= 1e-5f)
+        {
+            continue;
+        }
+
+        SmokePuff puff{};
+        puff.centerMeters[0] = EditorMetersLength(cx);
+        puff.centerMeters[1] = EditorMetersLength(cy);
+        puff.centerMeters[2] = EditorMetersLength(cz);
+        puff.sizeMeters = sizeMeters;
+        puff.packedColor = PackRgba8Fx(cr, cg, cb, 1.0f);
+        puff.alpha = std::clamp(ca * 0.70f, 0.0f, 1.0f);
+        const float centerUnits[3] = { cx, cy, cz };
+        const uint32_t cluster =
+            ResolveEditorLightCluster(QrayScene_GetRuntime().scene, centerUnits);
+        puff.cluster = cluster;
+        const float ddx = cx - vieworg[0];
+        const float ddy = cy - vieworg[1];
+        const float ddz = cz - vieworg[2];
+        puff.distanceSq = ddx * ddx + ddy * ddy + ddz * ddz;
+        puffs.push_back(puff);
+    }
+
+    if (puffs.empty())
+    {
+        return false;
+    }
+
+    constexpr size_t kMaxSmokePuffsPerUpload = 1024u;
+    if (puffs.size() > kMaxSmokePuffsPerUpload)
+    {
+        std::sort(puffs.begin(), puffs.end(), [](const SmokePuff &a, const SmokePuff &b) {
+            return a.distanceSq < b.distanceSq;
+        });
+        puffs.resize(kMaxSmokePuffsPerUpload);
+    }
+    std::sort(puffs.begin(), puffs.end(), [](const SmokePuff &a, const SmokePuff &b) {
+        return a.distanceSq > b.distanceSq;
+    });
+
+    static const float kCorners[6][2] = {
+        { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f },
+        { -1.0f, -1.0f }, { 1.0f, 1.0f },  { -1.0f, 1.0f },
+    };
+    static std::vector<QrVertex> smokeVerts;
+    smokeVerts.clear();
+    smokeVerts.reserve(puffs.size() * 6u);
+    const float density = 1.5f;
+    for (const SmokePuff &puff : puffs)
+    {
+        for (int c = 0; c < 6; ++c)
+        {
+            QrVertex v{};
+            v.position[0] = puff.centerMeters[0];
+            v.position[1] = puff.centerMeters[1];
+            v.position[2] = puff.centerMeters[2];
+            v.packedColor = puff.packedColor;
+            v.texCoord[0] = kCorners[c][0];
+            v.texCoord[1] = kCorners[c][1];
+            v.normal[0] = 0.0f;
+            v.normal[1] = puff.sizeMeters;
+            v.normal[2] = 0.0f;
+            v.texCoordLayer1[0] = puff.alpha;
+            v.texCoordLayer1[1] = density;
+            v.cluster = puff.cluster;
+            smokeVerts.push_back(v);
+        }
+    }
+
+    QrRasterizedGeometryUploadInfo uploadInfo{};
+    uploadInfo.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    uploadInfo.vertexCount = static_cast<uint32_t>(smokeVerts.size());
+    uploadInfo.pVertices = smokeVerts.data();
+    uploadInfo.indexCount = 0;
+    uploadInfo.pIndices = nullptr;
+    uploadInfo.transform.matrix[0][0] = 1.0f;
+    uploadInfo.transform.matrix[1][1] = 1.0f;
+    uploadInfo.transform.matrix[2][2] = 1.0f;
+    uploadInfo.color = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    uploadInfo.texCoordScale[0] = 1.0f;
+    uploadInfo.texCoordScale[1] = 1.0f;
+    uploadInfo.material = QR_NO_MATERIAL;
+    uploadInfo.blendFuncSrc = QR_BLEND_FACTOR_ONE;
+    uploadInfo.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    uploadInfo.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                               QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                               QR_RASTERIZED_GEOMETRY_STATE_SMOKE;
+    uploadInfo.smokeNoise.data[0] = 2.0f;
+    uploadInfo.smokeNoise.data[1] = 4.0f;
+    uploadInfo.smokeNoise.data[2] = 4.0f;
+    uploadInfo.smokeNoise.data[3] = std::max(0.0f, r_qraySmokeWindSpeed.GetFloat());
+    uploadInfo.smokeLook.data[0] = 1.0f;
+    uploadInfo.smokeLook.data[1] = 0.25f;
+    uploadInfo.smokeLook.data[2] = 2.0f;
+    uploadInfo.smokeLook.data[3] = 1.0f;
+    return qrUploadRasterizedGeometry(inst, &uploadInfo, nullptr, nullptr) == QR_SUCCESS;
+}
+
 bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t *ds,
                           const std::string &normName, bool isDecal, bool isGuiSurface,
                           bool isEffectSprite, float biasUnits, float colorScale = 1.0f,
@@ -1181,6 +1409,14 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             srcBlend == QR_BLEND_FACTOR_SRC_ALPHA &&
             dstBlend == QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
             (IsSmokeMaterial(normName) || ContainsLower(normName, "poof"));
+        if (r_qrayVolumetricSmoke.GetBool() && isSmokeSprite &&
+            UploadVolumetricSmokeStage(inst, vd, pStage, stageColor, srcVerts, worldPts,
+                                       g_fxIndices, nVerts, colorScale))
+        {
+            anyStageUploaded = true;
+            ++g_lastUploadedEffects;
+            continue;
+        }
         const bool isParticleSprite = !isGuiSurface && !isDecal && isEffectSprite;
         const bool isSelfLitSpark = isParticleSprite &&
                                     (dstBlend == QR_BLEND_FACTOR_ONE);
@@ -1330,7 +1566,9 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         g_imageHasAlphaCache.clear();
         g_fxMaterialParamsCache.clear();
         g_fxInstance = inst;
+        g_smokeWindInstance = nullptr;
     }
+    UpdateSmokeWindSettings(inst);
 
     EditorAssetSource &assets = QrayScene_GetAssets();
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
@@ -1537,6 +1775,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
 
 void QrayEffects_DestroyGpuResources(void)
 {
+    g_smokeWindInstance = nullptr;
     QrInstance activeInst = QrayBackend_GetInstance();
     if (g_fxInstance != nullptr && activeInst != nullptr && g_fxInstance == activeInst)
     {
