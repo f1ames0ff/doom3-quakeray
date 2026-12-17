@@ -31,6 +31,10 @@ void QrayBackend_ClearViewPose(void);
 // Backend render command execution replacement for RB_ExecuteBackEndCommands.
 void QrayBackend_ExecuteBackEndCommands(const void *cmds);
 
+// Gameplay-driven QuakeRay ScreenLiquids events (queued until the next 3D frame).
+void QrayBackend_ScreenLiquidBloodSplash(int count, float sizeScale, float cooldownSec);
+void QrayBackend_ResetScreenLiquids(void);
+
 // idImage -> QrMaterial bridge (no GL texture calls when R_UseQuakeRay() is active).
 void QrayBackend_CreateOrUpdateImage(idImage *img, const unsigned char *rgba, int width, int height,
                                      bool updateExisting);

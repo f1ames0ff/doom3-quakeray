@@ -38,6 +38,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +51,17 @@ idCVar r_backend("r_backend", "qray", CVAR_RENDERER | CVAR_ARCHIVE,
                  "rendering backend: qray (Vulkan path tracer) or opengl");
 idCVar r_qrayNoTextures("r_qrayNoTextures", "0", CVAR_RENDERER,
                         "render QuakeRay lighting with flat white albedo (gray mode)");
+idCVar r_qrayScreenLiquids("r_qrayScreenLiquids", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+                           "enable QuakeRay screen liquids (blood droplets running down the screen)");
+idCVar r_qrayScreenLiquidsIntensity("r_qrayScreenLiquidsIntensity", "1.0",
+                                    CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                                    "screen blood droplet refraction/absorption intensity (0..2)");
+idCVar r_qrayScreenLiquidsDuration("r_qrayScreenLiquidsDuration", "9.0",
+                                   CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                                   "screen blood droplet drain duration in seconds (1..24)");
+idCVar r_qrayScreenLiquidsDensity("r_qrayScreenLiquidsDensity", "1.0",
+                                  CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                                  "screen blood droplet coverage density (0.25..2.0)");
 
 namespace
 {
@@ -89,6 +101,17 @@ Main3DViewSnapshot g_main3DView;
 EditorRenderSettings g_editorSettings;
 EditorSunState g_editorSun;
 EditorFrameParams g_frameParams;
+
+QrPostEffectsScreenLiquidsParams g_screenLiquidsParams = {};
+struct PendingBloodSplash
+{
+    int count = 0;
+    float sizeScale = 1.0f;
+    float cooldownSec = 0.0f;
+};
+std::mutex g_screenLiquidsMutex;
+std::vector<PendingBloodSplash> g_pendingBloodSplashes;
+bool g_screenLiquidsResetPending = false;
 
 // Persistent host readback buffer kept alive strictly longer than QrInstance (Pitfall 27).
 std::vector<uint8_t> g_readbackPixels;
@@ -148,6 +171,14 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                        static_cast<float>(fs.fpsX10) * 0.1f, fs.gpuFrameMs, fs.raysTotal,
                        fs.apiCallsGeometry, fs.apiCallsRasterized, fs.apiCallsLights,
                        fs.dynamicBlasBuilds);
+    }
+
+    QrScreenLiquidsStatus sl{};
+    if (qrGetScreenLiquidsStatus(g_instance, &sl) == QR_SUCCESS)
+    {
+        common->Printf("  ScreenLiquids: bloodDrops=%u acidDrops=%u waterEmerge=%d acidEmerge=%d\n",
+                       sl.activeBloodDropCount, sl.activeAcidDropCount,
+                       sl.waterEmergeActive ? 1 : 0, sl.acidEmergeActive ? 1 : 0);
     }
 
     QrLightGridStats lg{};
@@ -387,11 +418,66 @@ void RebindFrameParamPointers()
     g_frameParams.postEffects.pColorGrading = &g_frameParams.colorGrading;
     g_frameParams.postEffects.pDistortion = &g_frameParams.distortion;
     g_frameParams.postEffects.pMotionBlur = &g_frameParams.motionBlur;
-    g_frameParams.postEffects.pWaterDrops = &g_frameParams.waterDrops;
-    g_frameParams.postEffects.pBloodDrops = &g_frameParams.waterDrops;
-    g_frameParams.postEffects.pAcidDrops = &g_frameParams.waterDrops;
+    // ScreenLiquids owns water/acid/screen drop outputs; keep legacy drop pointers null
+    // so the SDK can inject its managed layers.
+    g_frameParams.postEffects.pWaterDrops = nullptr;
+    g_frameParams.postEffects.pBloodDrops = nullptr;
+    g_frameParams.postEffects.pAcidDrops = nullptr;
+    g_frameParams.postEffects.pScreenDrops = nullptr;
+    g_frameParams.postEffects.pScreenLiquids = nullptr;
     g_frameParams.postEffects.pUnderwater = &g_frameParams.underwater;
     g_frameParams.postEffects.localExposure = g_editorSettings.localExposure;
+}
+
+void BuildScreenLiquidsParams(QrPostEffectsScreenLiquidsParams &out)
+{
+    std::memset(&out, 0, sizeof(out));
+    out.waterEnabled = QR_FALSE;
+    out.waterIntensity = 0.0f;
+    out.acidEnabled = QR_FALSE;
+    out.acidIntensity = 0.0f;
+    out.bloodEnabled = (r_qrayScreenLiquids.GetBool() && r_qrayScreenLiquidsIntensity.GetFloat() > 0.0f)
+                           ? QR_TRUE
+                           : QR_FALSE;
+    out.bloodIntensity = std::clamp(r_qrayScreenLiquidsIntensity.GetFloat(), 0.0f, 2.0f);
+    out.bloodDuration = std::clamp(r_qrayScreenLiquidsDuration.GetFloat(), 1.0f, 24.0f);
+    out.bloodDensity = std::clamp(r_qrayScreenLiquidsDensity.GetFloat(), 0.25f, 2.0f);
+    // Zero bloodTint selects the SDK's canonical arterial blood tint.
+    out.flags = 0;
+}
+
+void FlushScreenLiquidsEvents(QrInstance inst)
+{
+    std::vector<PendingBloodSplash> splashes;
+    bool reset = false;
+    {
+        std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
+        reset = g_screenLiquidsResetPending;
+        g_screenLiquidsResetPending = false;
+        splashes.swap(g_pendingBloodSplashes);
+    }
+    if (!inst)
+    {
+        return;
+    }
+    if (reset)
+    {
+        qrResetScreenLiquids(inst);
+    }
+    for (const PendingBloodSplash &splash : splashes)
+    {
+        if (splash.count <= 0)
+        {
+            continue;
+        }
+        QrScreenLiquidSplashInfo info{};
+        info.kind = QR_SCREEN_LIQUID_DROP_BLOOD;
+        info.count = static_cast<uint32_t>(std::min(splash.count, static_cast<int>(QR_MAX_SCREEN_LIQUID_DROPS)));
+        info.sizeScale = splash.sizeScale;
+        info.cooldownSec = splash.cooldownSec;
+        info.flags = 0;
+        qrAddScreenLiquidSplash(inst, &info);
+    }
 }
 
 bool BeginQrayFrame()
@@ -635,6 +721,14 @@ void EndQrayFrameWorld3D()
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
     g_frameParams.textures.surfaceStainWetReflections = QR_TRUE;
+    BuildScreenLiquidsParams(g_screenLiquidsParams);
+    g_frameParams.postEffects.pWaterDrops = nullptr;
+    g_frameParams.postEffects.pBloodDrops = nullptr;
+    g_frameParams.postEffects.pAcidDrops = nullptr;
+    g_frameParams.postEffects.pScreenDrops = nullptr;
+    g_frameParams.postEffects.pScreenLiquids = &g_screenLiquidsParams;
+    drawInfo.postEffectParams = g_frameParams.postEffects;
+    FlushScreenLiquidsEvents(g_instance);
     float customMinLum = 0.0f;
     if (QrayScene_HasCustomMinLuminance(&customMinLum))
     {
@@ -808,6 +902,11 @@ bool QrayBackend_Init(void)
     }
 
     RegisterD3EditorFormatAdapter();
+    {
+        std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
+        g_pendingBloodSplashes.clear();
+        g_screenLiquidsResetPending = false;
+    }
     g_frameStarted = false;
     g_presentFallbackLogged = false;
 
@@ -950,6 +1049,11 @@ void QrayBackend_Shutdown(void)
 {
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
+    {
+        std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
+        g_pendingBloodSplashes.clear();
+        g_screenLiquidsResetPending = false;
+    }
     QrayPhysics_Shutdown();
     if (!g_instance)
     {
@@ -1013,6 +1117,28 @@ void QrayBackend_ClearViewPose(void)
 {
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
+}
+
+void QrayBackend_ScreenLiquidBloodSplash(int count, float sizeScale, float cooldownSec)
+{
+    if (count <= 0 || !std::isfinite(sizeScale) || !std::isfinite(cooldownSec))
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
+    if (g_pendingBloodSplashes.size() >= 16u)
+    {
+        return;
+    }
+    g_pendingBloodSplashes.push_back({ count, std::clamp(sizeScale, 0.5f, 1.5f),
+                                       std::clamp(cooldownSec, 0.0f, 5.0f) });
+}
+
+void QrayBackend_ResetScreenLiquids(void)
+{
+    std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
+    g_pendingBloodSplashes.clear();
+    g_screenLiquidsResetPending = true;
 }
 
 void QrayBackend_CreateOrUpdateImage(idImage *img, const unsigned char *rgba, int width, int height,
