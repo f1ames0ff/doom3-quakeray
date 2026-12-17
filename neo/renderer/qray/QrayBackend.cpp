@@ -1169,6 +1169,10 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     runtime.UploadSun(g_instance);
                     runtime.UploadLights(g_instance, vd->floatTime, true);
                     runtime.StepAndUploadLevelEffects(g_instance, g_main3DView.origin, frameDt);
+                    // Keep the SDK vector-field volumes in sync with gameplay emitters that are
+                    // merged into the particle list below (UploadParticleSystems early-outs when
+                    // particlesDirty is false).
+                    runtime.particlesDirty = true;
                     runtime.UploadParticleSystems(g_instance, assets, false);
                     QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
                                                  vd->floatTime);

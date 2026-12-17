@@ -7,6 +7,7 @@
 #include "renderer/RenderWorld_local.h"
 #include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayGameplayFxInternal.h"
+#include "renderer/qray/QrayScene.h"
 
 #include <EditorSpatial.h>
 #include <EditorParticles.h>
@@ -32,17 +33,27 @@ constexpr float kFallbackGravityUnitsPerSec2 = 9.81f * 40.0f;
 constexpr float kGameplayEmitterTtlSeconds = 0.75f;
 constexpr float kSpriteEntityTtlSeconds = 0.35f;
 constexpr uint64_t kGameplayEmitterIdBase = 0x47504C5900000000ULL;
+constexpr const char *kEffectsConfigFile = "qray.effects.yaml";
 
-struct GameplayTemplate
+struct GameplayEvent
 {
-    EditorParticleEmitterDef def;
-    QrayGameplayFxCategory category = QRAY_GPFX_NONE;
+    std::string eventName;
+    std::string assetName;
+    std::string targetEntity;
+    std::string targetClass;
+    float origin[3] = {};
+    float forward[3] = { 1.0f, 0.0f, 0.0f };
+    float up[3] = { 0.0f, 0.0f, 1.0f };
     float scale = 1.0f;
+    bool oneShot = true;
+    bool continuous = false;
+    int startTime = 0;
+    // Optional direct emitter update for continuous particle declarations.
+    uint64_t emitterId = 0;
 };
 
 struct GameplayEmitter
 {
-    QrayGameplayFxCategory category = QRAY_GPFX_NONE;
     std::string sourceKey;
     EditorParticleEmitterDef def;
     float ttl = kGameplayEmitterTtlSeconds;
@@ -52,11 +63,33 @@ struct GameplayEmitter
     bool exhausted = false;
 };
 
+struct ResolvedPreset
+{
+    const EditorParticleEmitterDef *emitter = nullptr;
+    const EditorEffectBindingDef *binding = nullptr;
+    const EditorEffectPresetDef *preset = nullptr;
+    float scale = 1.0f;
+    float offset[3] = {};
+    bool replaceGlobal = false;
+    bool fromMarker = false;
+    float markerOrigin[3] = {};
+    float markerDirection[3] = { 1.0f, 0.0f, 0.0f };
+};
+
 std::mutex g_mutex;
-std::deque<GameplayTemplate> g_pendingBursts;
+std::deque<GameplayEvent> g_pendingEvents;
 std::unordered_map<uint64_t, GameplayEmitter> g_emitters;
+std::unordered_map<std::string, uint64_t> g_spriteBurstSeen;
+uint64_t g_frameSerial = 1;
 std::unordered_map<std::string, const idDeclParticle *> g_declCache;
-std::unordered_map<std::string, float> g_spriteBurstSeen;
+
+std::vector<EditorEffectPresetDef> g_presets;
+std::unordered_map<std::string, size_t> g_presetIndex;
+std::vector<EditorEffectBindingDef> g_yamlBindings;
+std::vector<EditorEffectBindingDef> g_defaultBindings;
+std::vector<EditorEffectBindingDef> g_levelBindings;
+bool g_configLoaded = false;
+std::string g_loadedLevelKey;
 
 std::string ToLower(std::string_view in)
 {
@@ -67,11 +100,6 @@ std::string ToLower(std::string_view in)
         out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     return out;
-}
-
-bool Contains(const std::string &s, const char *needle)
-{
-    return s.find(needle) != std::string::npos;
 }
 
 uint64_t Fnv1a64(const std::string &s)
@@ -106,41 +134,7 @@ void NormalizeVec3(const float in[3], float out[3], const float fallback[3])
     out[2] = in[2] * inv;
 }
 
-QrayGameplayFxCategory ClassifyLower(const std::string &lower)
-{
-    if (Contains(lower, "decal") && !Contains(lower, "particle"))
-    {
-        return QRAY_GPFX_NONE;
-    }
-    if (Contains(lower, "blood") || Contains(lower, "gore"))
-    {
-        return QRAY_GPFX_BLOOD;
-    }
-    if (Contains(lower, "smoke") || Contains(lower, "steam") || Contains(lower, "dust") ||
-        Contains(lower, "mist") || Contains(lower, "fog") || Contains(lower, "cloud") ||
-        Contains(lower, "poof") || Contains(lower, "smolder") || Contains(lower, "vent"))
-    {
-        return QRAY_GPFX_SMOKE;
-    }
-    if (Contains(lower, "muzzle") || Contains(lower, "plasma") || Contains(lower, "tracer") ||
-        Contains(lower, "bullet") || Contains(lower, "projectile") || Contains(lower, "shot"))
-    {
-        return QRAY_GPFX_SHOTS;
-    }
-    if (Contains(lower, "fire") || Contains(lower, "flame") || Contains(lower, "ember") ||
-        Contains(lower, "burn") || Contains(lower, "inferno") || Contains(lower, "blaze"))
-    {
-        return QRAY_GPFX_FIRE;
-    }
-    if (Contains(lower, "spark") || Contains(lower, "electric") || Contains(lower, "lightning") ||
-        Contains(lower, "arc"))
-    {
-        return QRAY_GPFX_SPARKS;
-    }
-    return QRAY_GPFX_NONE;
-}
-
-void ScaleTemplateDef(EditorParticleEmitterDef &def, float scale)
+void ScaleDef(EditorParticleEmitterDef &def, float scale)
 {
     if (!std::isfinite(scale) || scale <= 0.0f || std::fabs(scale - 1.0f) < 1e-4f)
     {
@@ -154,251 +148,644 @@ void ScaleTemplateDef(EditorParticleEmitterDef &def, float scale)
         def.spawnBoxHalfExtents[i] = std::max(0.0f, def.spawnBoxHalfExtents[i] * scale);
     }
     def.stainRadiusUnits = std::max(0.0f, def.stainRadiusUnits * scale);
-    if (scale < 1.0f)
-    {
-        def.burstCount = std::max(1u, static_cast<uint32_t>(std::round(def.burstCount * scale)));
-    }
+    def.speedMinUnits *= std::sqrt(std::max(scale, 0.01f));
+    def.speedMaxUnits *= std::sqrt(std::max(scale, 0.01f));
+    def.burstCount = std::max(1u, static_cast<uint32_t>(
+        std::round(static_cast<float>(def.burstCount) * std::clamp(scale, 0.5f, 2.0f))));
 }
 
-// Keeps gameplay shapes tied to the authoring presets, only retargeting the
-// properties that a Doom 3 particle stage / decl actually specifies.
-EditorParticleEmitterDef BuildTemplate(QrayGameplayFxCategory category, const char *materialName,
-                                       const char *declName, const idParticleStage *stage,
-                                       float scale)
-{
-    EditorParticleEmitterDef def;
-    const std::string combined = ToLower(std::string(declName ? declName : "") + " " +
-                                         std::string(materialName ? materialName : ""));
-
-    switch (category)
-    {
-    case QRAY_GPFX_SPARKS:
-        if (Contains(combined, "explos") || Contains(combined, "detonat"))
-        {
-            ApplyEditorParticlePreset(EditorParticlePreset::ExplosionSparks, def);
-        }
-        else
-        {
-            ApplyEditorParticlePreset(EditorParticlePreset::MetalStrikeSparks, def);
-        }
-        break;
-    case QRAY_GPFX_FIRE:
-        ApplyEditorParticlePreset(EditorParticlePreset::FireEmbers, def);
-        break;
-    case QRAY_GPFX_SHOTS:
-        ApplyEditorParticlePreset(EditorParticlePreset::ExplosionSparks, def);
-        def.preset = EditorParticlePreset::Custom;
-        def.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
-        def.coneHalfAngleDeg = 38.0f;
-        def.spawnRate = 0.0f;
-        def.burstCount = 20u;
-        def.speedMinUnits = 70.0f;
-        def.speedMaxUnits = 260.0f;
-        def.sizeStartMinUnits = 5.0f;
-        def.sizeStartMaxUnits = 12.0f;
-        def.sizeEndScale = 1.5f;
-        def.velocityStretch = 0.0f;
-        def.lifetimeMin = 0.08f;
-        def.lifetimeMax = 0.24f;
-        def.gravityScale = 0.15f;
-        def.drag = 2.5f;
-        def.restitution = 0.0f;
-        def.friction = 0.5f;
-        def.colorStart[0] = 1.0f;
-        def.colorStart[1] = 0.84f;
-        def.colorStart[2] = 0.52f;
-        def.colorStart[3] = 1.0f;
-        def.colorEnd[0] = 1.0f;
-        def.colorEnd[1] = 0.25f;
-        def.colorEnd[2] = 0.05f;
-        def.colorEnd[3] = 0.0f;
-        def.emission = 36.0f;
-        def.spinSpeed = 3.0f;
-        def.collideWorld = true;
-        def.restOnFloor = false;
-        def.selfLit = true;
-        def.additiveBlend = true;
-        def.leaveStain = false;
-        break;
-    case QRAY_GPFX_BLOOD:
-        ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, def);
-        def.preset = EditorParticlePreset::Custom;
-        // Wall decals are owned by the existing Doom 3 decal pipeline for now.
-        def.leaveStain = false;
-        break;
-    case QRAY_GPFX_SMOKE:
-    default:
-        ApplyEditorParticlePreset(EditorParticlePreset::VolumetricSmoke, def);
-        break;
-    }
-
-    // Gameplay balance: the editor presets are tuned for hand-placed test bursts and
-    // are far too dense when emitted every frame by weapons / impacts.
-    switch (category)
-    {
-    case QRAY_GPFX_SPARKS:
-        def.spawnRate = 0.0f;
-        def.burstCount = std::min(def.burstCount, 24u);
-        break;
-    case QRAY_GPFX_FIRE:
-        def.spawnRate = std::min(def.spawnRate, 18.0f);
-        def.burstCount = std::min(def.burstCount, 12u);
-        break;
-    case QRAY_GPFX_SHOTS:
-        def.burstCount = 8u;
-        break;
-    case QRAY_GPFX_BLOOD:
-        def.burstCount = 14u;
-        def.speedMinUnits = 50.0f;
-        def.speedMaxUnits = 160.0f;
-        def.sizeStartMinUnits = 1.5f;
-        def.sizeStartMaxUnits = 3.0f;
-        def.lifetimeMin = 0.5f;
-        def.lifetimeMax = 1.2f;
-        def.leaveStain = false;
-        break;
-    case QRAY_GPFX_SMOKE:
-    default:
-        def.spawnRate = std::min(def.spawnRate, 12.0f);
-        def.burstCount = 4u;
-        def.sizeStartMinUnits = 6.0f;
-        def.sizeStartMaxUnits = 10.0f;
-        def.sizeEndScale = 1.5f;
-        def.originJitterUnits = 1.0f;
-        break;
-    }
-    for (int i = 0; i < 3; ++i)
-    {
-        def.spawnBoxHalfExtents[i] = 0.0f;
-    }
-
-    if (stage != nullptr)
-    {
-        // Derive the emission volume from the Doom 3 stage instead of the preset's
-        // large editor-test box; otherwise every shot fills a box around the player.
-        const float distX = std::clamp(stage->distributionParms[0], 0.0f, 80.0f);
-        const float distY = std::clamp(stage->distributionParms[1], 0.0f, 80.0f);
-        const float distZ = std::clamp(stage->distributionParms[2], 0.0f, 80.0f);
-        if (stage->distributionType == PDIST_RECT)
-        {
-            def.spawnBoxHalfExtents[0] = distX;
-            def.spawnBoxHalfExtents[1] = distY;
-            def.spawnBoxHalfExtents[2] = distZ;
-            def.originJitterUnits = 0.0f;
-        }
-        else
-        {
-            def.originJitterUnits = std::clamp(std::max({ distX, distY, distZ }), 0.0f, 24.0f);
-        }
-
-        const float life = std::clamp(stage->particleLife, 0.05f, 10.0f);
-        def.lifetimeMin = life;
-        def.lifetimeMax = life;
-
-        const float speedA = stage->speed.from;
-        const float speedB = stage->speed.to;
-        if (std::isfinite(speedA) && std::isfinite(speedB) &&
-            (std::fabs(speedA) > 1e-3f || std::fabs(speedB) > 1e-3f))
-        {
-            const float lo = std::max(0.0f, std::min(speedA, speedB));
-            const float hi = std::max(lo, std::max(speedA, speedB));
-            def.speedMinUnits = std::clamp(lo, 0.0f, 2400.0f);
-            def.speedMaxUnits = std::clamp(std::max(hi, 5.0f), def.speedMinUnits, 2800.0f);
-        }
-
-        const float sizeA = stage->size.from;
-        const float sizeB = stage->size.to;
-        if (std::isfinite(sizeA) && std::isfinite(sizeB) &&
-            (std::fabs(sizeA) > 1e-3f || std::fabs(sizeB) > 1e-3f))
-        {
-            const float lo = std::max(0.25f, std::min(sizeA, sizeB));
-            const float hi = std::max(lo, std::max(sizeA, sizeB));
-            def.sizeStartMinUnits = std::clamp(lo, 0.25f, 512.0f);
-            def.sizeStartMaxUnits = std::clamp(hi, def.sizeStartMinUnits, 512.0f);
-        }
-
-        const float r = stage->color.x;
-        const float g = stage->color.y;
-        const float b = stage->color.z;
-        const float maxC = std::max({ r, g, b });
-        const float minC = std::min({ r, g, b });
-        if (std::isfinite(r) && std::isfinite(g) && std::isfinite(b) &&
-            (maxC - minC > 0.05f || maxC < 0.9f))
-        {
-            def.colorStart[0] = std::clamp(r, 0.0f, 4.0f);
-            def.colorStart[1] = std::clamp(g, 0.0f, 4.0f);
-            def.colorStart[2] = std::clamp(b, 0.0f, 4.0f);
-            def.colorStart[3] = std::clamp(stage->color.w, 0.0f, 1.0f);
-            const float fr = stage->fadeColor.x;
-            const float fg = stage->fadeColor.y;
-            const float fb = stage->fadeColor.z;
-            if (std::isfinite(fr) && std::isfinite(fg) && std::isfinite(fb))
-            {
-                def.colorEnd[0] = std::clamp(fr, 0.0f, 4.0f);
-                def.colorEnd[1] = std::clamp(fg, 0.0f, 4.0f);
-                def.colorEnd[2] = std::clamp(fb, 0.0f, 4.0f);
-                def.colorEnd[3] = std::clamp(stage->fadeColor.w, 0.0f, 1.0f);
-            }
-        }
-
-        if (std::isfinite(stage->gravity))
-        {
-            def.gravityScale = std::clamp(2.0f * stage->gravity / kFallbackGravityUnitsPerSec2,
-                                          -1.5f, 3.0f);
-        }
-
-        if (stage->totalParticles > 0 && stage->cycleMsec > 0)
-        {
-            const float cycleSec = static_cast<float>(stage->cycleMsec) * 0.001f;
-            const float bunch = stage->spawnBunching > 0.01f ? stage->spawnBunching : 1.0f;
-            const float rate = static_cast<float>(stage->totalParticles) / std::max(0.05f, cycleSec * bunch);
-            def.spawnRate = std::clamp(rate, 0.25f, 800.0f);
-            def.burstCount = static_cast<uint32_t>(std::clamp(stage->totalParticles, 1, 256));
-        }
-    }
-
-    def.burstCount = std::clamp(def.burstCount, 1u, 32u);
-    if (category == QRAY_GPFX_SPARKS || category == QRAY_GPFX_SHOTS ||
-        category == QRAY_GPFX_BLOOD)
-    {
-        def.spawnRate = 0.0f;
-    }
-    else
-    {
-        def.spawnRate = std::clamp(def.spawnRate, 0.0f, 45.0f);
-    }
-
-    ScaleTemplateDef(def, scale);
-    return def;
-}
-
-void SetTemplatePose(EditorParticleEmitterDef &def, QrayGameplayFxCategory category,
-                      const float origin[3], const float forward[3], const float up[3])
+void SetPose(EditorParticleEmitterDef &def, const float origin[3], const float forward[3],
+             const float up[3])
 {
     def.origin[0] = origin[0];
     def.origin[1] = origin[1];
     def.origin[2] = origin[2];
-
-    float dir[3] = { 0.0f, 0.0f, 1.0f };
-    if (category == QRAY_GPFX_SMOKE || category == QRAY_GPFX_FIRE)
-    {
-        const float worldUp[3] = { 0.0f, 0.0f, 1.0f };
-        NormalizeVec3(up, dir, worldUp);
-    }
-    else
-    {
-        const float fallback[3] = { 1.0f, 0.0f, 0.0f };
-        NormalizeVec3(forward, dir, fallback);
-    }
+    float dir[3];
+    const float fallback[3] = { 1.0f, 0.0f, 0.0f };
+    NormalizeVec3(forward, dir, fallback);
     def.direction[0] = dir[0];
     def.direction[1] = dir[1];
     def.direction[2] = dir[2];
+    (void)up;
+}
+
+void SetPoseFromStoredDirection(EditorParticleEmitterDef &def, const float origin[3],
+                                const float markerDirection[3])
+{
+    def.origin[0] = origin[0];
+    def.origin[1] = origin[1];
+    def.origin[2] = origin[2];
+    float fallback[3] = { 1.0f, 0.0f, 0.0f };
+    NormalizeVec3(def.direction, fallback, fallback);
+    float dir[3];
+    NormalizeVec3(markerDirection, dir, fallback);
+    def.direction[0] = dir[0];
+    def.direction[1] = dir[1];
+    def.direction[2] = dir[2];
+}
+
+bool AssetMatches(const std::string &filter, const std::string &asset)
+{
+    if (filter.empty() || filter == "*")
+    {
+        return true;
+    }
+    const std::string f = ToLower(filter);
+    const std::string a = ToLower(asset);
+    if (f == "*")
+    {
+        return true;
+    }
+    if (f.size() >= 2 && f.front() == '*' && f.back() == '*')
+    {
+        return a.find(f.substr(1, f.size() - 2)) != std::string::npos;
+    }
+    if (!f.empty() && f.front() == '*')
+    {
+        return a.size() >= f.size() - 1 &&
+               a.compare(a.size() - (f.size() - 1), f.size() - 1, f.substr(1)) == 0;
+    }
+    if (!f.empty() && f.back() == '*')
+    {
+        return a.size() >= f.size() - 1 &&
+               a.compare(0, f.size() - 1, f.substr(0, f.size() - 1)) == 0;
+    }
+    return a.find(f) != std::string::npos;
+}
+
+bool EntityMatches(const std::string &filter, const std::string &value)
+{
+    if (filter.empty() || filter == "*")
+    {
+        return true;
+    }
+    const std::string f = ToLower(filter);
+    const std::string v = ToLower(value);
+    return v == f || v.find(f) != std::string::npos;
+}
+
+int BindingScore(const EditorEffectBindingDef &b, const std::string &event,
+                 const std::string &asset, const std::string &entity, const std::string &cls)
+{
+    const std::string ev = ToLower(b.event);
+    if (!(ev.empty() || ev == "*"))
+    {
+        if (ev != ToLower(event))
+        {
+            return -1;
+        }
+    }
+    if (!b.asset.empty() && !AssetMatches(b.asset, asset))
+    {
+        return -1;
+    }
+    if (!b.targetEntity.empty() && !EntityMatches(b.targetEntity, entity))
+    {
+        return -1;
+    }
+    if (!b.targetClass.empty() && !EntityMatches(b.targetClass, cls))
+    {
+        return -1;
+    }
+    int score = 0;
+    if (!b.targetEntity.empty())
+    {
+        score += 8;
+    }
+    if (!b.targetClass.empty())
+    {
+        score += 4;
+    }
+    if (!ev.empty() && ev != "*")
+    {
+        score += 2;
+    }
+    if (!b.asset.empty() && b.asset != "*")
+    {
+        score += 1;
+    }
+    return score;
+}
+
+const EditorEffectBindingDef *FindBindingIn(const std::vector<EditorEffectBindingDef> &list,
+                                            const std::string &event, const std::string &asset,
+                                            const std::string &entity, const std::string &cls)
+{
+    const EditorEffectBindingDef *best = nullptr;
+    int bestScore = -1;
+    for (const EditorEffectBindingDef &b : list)
+    {
+        const int score = BindingScore(b, event, asset, entity, cls);
+        if (score > bestScore)
+        {
+            bestScore = score;
+            best = &b;
+        }
+    }
+    return best;
+}
+
+const EditorParticleEmitterDef *FindPresetEmitter(const std::string &name)
+{
+    auto it = g_presetIndex.find(name);
+    if (it == g_presetIndex.end() || it->second >= g_presets.size())
+    {
+        return nullptr;
+    }
+    return g_presets[it->second].enabled ? &g_presets[it->second].emitter : nullptr;
+}
+
+bool HasResolvableBindingIn(const std::vector<EditorEffectBindingDef> &list,
+                            const std::string &event, const std::string &asset)
+{
+    const EditorEffectBindingDef *b = FindBindingIn(list, event, asset, "", "");
+    return b != nullptr && FindPresetEmitter(b->preset) != nullptr;
+}
+
+bool HasAnyBinding(const std::string &event, const std::string &asset)
+{
+    if (!g_configLoaded)
+    {
+        return false;
+    }
+    return HasResolvableBindingIn(g_levelBindings, event, asset) ||
+           HasResolvableBindingIn(g_yamlBindings, event, asset) ||
+           HasResolvableBindingIn(g_defaultBindings, event, asset);
+}
+
+EditorParticleEmitterDef MakeBasePreset(EditorParticlePreset preset)
+{
+    EditorParticleEmitterDef def;
+    ApplyEditorParticlePreset(preset, def);
+    return def;
+}
+
+void AddBuiltInPresets()
+{
+    g_presets.clear();
+    g_presetIndex.clear();
+
+    auto add = [](EditorEffectPresetDef p) {
+        g_presetIndex[p.name] = g_presets.size();
+        g_presets.push_back(std::move(p));
+    };
+
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_muzzle_flash";
+        p.emitter = MakeBasePreset(EditorParticlePreset::ExplosionSparks);
+        p.emitter.preset = EditorParticlePreset::Custom;
+        p.emitter.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
+        p.emitter.coneHalfAngleDeg = 36.0f;
+        p.emitter.spawnRate = 0.0f;
+        p.emitter.burstCount = 8u;
+        p.emitter.speedMinUnits = 20.0f;
+        p.emitter.speedMaxUnits = 85.0f;
+        p.emitter.sizeStartMinUnits = 4.0f;
+        p.emitter.sizeStartMaxUnits = 8.0f;
+        p.emitter.sizeEndScale = 1.45f;
+        p.emitter.velocityStretch = 0.0f;
+        p.emitter.lifetimeMin = 0.06f;
+        p.emitter.lifetimeMax = 0.16f;
+        p.emitter.gravityScale = 0.1f;
+        p.emitter.drag = 2.5f;
+        p.emitter.restitution = 0.0f;
+        p.emitter.friction = 0.5f;
+        std::copy_n(std::array<float, 4>{ 1.0f, 0.84f, 0.52f, 1.0f }.data(), 4, p.emitter.colorStart);
+        std::copy_n(std::array<float, 4>{ 1.0f, 0.25f, 0.05f, 0.0f }.data(), 4, p.emitter.colorEnd);
+        p.emitter.emission = 24.0f;
+        p.emitter.spinSpeed = 2.0f;
+        p.emitter.additiveBlend = true;
+        p.emitter.selfLit = true;
+        p.emitter.leaveStain = false;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_sparks";
+        p.emitter = MakeBasePreset(EditorParticlePreset::MetalStrikeSparks);
+        p.emitter.spawnRate = 0.0f;
+        p.emitter.burstCount = 22u;
+        p.emitter.originJitterUnits = 2.0f;
+        p.emitter.sizeStartMinUnits = 1.2f;
+        p.emitter.sizeStartMaxUnits = 2.8f;
+        p.emitter.lifetimeMin = 0.35f;
+        p.emitter.lifetimeMax = 0.95f;
+        p.emitter.leaveStain = false;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_fire";
+        p.emitter = MakeBasePreset(EditorParticlePreset::FireEmbers);
+        p.emitter.spawnRate = 18.0f;
+        p.emitter.burstCount = 10u;
+        p.emitter.originJitterUnits = 2.0f;
+        p.emitter.sizeStartMinUnits = 2.0f;
+        p.emitter.sizeStartMaxUnits = 4.5f;
+        p.emitter.lifetimeMin = 0.8f;
+        p.emitter.lifetimeMax = 2.0f;
+        p.emitter.leaveStain = false;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_blood";
+        p.emitter = MakeBasePreset(EditorParticlePreset::QuakeRetroBlood);
+        p.emitter.preset = EditorParticlePreset::Custom;
+        p.emitter.spawnRate = 0.0f;
+        p.emitter.burstCount = 14u;
+        p.emitter.speedMinUnits = 60.0f;
+        p.emitter.speedMaxUnits = 180.0f;
+        p.emitter.sizeStartMinUnits = 1.5f;
+        p.emitter.sizeStartMaxUnits = 3.0f;
+        p.emitter.lifetimeMin = 0.5f;
+        p.emitter.lifetimeMax = 1.4f;
+        p.emitter.leaveStain = false;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_smoke";
+        p.emitter = MakeBasePreset(EditorParticlePreset::VolumetricSmoke);
+        p.emitter.spawnRate = 14.0f;
+        p.emitter.burstCount = 4u;
+        p.emitter.sizeStartMinUnits = 5.0f;
+        p.emitter.sizeStartMaxUnits = 9.0f;
+        p.emitter.sizeEndScale = 1.5f;
+        p.emitter.originJitterUnits = 1.0f;
+        for (int i = 0; i < 3; ++i) p.emitter.spawnBoxHalfExtents[i] = 0.0f;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_smoke_muzzle";
+        p.emitter = MakeBasePreset(EditorParticlePreset::VolumetricSmoke);
+        p.emitter.spawnRate = 15.0f;
+        p.emitter.burstCount = 1u;
+        p.emitter.lifetimeMin = 0.7f;
+        p.emitter.lifetimeMax = 1.0f;
+        p.emitter.speedMinUnits = 5.0f;
+        p.emitter.speedMaxUnits = 18.0f;
+        p.emitter.sizeStartMinUnits = 4.0f;
+        p.emitter.sizeStartMaxUnits = 8.0f;
+        p.emitter.sizeEndScale = 1.6f;
+        p.emitter.originJitterUnits = 1.0f;
+        for (int i = 0; i < 3; ++i) p.emitter.spawnBoxHalfExtents[i] = 0.0f;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_sparks_continuous";
+        p.emitter = MakeBasePreset(EditorParticlePreset::MetalStrikeSparks);
+        p.emitter.spawnRate = 12.0f;
+        p.emitter.burstCount = 1u;
+        p.emitter.originJitterUnits = 2.0f;
+        p.emitter.sizeStartMinUnits = 1.2f;
+        p.emitter.sizeStartMaxUnits = 2.8f;
+        p.emitter.lifetimeMin = 0.35f;
+        p.emitter.lifetimeMax = 0.95f;
+        p.emitter.leaveStain = false;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_smoke_puff";
+        p.emitter = MakeBasePreset(EditorParticlePreset::VolumetricSmoke);
+        p.emitter.spawnRate = 0.0f;
+        p.emitter.burstCount = 3u;
+        p.emitter.lifetimeMin = 0.7f;
+        p.emitter.lifetimeMax = 1.1f;
+        p.emitter.speedMinUnits = 5.0f;
+        p.emitter.speedMaxUnits = 18.0f;
+        p.emitter.sizeStartMinUnits = 4.0f;
+        p.emitter.sizeStartMaxUnits = 8.0f;
+        p.emitter.sizeEndScale = 1.5f;
+        p.emitter.originJitterUnits = 1.0f;
+        for (int i = 0; i < 3; ++i) p.emitter.spawnBoxHalfExtents[i] = 0.0f;
+        add(std::move(p));
+    }
+    {
+        EditorEffectPresetDef p;
+        p.name = "default_blood_wound";
+        p.emitter = MakeBasePreset(EditorParticlePreset::QuakeRetroBlood);
+        p.emitter.preset = EditorParticlePreset::Custom;
+        p.emitter.spawnRate = 8.0f;
+        p.emitter.burstCount = 1u;
+        p.emitter.speedMinUnits = 8.0f;
+        p.emitter.speedMaxUnits = 28.0f;
+        p.emitter.sizeStartMinUnits = 1.5f;
+        p.emitter.sizeStartMaxUnits = 3.0f;
+        p.emitter.lifetimeMin = 0.7f;
+        p.emitter.lifetimeMax = 1.6f;
+        p.emitter.leaveStain = false;
+        add(std::move(p));
+    }
+}
+
+void AddBuiltInBindings()
+{
+    auto add = [](const char *event, const char *asset, const char *preset, bool replace = true) {
+        EditorEffectBindingDef b;
+        b.event = event ? event : "";
+        b.asset = asset ? asset : "";
+        b.preset = preset ? preset : "";
+        b.replaceGlobal = replace;
+        g_defaultBindings.push_back(std::move(b));
+    };
+
+    add("weapon.muzzleflash", "", "default_muzzle_flash");
+    add("damage.blood", "", "default_blood");
+
+    add("particle.oneshot", "*muzzle*", "default_smoke_muzzle");
+    add("particle.oneshot", "*smoke*", "default_smoke_puff");
+    add("particle.oneshot", "*steam*", "default_smoke_puff");
+    add("particle.oneshot", "*dust*", "default_smoke_muzzle");
+    add("particle.oneshot", "*blood*", "default_blood");
+    add("particle.oneshot", "*gore*", "default_blood");
+    add("particle.oneshot", "*fire*", "default_fire");
+    add("particle.oneshot", "*flame*", "default_fire");
+    add("particle.oneshot", "*ember*", "default_fire");
+    add("particle.oneshot", "*spark*", "default_sparks");
+    add("particle.oneshot", "*", "default_smoke");
+    add("particle.continuous", "*muzzle*", "default_smoke_muzzle");
+    add("particle.continuous", "*smoke*", "default_smoke_muzzle");
+    add("particle.continuous", "*steam*", "default_smoke_muzzle");
+    add("particle.continuous", "*dust*", "default_smoke_muzzle");
+    add("particle.continuous", "*blood*", "default_blood_wound");
+    add("particle.continuous", "*gore*", "default_blood_wound");
+    add("particle.continuous", "*fire*", "default_fire");
+    add("particle.continuous", "*flame*", "default_fire");
+    add("particle.continuous", "*ember*", "default_fire");
+    add("particle.continuous", "*spark*", "default_sparks_continuous");
+    add("particle.continuous", "*", "default_smoke");
+
+    add("entity.particle_model", "*blood*", "default_blood");
+    add("entity.particle_model", "*gore*", "default_blood");
+    add("entity.particle_model", "*smoke*", "default_smoke");
+    add("entity.particle_model", "*steam*", "default_smoke");
+    add("entity.particle_model", "*dust*", "default_smoke");
+    add("entity.particle_model", "*fire*", "default_fire");
+    add("entity.particle_model", "*flame*", "default_fire");
+    add("entity.particle_model", "*ember*", "default_fire");
+    add("entity.particle_model", "*muzzle*", "default_muzzle_flash");
+    add("entity.particle_model", "*spark*", "default_sparks");
+    add("entity.particle_model", "*plasma*", "default_muzzle_flash");
+
+    add("entity.sprite", "*blood*", "default_blood");
+    add("entity.sprite", "*gore*", "default_blood");
+    add("entity.sprite", "*smoke*", "default_smoke");
+    add("entity.sprite", "*steam*", "default_smoke");
+    add("entity.sprite", "*dust*", "default_smoke");
+    add("entity.sprite", "*mist*", "default_smoke");
+    add("entity.sprite", "*fog*", "default_smoke");
+    add("entity.sprite", "*cloud*", "default_smoke");
+    add("entity.sprite", "*fire*", "default_fire");
+    add("entity.sprite", "*flame*", "default_fire");
+    add("entity.sprite", "*ember*", "default_fire");
+    add("entity.sprite", "*spark*", "default_sparks");
+    add("entity.sprite", "*muzzle*", "default_muzzle_flash");
+    add("entity.sprite", "*plasma*", "default_muzzle_flash");
+    add("entity.sprite", "*shot*", "default_muzzle_flash");
+    add("entity.sprite", "*tracer*", "default_sparks");
+}
+
+std::string DeriveLevelKey(const char *procPath)
+{
+    std::string key = procPath ? procPath : "";
+    for (char &c : key)
+    {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (key.rfind("maps/", 0) == 0)
+    {
+        key.erase(0, 5);
+    }
+    for (const char *ext : { ".proc", ".bsp" })
+    {
+        const size_t extLen = std::strlen(ext);
+        if (key.size() > extLen && key.compare(key.size() - extLen, extLen, ext) == 0)
+        {
+            key.resize(key.size() - extLen);
+            break;
+        }
+    }
+    return key;
+}
+
+void EnsureConfigLoaded(EditorSceneRuntime &runtime)
+{
+    const std::string levelKey = DeriveLevelKey(QrayScene_GetLoadedProcPath());
+    if (g_configLoaded && g_loadedLevelKey == levelKey)
+    {
+        return;
+    }
+    g_configLoaded = true;
+    g_loadedLevelKey = levelKey;
+    g_yamlBindings.clear();
+    g_defaultBindings.clear();
+    g_levelBindings = runtime.levelEffectBindings;
+    AddBuiltInPresets();
+    AddBuiltInBindings();
+
+    std::vector<uint8_t> bytes;
+    bool haveText = false;
+    std::string text;
+    if (QrayScene_GetAssets().ReadFile(kEffectsConfigFile, bytes) && !bytes.empty())
+    {
+        text.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+        haveText = true;
+    }
+    if (haveText)
+    {
+        std::vector<EditorEffectPresetDef> yamlPresets;
+        std::vector<EditorEffectBindingDef> yamlBindings;
+        ReadEditorGlobalEffectsYaml(text, yamlPresets, yamlBindings);
+        for (EditorEffectPresetDef &p : yamlPresets)
+        {
+            auto it = g_presetIndex.find(p.name);
+            if (it == g_presetIndex.end())
+            {
+                g_presetIndex[p.name] = g_presets.size();
+                g_presets.push_back(std::move(p));
+            }
+            else
+            {
+                g_presets[it->second] = std::move(p);
+            }
+        }
+        g_yamlBindings = std::move(yamlBindings);
+    }
 }
 
 uint32_t ResolveCluster(const EditorSceneRuntime &runtime, const float originUnits[3])
 {
     uint32_t cluster = ResolveEditorLightCluster(runtime.scene, originUnits);
     return cluster == QR_CLUSTER_NONE ? 0u : cluster;
+}
+
+std::string CombinedModelAssetName(const idRenderModel *model)
+{
+    std::string asset = model && model->Name() ? model->Name() : "";
+    const idRenderModelPrt *prt = dynamic_cast<const idRenderModelPrt *>(model);
+    if (prt)
+    {
+        const idDeclParticle *decl = prt->GetParticleSystem();
+        if (decl && decl->GetName())
+        {
+            asset += " ";
+            asset += decl->GetName();
+            for (int i = 0; i < decl->stages.Num(); ++i)
+            {
+                const idParticleStage *stage = decl->stages[i];
+                if (stage && stage->material && stage->material->GetName())
+                {
+                    asset += " ";
+                    asset += stage->material->GetName();
+                }
+            }
+        }
+    }
+    return asset;
+}
+
+bool MatchMarker(const EditorParticleEmitterDef &em, const std::string &event,
+                 const std::string &entity, const std::string &cls)
+{
+    if (!em.enabled || em.triggerMode != 1)
+    {
+        return false;
+    }
+    if (em.eventName.empty() && em.targetEntity.empty() && em.targetClass.empty())
+    {
+        return false;
+    }
+    if (!em.eventName.empty() && !AssetMatches(em.eventName, event))
+    {
+        return false;
+    }
+    if (!em.targetEntity.empty() && !EntityMatches(em.targetEntity, entity))
+    {
+        return false;
+    }
+    if (!em.targetClass.empty() && !EntityMatches(em.targetClass, cls))
+    {
+        return false;
+    }
+    return true;
+}
+
+void ResolveEvents(EditorSceneRuntime &runtime, const std::string &eventName,
+                   const std::string &asset, const std::string &entity,
+                   const std::string &cls, std::vector<ResolvedPreset> &out)
+{
+    out.clear();
+    bool suppressGlobal = false;
+    // 1. Level bindings have the highest priority.
+    if (const EditorEffectBindingDef *b =
+            FindBindingIn(g_levelBindings, eventName, asset, entity, cls))
+    {
+        if (const EditorParticleEmitterDef *em = FindPresetEmitter(b->preset))
+        {
+            ResolvedPreset r;
+            r.emitter = em;
+            r.binding = b;
+            r.scale = b->scale;
+            std::copy_n(b->offset, 3, r.offset);
+            r.replaceGlobal = b->replaceGlobal;
+            out.push_back(r);
+            if (b->replaceGlobal)
+            {
+                suppressGlobal = true;
+            }
+        }
+    }
+    if (suppressGlobal)
+    {
+        return;
+    }
+
+    // 2. Level markers triggered by events: they use their own world transform.
+    bool anyMarkerReplace = false;
+    for (const EditorParticleEmitterDef &marker : runtime.particleEmitters)
+    {
+        if (!MatchMarker(marker, eventName, entity, cls))
+        {
+            continue;
+        }
+        const EditorParticleEmitterDef *em = nullptr;
+        if (!marker.presetRef.empty())
+        {
+            em = FindPresetEmitter(marker.presetRef);
+        }
+        else
+        {
+            em = &marker;
+        }
+        if (!em)
+        {
+            continue;
+        }
+        ResolvedPreset r;
+        r.emitter = em;
+        r.scale = 1.0f;
+        r.replaceGlobal = marker.replaceGlobal;
+        r.fromMarker = true;
+        std::copy_n(marker.origin, 3, r.markerOrigin);
+        std::copy_n(marker.direction, 3, r.markerDirection);
+        out.push_back(r);
+        anyMarkerReplace = anyMarkerReplace || marker.replaceGlobal;
+    }
+    if (anyMarkerReplace)
+    {
+        return;
+    }
+
+    // 3. Global YAML bindings.
+    if (const EditorEffectBindingDef *b =
+            FindBindingIn(g_yamlBindings, eventName, asset, entity, cls))
+    {
+        if (const EditorParticleEmitterDef *em = FindPresetEmitter(b->preset))
+        {
+            ResolvedPreset r;
+            r.emitter = em;
+            r.binding = b;
+            r.scale = b->scale;
+            std::copy_n(b->offset, 3, r.offset);
+            r.replaceGlobal = b->replaceGlobal;
+            out.push_back(r);
+            return;
+        }
+    }
+    // 4. Built-in default bindings.
+    if (const EditorEffectBindingDef *b =
+            FindBindingIn(g_defaultBindings, eventName, asset, entity, cls))
+    {
+        if (const EditorParticleEmitterDef *em = FindPresetEmitter(b->preset))
+        {
+            ResolvedPreset r;
+            r.emitter = em;
+            r.binding = b;
+            r.scale = b->scale;
+            std::copy_n(b->offset, 3, r.offset);
+            r.replaceGlobal = b->replaceGlobal;
+            out.push_back(r);
+        }
+    }
+}
+
+bool ResolveEvent(EditorSceneRuntime &runtime, const std::string &eventName,
+                  const std::string &asset, const std::string &entity, const std::string &cls,
+                  ResolvedPreset &out)
+{
+    std::vector<ResolvedPreset> list;
+    ResolveEvents(runtime, eventName, asset, entity, cls, list);
+    if (list.empty())
+    {
+        return false;
+    }
+    out = list[0];
+    return true;
 }
 
 bool BuildEditorEmitterInfo(EditorSceneRuntime &runtime, QrInstance instance,
@@ -409,7 +796,28 @@ bool BuildEditorEmitterInfo(EditorSceneRuntime &runtime, QrInstance instance,
     {
         return false;
     }
-    const EditorParticleEmitterDef &def = runtime.particleEmitters[index];
+    const EditorParticleEmitterDef &marker = runtime.particleEmitters[index];
+    if (marker.triggerMode == 1)
+    {
+        return false;
+    }
+    EditorParticleEmitterDef def = marker;
+    if (!marker.presetRef.empty())
+    {
+        if (const EditorParticleEmitterDef *preset = FindPresetEmitter(marker.presetRef))
+        {
+            def = *preset;
+            def.name = marker.name;
+            def.enabled = marker.enabled;
+            std::copy_n(marker.origin, 3, def.origin);
+            std::copy_n(marker.direction, 3, def.direction);
+            def.cluster = marker.cluster;
+        }
+        else
+        {
+            def.enabled = false;
+        }
+    }
     const bool flickerBurstActive =
         def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && def.burstCount > 0u;
     if (!def.enabled || !(def.spawnRate > 0.0f || flickerBurstActive))
@@ -457,7 +865,11 @@ bool BuildEditorEmitterInfo(EditorSceneRuntime &runtime, QrInstance instance,
     return true;
 }
 
-bool BuildGameplayEmitterInfo(const GameplayEmitter &emitter, const EditorSceneRuntime &runtime,
+QrMaterial ResolvePresetMaterial(EditorSceneRuntime &runtime, QrInstance instance,
+                                 EditorAssetSource &assets, const EditorParticleEmitterDef &def);
+
+bool BuildGameplayEmitterInfo(const GameplayEmitter &emitter, EditorSceneRuntime &runtime,
+                              QrInstance instance, EditorAssetSource &assets,
                               QrParticleEmitterInfo &outInfo)
 {
     if (emitter.exhausted || emitter.def.spawnRate <= 0.0f)
@@ -468,7 +880,8 @@ bool BuildGameplayEmitterInfo(const GameplayEmitter &emitter, const EditorSceneR
     def.cluster = ResolveCluster(runtime, def.origin);
     outInfo = {};
     outInfo.spawnRate = def.spawnRate;
-    outInfo.burst = BuildEditorBurstQuakeUnits(def);
+    const QrMaterial mat = ResolvePresetMaterial(runtime, instance, assets, def);
+    outInfo.burst = BuildEditorBurstQuakeUnits(def, mat);
     outInfo.burst.cluster = def.cluster;
     EditorMetersParticleEmitter(outInfo);
     return true;
@@ -482,6 +895,73 @@ bool IsSmokeSnapshotModel(const idRenderModel *model)
     }
     const char *name = model->Name();
     return name && std::strstr(name, "_SmokeParticle_Snapshot_") != nullptr;
+}
+
+struct QueuedBurst
+{
+    EditorParticleEmitterDef def;
+    QrMaterial material = QR_NO_MATERIAL;
+};
+std::deque<QueuedBurst> g_pendingBursts;
+
+QrMaterial ResolvePresetMaterial(EditorSceneRuntime &runtime, QrInstance instance,
+                                 EditorAssetSource &assets, const EditorParticleEmitterDef &def)
+{
+    if (def.textureName.empty() || instance == nullptr)
+    {
+        return QR_NO_MATERIAL;
+    }
+    const int32_t texIdx = runtime.ResolveOrLoadTexture(instance, assets, def.textureName);
+    if (texIdx >= 0 && static_cast<size_t>(texIdx) < runtime.textureMaterials.size())
+    {
+        return runtime.textureMaterials[static_cast<size_t>(texIdx)];
+    }
+    return QR_NO_MATERIAL;
+}
+
+void QueueBurstDef(EditorParticleEmitterDef def, QrMaterial material = QR_NO_MATERIAL)
+{
+    if (g_pendingBursts.size() >= 512u)
+    {
+        g_pendingBursts.pop_front();
+    }
+    g_pendingBursts.push_back({ std::move(def), material });
+}
+
+bool ShouldSpawnBurstOnce(const std::string &key)
+{
+    auto it = g_spriteBurstSeen.find(key);
+    if (it != g_spriteBurstSeen.end() && it->second + 1 == g_frameSerial)
+    {
+        it->second = g_frameSerial;
+        return false;
+    }
+    g_spriteBurstSeen[key] = g_frameSerial;
+    return true;
+}
+
+void UpsertEmitter(uint64_t id, const std::string &sourceKey, const EditorParticleEmitterDef &def,
+                   float ttl)
+{
+    if (g_emitters.size() >= 1024u && g_emitters.find(id) == g_emitters.end())
+    {
+        return;
+    }
+    GameplayEmitter &emitter = g_emitters[id];
+    const bool isNew = emitter.sourceKey.empty();
+    emitter.sourceKey = sourceKey;
+    emitter.def = def;
+    emitter.persistent = false;
+    if (isNew)
+    {
+        emitter.ttl = ttl;
+        emitter.durationRemaining = -1.0f;
+        emitter.exhausted = false;
+    }
+    else if (ttl > emitter.ttl)
+    {
+        emitter.ttl = ttl;
+    }
 }
 
 const idDeclParticle *FindParticleDecl(const char *declName)
@@ -498,167 +978,119 @@ const idDeclParticle *FindParticleDecl(const char *declName)
     }
     const idDeclParticle *decl =
         static_cast<const idDeclParticle *>(declManager->FindType(DECL_PARTICLE, declName, false));
-    g_declCache.emplace(std::move(key), decl);
+    if (decl != nullptr)
+    {
+        g_declCache.emplace(std::move(key), decl);
+    }
     return decl;
 }
 
-QrayGameplayFxCategory ClassifyStage(const idDeclParticle *decl, const idParticleStage *stage)
+void ProcessGameplayEvent(EditorSceneRuntime &runtime, QrInstance instance,
+                          EditorAssetSource &assets, const GameplayEvent &ev)
 {
-    const char *declName = decl ? decl->GetName() : nullptr;
-    const char *matName = (stage && stage->material) ? stage->material->GetName() : nullptr;
-    QrayGameplayFxCategory cat = static_cast<QrayGameplayFxCategory>(
-        QrayGameplayFx_ClassifyName(declName, matName));
-    if (cat == QRAY_GPFX_NONE && declName)
+    const std::string asset = ev.assetName;
+    std::vector<ResolvedPreset> resolvedList;
+    ResolveEvents(runtime, ev.eventName, asset, ev.targetEntity, ev.targetClass, resolvedList);
+    for (const ResolvedPreset &resolved : resolvedList)
     {
-        cat = static_cast<QrayGameplayFxCategory>(QrayGameplayFx_ClassifyName(matName, declName));
-    }
-    return cat;
-}
-
-void QueueBurstTemplate(const GameplayTemplate &tpl)
-{
-    if (tpl.category == QRAY_GPFX_NONE)
-    {
-        return;
-    }
-    if (g_pendingBursts.size() >= 512u)
-    {
-        g_pendingBursts.pop_front();
-    }
-    g_pendingBursts.push_back(tpl);
-}
-
-void UpsertEmitter(uint64_t id, const GameplayTemplate &tpl, float ttl, bool persistent,
-                   float duration)
-{
-    if (g_emitters.size() >= 1024u && g_emitters.find(id) == g_emitters.end())
-    {
-        return;
-    }
-    GameplayEmitter &emitter = g_emitters[id];
-    const bool isNew = emitter.category == QRAY_GPFX_NONE;
-    emitter.category = tpl.category;
-    emitter.def = tpl.def;
-    emitter.persistent = persistent;
-    emitter.seenThisFrame = true;
-    if (isNew)
-    {
-        emitter.ttl = ttl;
-        emitter.durationRemaining = duration;
-        emitter.exhausted = false;
-    }
-    else if (ttl > emitter.ttl)
-    {
-        emitter.ttl = ttl;
-    }
-}
-
-void UpdateSpriteEntityEmitters(const struct viewDef_s *vd, float nowSeconds)
-{
-    if (!vd)
-    {
-        return;
-    }
-    for (auto it = g_spriteBurstSeen.begin(); it != g_spriteBurstSeen.end();)
-    {
-        if (nowSeconds - it->second > 2.0f)
-        {
-            it = g_spriteBurstSeen.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
-    }
-
-    for (int i = 0; i < vd->numDrawSurfs; ++i)
-    {
-        const drawSurf_t *ds = vd->drawSurfs[i];
-        if (!ds || !ds->material || !ds->space || !ds->space->entityDef)
+        if (!resolved.emitter)
         {
             continue;
         }
-        const idRenderModel *model = ds->space->entityDef->parms.hModel;
-        if (!model || IsSmokeSnapshotModel(model))
+        if (ev.continuous)
         {
-            continue;
-        }
-        if (model->IsStaticWorldModel())
-        {
-            continue;
-        }
-        if (dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
-        {
-            continue;
-        }
-        const idMaterial *mat = ds->material;
-        if (!mat->IsDrawn() || mat->GetSort() >= static_cast<float>(SS_POST_PROCESS) ||
-            mat->HasGui() || mat->IsFogLight() || mat->IsBlendLight() ||
-            mat->Deform() == DFRM_EYEBALL)
-        {
-            continue;
-        }
-        std::string normName = ToLower(mat->GetName() ? mat->GetName() : "");
-        if (normName.rfind("gui/", 0) == 0 || normName.rfind("guis/", 0) == 0)
-        {
-            continue;
-        }
-        if (!QrayGameplayFx_IsReplacedDrawSurf(ds, normName.c_str()))
-        {
-            continue;
-        }
-        const QrayGameplayFxCategory category =
-            static_cast<QrayGameplayFxCategory>(QrayGameplayFx_ClassifyName(normName.c_str(),
-                                                                            model ? model->Name() : nullptr));
-        if (category == QRAY_GPFX_NONE)
-        {
-            continue;
-        }
-        const int entityIndex = ds->space->entityDef->index;
-        const float origin[3] = {
-            ds->space->entityDef->parms.origin.x,
-            ds->space->entityDef->parms.origin.y,
-            ds->space->entityDef->parms.origin.z,
-        };
-        const idVec3 &fwd = ds->space->entityDef->parms.axis[0];
-        const idVec3 &up = ds->space->entityDef->parms.axis[2];
-        const float forward[3] = { fwd.x, fwd.y, fwd.z };
-        const float upf[3] = { up.x, up.y, up.z };
-
-        if (category == QRAY_GPFX_SMOKE || category == QRAY_GPFX_FIRE)
-        {
-            GameplayTemplate tpl;
-            tpl.category = category;
-            tpl.def = BuildTemplate(category, normName.c_str(), model ? model->Name() : nullptr,
-                                    nullptr, 1.0f);
-            SetTemplatePose(tpl.def, category, origin, forward, upf);
-            const uint64_t key = Fnv1a64("sprite:" + std::to_string(entityIndex) + ":" + normName);
-            UpsertEmitter(GameplayEmitterKey(key), tpl, kSpriteEntityTtlSeconds, false, -1.0f);
-        }
-        else
-        {
-            const uint64_t key = Fnv1a64("spriteburst:" + std::to_string(entityIndex) + ":" + normName);
-            if (g_spriteBurstSeen.find(std::to_string(key)) == g_spriteBurstSeen.end())
+            EditorParticleEmitterDef def = *resolved.emitter;
+            ScaleDef(def, resolved.scale * ev.scale);
+            float o[3] = { ev.origin[0] + resolved.offset[0], ev.origin[1] + resolved.offset[1],
+                           ev.origin[2] + resolved.offset[2] };
+            if (resolved.fromMarker)
             {
-                GameplayTemplate tpl;
-                tpl.category = category;
-                tpl.def = BuildTemplate(category, normName.c_str(), model ? model->Name() : nullptr,
-                                        nullptr, 1.0f);
-                tpl.def.spawnRate = 0.0f;
-                SetTemplatePose(tpl.def, category, origin, forward, upf);
-                QueueBurstTemplate(tpl);
-                g_spriteBurstSeen.emplace(std::to_string(key), nowSeconds);
+                SetPoseFromStoredDirection(def, resolved.markerOrigin, resolved.markerDirection);
             }
+            else
+            {
+                SetPose(def, o, ev.forward, ev.up);
+            }
+            if (def.spawnRate <= 0.0f)
+            {
+                const float life = std::max(0.25f, def.lifetimeMax);
+                def.spawnRate = std::clamp(static_cast<float>(std::max(1u, def.burstCount)) / life,
+                                           1.0f, 30.0f);
+            }
+            std::string sourceKey = ev.eventName + ":" + asset + ":" + ev.targetEntity + ":" +
+                                    ev.targetClass;
+            uint64_t id = 0;
+            constexpr float kReuseRadiusUnits = 24.0f;
+            const float radiusSq = kReuseRadiusUnits * kReuseRadiusUnits;
+            for (const auto &kv : g_emitters)
+            {
+                if (kv.second.sourceKey != sourceKey)
+                {
+                    continue;
+                }
+                const float dx = kv.second.def.origin[0] - def.origin[0];
+                const float dy = kv.second.def.origin[1] - def.origin[1];
+                const float dz = kv.second.def.origin[2] - def.origin[2];
+                if (dx * dx + dy * dy + dz * dz <= radiusSq)
+                {
+                    id = kv.first;
+                    break;
+                }
+            }
+            if (id == 0)
+            {
+                id = GameplayEmitterKey(Fnv1a64(sourceKey + ":" + std::to_string(ev.startTime) + ":" +
+                                                 std::to_string(static_cast<int>(def.origin[0])) + ":" +
+                                                 std::to_string(static_cast<int>(def.origin[1])) + ":" +
+                                                 std::to_string(static_cast<int>(def.origin[2]))));
+            }
+            UpsertEmitter(id, sourceKey, def, kGameplayEmitterTtlSeconds);
+            continue;
         }
+        if (resolved.fromMarker)
+        {
+            EditorParticleEmitterDef def = *resolved.emitter;
+            ScaleDef(def, resolved.scale * ev.scale);
+            SetPoseFromStoredDirection(def, resolved.markerOrigin, resolved.markerDirection);
+            def.spawnRate = 0.0f;
+            def.burstCount = std::clamp(def.burstCount, 1u, 64u);
+            QueueBurstDef(std::move(def), ResolvePresetMaterial(runtime, instance, assets, *resolved.emitter));
+            continue;
+        }
+        EditorParticleEmitterDef def = *resolved.emitter;
+        ScaleDef(def, resolved.scale * ev.scale);
+        const float o[3] = { ev.origin[0] + resolved.offset[0], ev.origin[1] + resolved.offset[1],
+                             ev.origin[2] + resolved.offset[2] };
+        SetPose(def, o, ev.forward, ev.up);
+        def.spawnRate = 0.0f;
+        def.burstCount = std::clamp(def.burstCount, 1u, 64u);
+        QueueBurstDef(std::move(def), ResolvePresetMaterial(runtime, instance, assets, *resolved.emitter));
     }
 }
 
-void UpdateParticleModelEmitters(const struct viewDef_s *vd)
+void TransformLocalDirection(const idMat3 &axis, const float local[3], float out[3])
+{
+    float lx = local[0], ly = local[1], lz = local[2];
+    const float lenSq = lx * lx + ly * ly + lz * lz;
+    if (!std::isfinite(lenSq) || lenSq < 1e-8f)
+    {
+        lx = 1.0f;
+        ly = 0.0f;
+        lz = 0.0f;
+    }
+    out[0] = axis[0].x * lx + axis[1].x * ly + axis[2].x * lz;
+    out[1] = axis[0].y * lx + axis[1].y * ly + axis[2].y * lz;
+    out[2] = axis[0].z * lx + axis[1].z * ly + axis[2].z * lz;
+}
+
+void UpdateParticleModelEmitters(const struct viewDef_s *vd, EditorSceneRuntime &runtime,
+                                 QrInstance instance, EditorAssetSource &assets)
 {
     if (!vd || !vd->renderWorld)
     {
         return;
     }
+    const float viewTimeSec = static_cast<float>(vd->renderView.time) * 0.001f;
     idRenderWorldLocal *world = vd->renderWorld;
     for (int i = 0; i < world->entityDefs.Num(); ++i)
     {
@@ -673,115 +1105,173 @@ void UpdateParticleModelEmitters(const struct viewDef_s *vd)
             continue;
         }
         const idDeclParticle *decl = prt->GetParticleSystem();
-        if (!decl)
+        if (!decl || !decl->GetName())
         {
             continue;
         }
-        const float origin[3] = { ent->parms.origin.x, ent->parms.origin.y, ent->parms.origin.z };
-        const idVec3 &fwd = ent->parms.axis[0];
-        const idVec3 &up = ent->parms.axis[2];
-        const float forward[3] = { fwd.x, fwd.y, fwd.z };
-        const float upf[3] = { up.x, up.y, up.z };
-
+        const float stopTime = ent->parms.shaderParms[SHADERPARM_PARTICLE_STOPTIME];
+        if (stopTime > 0.0f && viewTimeSec >= stopTime - 0.001f)
+        {
+            continue;
+        }
+        const std::string asset = CombinedModelAssetName(prt);
+        ResolvedPreset resolved;
+        if (!ResolveEvent(runtime, "entity.particle_model", asset, "", "", resolved) ||
+            !resolved.emitter)
+        {
+            continue;
+        }
+        bool looping = false;
         for (int stageIdx = 0; stageIdx < decl->stages.Num(); ++stageIdx)
         {
             const idParticleStage *stage = decl->stages[stageIdx];
-            if (!stage || !stage->material || stage->cycleMsec <= 0)
+            if (stage && stage->cycles <= 0.0f)
             {
-                continue;
+                looping = true;
+                break;
             }
-            const QrayGameplayFxCategory cat = ClassifyStage(decl, stage);
-            if (cat == QRAY_GPFX_NONE)
+        }
+        const idVec3 &up = ent->parms.axis[2];
+        const float origin[3] = { ent->parms.origin.x, ent->parms.origin.y, ent->parms.origin.z };
+        const float upf[3] = { up.x, up.y, up.z };
+        if (looping)
+        {
+            EditorParticleEmitterDef def = *resolved.emitter;
+            ScaleDef(def, resolved.scale);
+            float localDir[3] = { def.direction[0], def.direction[1], def.direction[2] };
+            float worldDir[3];
+            TransformLocalDirection(ent->parms.axis, localDir, worldDir);
+            SetPose(def, origin, worldDir, upf);
+            if (def.spawnRate <= 0.0f)
             {
-                continue;
+                const float life = std::max(0.25f, def.lifetimeMax);
+                def.spawnRate = std::clamp(static_cast<float>(std::max(1u, def.burstCount)) / life,
+                                           1.0f, 30.0f);
             }
-            GameplayTemplate tpl;
-            tpl.category = cat;
-            tpl.def = BuildTemplate(cat, stage->material ? stage->material->GetName() : nullptr,
-                                    decl->GetName(), stage, 1.0f);
-            SetTemplatePose(tpl.def, cat, origin, forward, upf);
+            const uint64_t id = GameplayEmitterKey(Fnv1a64(std::string("pm:") +
+                                                           std::to_string(ent->index)));
+            auto it = g_emitters.find(id);
+            if (it == g_emitters.end())
+            {
+                if (g_emitters.size() >= 1024u)
+                {
+                    continue;
+                }
+                GameplayEmitter &em = g_emitters[id];
+                em.sourceKey = "pm:" + std::to_string(ent->index);
+                em.def = def;
+                em.persistent = true;
+                em.ttl = 1.0f;
+                em.seenThisFrame = true;
+                em.durationRemaining = -1.0f;
+            }
+            else
+            {
+                it->second.def = def;
+                it->second.seenThisFrame = true;
+                it->second.persistent = true;
+            }
+        }
+        else
+        {
+            const std::string key = "pm:" + std::to_string(ent->index) + ":" + asset;
+            if (ShouldSpawnBurstOnce(key))
+            {
+                EditorParticleEmitterDef def = *resolved.emitter;
+                ScaleDef(def, resolved.scale);
+                float localDir[3] = { def.direction[0], def.direction[1], def.direction[2] };
+                float worldDir[3];
+                TransformLocalDirection(ent->parms.axis, localDir, worldDir);
+                SetPose(def, origin, worldDir, upf);
+                def.spawnRate = 0.0f;
+                def.burstCount = std::clamp(def.burstCount, 1u, 64u);
+                QueueBurstDef(std::move(def),
+                              ResolvePresetMaterial(runtime, instance, assets, *resolved.emitter));
+            }
+        }
+    }
+}
 
-            const uint64_t key = Fnv1a64("prt:" + std::to_string(ent->index) + ":" +
-                                         std::to_string(stageIdx));
-            const uint64_t id = GameplayEmitterKey(key);
-            float duration = -1.0f;
-            if (stage->cycles > 0.0f && stage->cycleMsec > 0)
+void UpdateSpriteEntityEmitters(const struct viewDef_s *vd, EditorSceneRuntime &runtime,
+                                QrInstance instance, EditorAssetSource &assets)
+{
+    if (!vd)
+    {
+        return;
+    }
+    for (int i = 0; i < vd->numDrawSurfs; ++i)
+    {
+        const drawSurf_t *ds = vd->drawSurfs[i];
+        if (!ds || !ds->material || !ds->space || !ds->space->entityDef)
+        {
+            continue;
+        }
+        const idRenderModel *model = ds->space->entityDef->parms.hModel;
+        if (!model || IsSmokeSnapshotModel(model) ||
+            dynamic_cast<const idRenderModelPrt *>(model) != nullptr ||
+            model->IsStaticWorldModel())
+        {
+            continue;
+        }
+        const idMaterial *mat = ds->material;
+        if (!mat->IsDrawn() || mat->GetSort() == static_cast<float>(SS_DECAL) ||
+            mat->GetSort() == static_cast<float>(SS_SUBVIEW) || mat->HasGui() ||
+            mat->IsFogLight() || mat->IsBlendLight() || mat->Deform() == DFRM_EYEBALL)
+        {
+            continue;
+        }
+        std::string normName = ToLower(mat->GetName() ? mat->GetName() : "");
+        if (normName.rfind("gui/", 0) == 0 || normName.rfind("guis/", 0) == 0)
+        {
+            continue;
+        }
+        if (!QrayGameplayFx_IsEffectParticleDrawSurf(ds))
+        {
+            continue;
+        }
+        const std::string asset = normName + " " + (model->Name() ? model->Name() : "");
+        ResolvedPreset resolved;
+        if (!ResolveEvent(runtime, "entity.sprite", asset, "", "", resolved) ||
+            !resolved.emitter)
+        {
+            continue;
+        }
+        const idVec3 &up = ds->space->entityDef->parms.axis[2];
+        const float origin[3] = { ds->space->entityDef->parms.origin.x,
+                                  ds->space->entityDef->parms.origin.y,
+                                  ds->space->entityDef->parms.origin.z };
+        const float upf[3] = { up.x, up.y, up.z };
+        const std::string baseKey = std::to_string(ds->space->entityDef->index) + ":" + normName;
+        float localDir[3] = { resolved.emitter->direction[0], resolved.emitter->direction[1],
+                              resolved.emitter->direction[2] };
+        float worldDir[3];
+        TransformLocalDirection(ds->space->entityDef->parms.axis, localDir, worldDir);
+        if (resolved.emitter->spawnRate > 0.0f)
+        {
+            EditorParticleEmitterDef def = *resolved.emitter;
+            ScaleDef(def, resolved.scale);
+            SetPose(def, origin, worldDir, upf);
+            const uint64_t id = GameplayEmitterKey(Fnv1a64("sprite:" + baseKey));
+            UpsertEmitter(id, "sprite:" + baseKey, def, kSpriteEntityTtlSeconds);
+        }
+        else
+        {
+            const std::string seenKey = "spriteburst:" + baseKey;
+            if (ShouldSpawnBurstOnce(seenKey))
             {
-                duration = stage->cycles * static_cast<float>(stage->cycleMsec) * 0.001f;
-            }
-            const bool existed = g_emitters.find(id) != g_emitters.end();
-            UpsertEmitter(id, tpl, 1.0f, true, duration);
-            if (!existed && stage->spawnBunching <= 0.001f && stage->totalParticles > 0)
-            {
-                // A stage with zero bunching emits its whole count in one instant.
-                GameplayTemplate burst = tpl;
-                burst.def.spawnRate = 0.0f;
-                burst.def.burstCount =
-                    static_cast<uint32_t>(std::clamp(stage->totalParticles, 1, 32));
-                QueueBurstTemplate(burst);
-                g_emitters[id].exhausted = true;
+                EditorParticleEmitterDef def = *resolved.emitter;
+                ScaleDef(def, resolved.scale);
+                SetPose(def, origin, worldDir, upf);
+                def.spawnRate = 0.0f;
+                def.burstCount = std::clamp(def.burstCount, 1u, 64u);
+                QueueBurstDef(std::move(def),
+                              ResolvePresetMaterial(runtime, instance, assets, *resolved.emitter));
             }
         }
     }
 }
 
 } // namespace
-
-int QrayGameplayFx_ClassifyName(const char *assetName, const char *materialName)
-{
-    std::string combined;
-    if (assetName && *assetName)
-    {
-        combined += ToLower(assetName);
-    }
-    if (materialName && *materialName)
-    {
-        if (!combined.empty())
-        {
-            combined.push_back(' ');
-        }
-        combined += ToLower(materialName);
-    }
-    return static_cast<int>(ClassifyLower(combined));
-}
-
-bool QrayGameplayFx_IsReplacedMaterial(const char *materialName, const char *contextName)
-{
-    return QrayGameplayFx_ClassifyName(materialName, contextName) != QRAY_GPFX_NONE;
-}
-
-bool QrayGameplayFx_IsReplacedDrawSurf(const struct drawSurf_s *ds, const char *normMatName)
-{
-    if (!ds || !ds->material || !ds->space || !ds->space->entityDef)
-    {
-        return false;
-    }
-    const idMaterial *mat = ds->material;
-    const idRenderEntityLocal *ent = ds->space->entityDef;
-    const idRenderModel *model = ent->parms.hModel;
-    if (IsSmokeSnapshotModel(model))
-    {
-        return true;
-    }
-    const idRenderModelPrt *prt = dynamic_cast<const idRenderModelPrt *>(model);
-    if (!prt && (mat->GetSort() == static_cast<float>(SS_DECAL) || mat->HasGui()))
-    {
-        return false;
-    }
-    const char *context = model ? model->Name() : nullptr;
-    if (prt)
-    {
-        const idDeclParticle *decl = prt->GetParticleSystem();
-        if (decl)
-        {
-            context = decl->GetName();
-        }
-    }
-    std::string matName = normMatName && *normMatName
-                              ? ToLower(normMatName)
-                              : ToLower(mat->GetName() ? mat->GetName() : "");
-    return QrayGameplayFx_ClassifyName(matName.c_str(), context) != QRAY_GPFX_NONE;
-}
 
 bool QrayGameplayFx_IsEffectParticleDrawSurf(const struct drawSurf_s *ds)
 {
@@ -810,121 +1300,125 @@ bool QrayGameplayFx_IsEffectParticleDrawSurf(const struct drawSurf_s *ds)
     return false;
 }
 
+bool QrayGameplayFx_IsReplacedDrawSurf(const struct drawSurf_s *ds, const char *normMatName)
+{
+    if (!ds || !ds->material || !ds->space || !ds->space->entityDef)
+    {
+        return false;
+    }
+    const idMaterial *mat = ds->material;
+    const idRenderEntityLocal *ent = ds->space->entityDef;
+    const idRenderModel *model = ent->parms.hModel;
+    if (IsSmokeSnapshotModel(model))
+    {
+        return true;
+    }
+    const idRenderModelPrt *prt = dynamic_cast<const idRenderModelPrt *>(model);
+    if (prt)
+    {
+        const std::string asset = CombinedModelAssetName(model);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return HasAnyBinding("entity.particle_model", asset);
+    }
+    if (mat->GetSort() == static_cast<float>(SS_DECAL) || mat->HasGui() ||
+        !QrayGameplayFx_IsEffectParticleDrawSurf(ds))
+    {
+        return false;
+    }
+    std::string matName = normMatName && *normMatName
+                              ? ToLower(normMatName)
+                              : ToLower(mat->GetName() ? mat->GetName() : "");
+    const std::string asset = matName + " " + (model && model->Name() ? model->Name() : "");
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return HasAnyBinding("entity.sprite", asset);
+}
+
+void QrayGameplayFx_ReloadConfig(void)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_configLoaded = false;
+    g_loadedLevelKey.clear();
+}
+
 void QrayGameplayFx_Reset(void)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_pendingEvents.clear();
     g_pendingBursts.clear();
     g_emitters.clear();
     g_spriteBurstSeen.clear();
     g_declCache.clear();
+    g_presets.clear();
+    g_presetIndex.clear();
+    g_yamlBindings.clear();
+    g_defaultBindings.clear();
+    g_levelBindings.clear();
+    g_configLoaded = false;
+    g_loadedLevelKey.clear();
+    g_frameSerial = 1;
+}
+
+void QrayGameplayFx_Event(const char *eventName, const char *assetName,
+                          const char *targetEntity, const char *targetClass,
+                          const float origin[3], const float forward[3], const float up[3],
+                          float scale)
+{
+    if (!eventName || !*eventName || !origin || !forward || !up || !std::isfinite(scale) ||
+        scale <= 0.0f)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_pendingEvents.size() >= 2048u)
+    {
+        g_pendingEvents.pop_front();
+    }
+    GameplayEvent ev;
+    ev.eventName = eventName;
+    ev.assetName = assetName ? assetName : "";
+    ev.targetEntity = targetEntity ? targetEntity : "";
+    ev.targetClass = targetClass ? targetClass : "";
+    std::copy_n(origin, 3, ev.origin);
+    std::copy_n(forward, 3, ev.forward);
+    std::copy_n(up, 3, ev.up);
+    ev.scale = scale;
+    ev.oneShot = true;
+    ev.continuous = false;
+    g_pendingEvents.push_back(std::move(ev));
 }
 
 void QrayGameplayFx_EmitParticleDecl(const char *declName, int startTime,
+                                     const char *targetEntity, const char *targetClass,
                                      const float origin[3], const float forward[3],
                                      const float up[3], bool oneShot, float scale)
 {
-    if (!declName || !origin || !forward || !up || !std::isfinite(scale) || scale <= 0.0f)
+    if (!declName || !*declName || !origin || !forward || !up || !std::isfinite(scale) ||
+        scale <= 0.0f)
     {
         return;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
-    const idDeclParticle *decl = FindParticleDecl(declName);
-    if (!decl)
+    if (!FindParticleDecl(declName))
     {
         return;
     }
-    for (int stageIdx = 0; stageIdx < decl->stages.Num(); ++stageIdx)
+    if (g_pendingEvents.size() >= 2048u)
     {
-        const idParticleStage *stage = decl->stages[stageIdx];
-        if (!stage || !stage->material || stage->cycleMsec <= 0)
-        {
-            continue;
-        }
-        QrayGameplayFxCategory cat = ClassifyStage(decl, stage);
-        if (cat == QRAY_GPFX_NONE)
-        {
-            // idSmokeParticles is the dynamic particle-decl path (wounds, muzzle smoke,
-            // projectile trails, dust). Anything not named for a specific effect stays smoke.
-            cat = QRAY_GPFX_SMOKE;
-        }
-        GameplayTemplate tpl;
-        tpl.category = cat;
-        tpl.scale = scale;
-        tpl.def = BuildTemplate(cat, stage->material ? stage->material->GetName() : nullptr,
-                                decl->GetName(), stage, scale);
-        SetTemplatePose(tpl.def, cat, origin, forward, up);
-        if (oneShot)
-        {
-            tpl.def.spawnRate = 0.0f;
-            if (stage->spawnBunching <= 0.001f && stage->totalParticles > 0)
-            {
-                tpl.def.burstCount = static_cast<uint32_t>(std::clamp(stage->totalParticles, 1, 32));
-            }
-            else
-            {
-                tpl.def.burstCount = 1u;
-            }
-            QueueBurstTemplate(tpl);
-        }
-        else
-        {
-            const std::string sourceKey =
-                std::string(declName) + ":" + std::to_string(stageIdx) + ":" +
-                std::to_string(static_cast<int>(cat));
-            uint64_t id = 0;
-            constexpr float kReuseRadiusUnits = 96.0f;
-            const float radiusSq = kReuseRadiusUnits * kReuseRadiusUnits;
-            for (const auto &kv : g_emitters)
-            {
-                if (kv.second.persistent || kv.second.sourceKey != sourceKey)
-                {
-                    continue;
-                }
-                const float dx = kv.second.def.origin[0] - origin[0];
-                const float dy = kv.second.def.origin[1] - origin[1];
-                const float dz = kv.second.def.origin[2] - origin[2];
-                if (dx * dx + dy * dy + dz * dz <= radiusSq)
-                {
-                    id = kv.first;
-                    break;
-                }
-            }
-            if (id == 0)
-            {
-                const uint64_t hash =
-                    Fnv1a64(sourceKey + ":" + std::to_string(startTime) + ":" +
-                            std::to_string(static_cast<int>(origin[0])) + ":" +
-                            std::to_string(static_cast<int>(origin[1])) + ":" +
-                            std::to_string(static_cast<int>(origin[2])));
-                id = GameplayEmitterKey(hash);
-            }
-            UpsertEmitter(id, tpl, kGameplayEmitterTtlSeconds, false, -1.0f);
-            g_emitters[id].sourceKey = sourceKey;
-        }
+        g_pendingEvents.pop_front();
     }
-}
-
-void QrayGameplayFx_SpawnBurst(const char *assetName, const float origin[3],
-                               const float forward[3], const float up[3], float scale)
-{
-    if (!assetName || !origin || !forward || !up || !std::isfinite(scale) || scale <= 0.0f)
-    {
-        return;
-    }
-    const QrayGameplayFxCategory cat =
-        static_cast<QrayGameplayFxCategory>(QrayGameplayFx_ClassifyName(assetName, nullptr));
-    if (cat == QRAY_GPFX_NONE)
-    {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    GameplayTemplate tpl;
-    tpl.category = cat;
-    tpl.scale = scale;
-    tpl.def = BuildTemplate(cat, nullptr, assetName, nullptr, scale);
-    tpl.def.spawnRate = 0.0f;
-    SetTemplatePose(tpl.def, cat, origin, forward, up);
-    QueueBurstTemplate(tpl);
+    GameplayEvent ev;
+    ev.eventName = oneShot ? "particle.oneshot" : "particle.continuous";
+    ev.assetName = declName;
+    ev.targetEntity = targetEntity ? targetEntity : "";
+    ev.targetClass = targetClass ? targetClass : "";
+    std::copy_n(origin, 3, ev.origin);
+    std::copy_n(forward, 3, ev.forward);
+    std::copy_n(up, 3, ev.up);
+    ev.scale = scale;
+    ev.oneShot = oneShot;
+    ev.continuous = !oneShot;
+    ev.startTime = startTime;
+    g_pendingEvents.push_back(std::move(ev));
 }
 
 void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runtime,
@@ -936,16 +1430,40 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
         return;
     }
     const float dt = std::clamp(frameDt, 0.0f, 0.1f);
-    std::deque<GameplayTemplate> bursts;
+    (void)timeSeconds;
+
+    std::deque<GameplayEvent> events;
+    std::deque<QueuedBurst> bursts;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        EnsureConfigLoaded(runtime);
+        events.swap(g_pendingEvents);
+        ++g_frameSerial;
+        if (g_frameSerial == 0)
+        {
+            g_frameSerial = 1;
+        }
         for (auto &kv : g_emitters)
         {
             kv.second.seenThisFrame = false;
         }
-        UpdateParticleModelEmitters(vd);
-        UpdateSpriteEntityEmitters(vd, timeSeconds);
-
+        for (const GameplayEvent &ev : events)
+        {
+            ProcessGameplayEvent(runtime, instance, assets, ev);
+        }
+        UpdateParticleModelEmitters(vd, runtime, instance, assets);
+        UpdateSpriteEntityEmitters(vd, runtime, instance, assets);
+        for (auto it = g_spriteBurstSeen.begin(); it != g_spriteBurstSeen.end();)
+        {
+            if (it->second + 1 < g_frameSerial)
+            {
+                it = g_spriteBurstSeen.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
         for (auto it = g_emitters.begin(); it != g_emitters.end();)
         {
             GameplayEmitter &emitter = it->second;
@@ -986,9 +1504,8 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
     }
 
     std::vector<QrParticleEmitterInfo> emitters;
-    emitters.reserve(runtime.particleEmitters.size() + g_emitters.size() + 32);
-
-    for (size_t i = 0; i < runtime.particleEmitters.size(); ++i)
+    emitters.reserve(runtime.particleEmitters.size() + 128u + 32u);
+    for (size_t i = 0; i < runtime.particleEmitters.size() && emitters.size() < 96u; ++i)
     {
         QrParticleEmitterInfo info;
         if (BuildEditorEmitterInfo(runtime, instance, assets, i, info))
@@ -996,7 +1513,6 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
             emitters.push_back(info);
         }
     }
-
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (const auto &kv : g_emitters)
@@ -1006,7 +1522,7 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
                 break;
             }
             QrParticleEmitterInfo info;
-            if (BuildGameplayEmitterInfo(kv.second, runtime, info))
+            if (BuildGameplayEmitterInfo(kv.second, runtime, instance, assets, info))
             {
                 info.uniqueID = kv.first;
                 emitters.push_back(info);
@@ -1029,11 +1545,12 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
     qrUploadParticleEmitters(instance, static_cast<uint32_t>(emitters.size()),
                              emitters.empty() ? nullptr : emitters.data());
 
-    for (GameplayTemplate &tpl : bursts)
+    for (QueuedBurst &qb : bursts)
     {
-        tpl.def.cluster = ResolveCluster(runtime, tpl.def.origin);
-        QrParticleBurstInfo burst = BuildEditorBurstQuakeUnits(tpl.def);
-        burst.cluster = tpl.def.cluster;
+        EditorParticleEmitterDef def = qb.def;
+        def.cluster = ResolveCluster(runtime, def.origin);
+        QrParticleBurstInfo burst = BuildEditorBurstQuakeUnits(def, qb.material);
+        burst.cluster = def.cluster;
         EditorMetersParticleBurst(burst);
         qrSpawnParticleBurst(instance, &burst);
     }

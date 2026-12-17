@@ -2181,6 +2181,8 @@ idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl
 ====================
 */
 void idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl( const char *declName, int startTime,
+														  const char *targetEntity,
+														  const char *targetClass,
 														  const idVec3 &origin, const idMat3 &axis,
 														  bool oneShot, float scale ) {
 #ifdef D3_QUAKERAY
@@ -2192,17 +2194,20 @@ void idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl( const char *declName, 
 	const float org[3] = { origin.x, origin.y, origin.z };
 	const float fwd[3] = { forward.x, forward.y, forward.z };
 	const float upv[3] = { up.x, up.y, up.z };
-	::QrayGameplayFx_EmitParticleDecl( declName, startTime, org, fwd, upv, oneShot, scale );
+	::QrayGameplayFx_EmitParticleDecl( declName, startTime, targetEntity, targetClass, org, fwd,
+									   upv, oneShot, scale );
 #endif
 }
 
 /*
 ====================
-idRenderWorldLocal::QrayGameplayFx_SpawnBurst
+idRenderWorldLocal::QrayGameplayFx_Event
 ====================
 */
-void idRenderWorldLocal::QrayGameplayFx_SpawnBurst( const char *assetName, const idVec3 &origin,
-													const idMat3 &axis, float scale ) {
+void idRenderWorldLocal::QrayGameplayFx_Event( const char *eventName, const char *assetName,
+											   const char *targetEntity, const char *targetClass,
+											   const idVec3 &origin, const idMat3 &axis,
+											   float scale ) {
 #ifdef D3_QUAKERAY
 	if ( !R_UseQuakeRay() ) {
 		return;
@@ -2212,6 +2217,7 @@ void idRenderWorldLocal::QrayGameplayFx_SpawnBurst( const char *assetName, const
 	const float org[3] = { origin.x, origin.y, origin.z };
 	const float fwd[3] = { forward.x, forward.y, forward.z };
 	const float upv[3] = { up.x, up.y, up.z };
-	::QrayGameplayFx_SpawnBurst( assetName, org, fwd, upv, scale );
+	::QrayGameplayFx_Event( eventName, assetName, targetEntity, targetClass, org, fwd, upv,
+						   scale );
 #endif
 }

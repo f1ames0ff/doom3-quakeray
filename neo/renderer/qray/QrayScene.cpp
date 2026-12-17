@@ -12,6 +12,7 @@
 #include "renderer/qray/QrayConsole.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
 
@@ -1074,6 +1075,7 @@ void QrayScene_ReloadConfigAndSkyFromDisk(void)
     }
     ClearLiveSettingCvarModifiedFlags();
     QrayConsole_SyncCvarsFromRuntime(g_runtime, false);
+    QrayGameplayFx_ReloadConfig();
     QrayScene_RebuildDtalAndLights(true);
 }
 

@@ -1967,14 +1967,14 @@ void idWeapon::PresentWeapon( bool showViewModel ) {
 			muzzleAxis = playerViewAxis;
 		}
 		// spit out a particle
-		if ( !gameLocal.smokeParticles->EmitSmoke( weaponSmoke, weaponSmokeStartTime, gameLocal.random.RandomFloat(), muzzleOrigin, muzzleAxis ) ) {
+		if ( !gameLocal.smokeParticles->EmitSmoke( weaponSmoke, weaponSmokeStartTime, gameLocal.random.RandomFloat(), muzzleOrigin, muzzleAxis , owner ? owner->GetName() : NULL, owner ? owner->spawnArgs.GetString( "classname" ) : NULL) ) {
 			weaponSmokeStartTime = ( continuousSmoke ) ? gameLocal.time : 0;
 		}
 	}
 
 	if ( showViewModel && strikeSmoke && strikeSmokeStartTime != 0 ) {
 		// spit out a particle
-		if ( !gameLocal.smokeParticles->EmitSmoke( strikeSmoke, strikeSmokeStartTime, gameLocal.random.RandomFloat(), strikePos, strikeAxis ) ) {
+		if ( !gameLocal.smokeParticles->EmitSmoke( strikeSmoke, strikeSmokeStartTime, gameLocal.random.RandomFloat(), strikePos, strikeAxis , owner ? owner->GetName() : NULL, owner ? owner->spawnArgs.GetString( "classname" ) : NULL) ) {
 			strikeSmokeStartTime = 0;
 		}
 	}
@@ -2894,8 +2894,11 @@ void idWeapon::Event_LaunchProjectiles( int num_projectiles, float spread, float
 	}
 
 	if ( gameRenderWorld ) {
-		gameRenderWorld->QrayGameplayFx_SpawnBurst( "gameplay/muzzleflash", muzzleOrigin,
-													playerViewAxis, 1.0f );
+		gameRenderWorld->QrayGameplayFx_Event( "weapon.muzzleflash",
+											   weaponDef ? weaponDef->GetName() : "",
+											   owner ? owner->GetName() : NULL,
+											   owner ? owner->spawnArgs.GetString( "classname" ) : NULL,
+											   muzzleOrigin, muzzleAxis, 1.0f );
 	}
 
 	// add some to the kick time, incrementally moving repeat firing weapons back
