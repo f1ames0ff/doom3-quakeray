@@ -1856,14 +1856,15 @@ bool UploadQrayRagdollEntity(
         {
             continue;
         }
-
         ragdollVerts.resize(surf.numVertices);
         for (uint32_t v = 0u; v < surf.numVertices; ++v)
         {
             const QrVertex &src = surf.vertices[v];
             idDrawVert &dst = ragdollVerts[v];
             dst.Clear();
-            dst.xyz.Set(src.position[0], src.position[1], src.position[2]);
+            dst.xyz.Set(src.position[0] + surf.offsetQu[0],
+                        src.position[1] + surf.offsetQu[1],
+                        src.position[2] + surf.offsetQu[2]);
             dst.normal.Set(src.normal[0], src.normal[1], src.normal[2]);
             dst.st.Set(src.texCoord[0], src.texCoord[1]);
             dst.SetColor(0xFFFFFFFFu);
@@ -1890,7 +1891,8 @@ bool UploadQrayRagdollEntity(
 
         const float *shaderRegisters = EvaluateDynamicSurfaceRegisters(remappedMat, entDef, vd, regsScratch);
         if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, remappedMat, &tri, identity,
-                                      entDef, vd, shaderRegisters, s + 0x100u, false, 0ull, fallbackMat))
+                                      entDef, vd, shaderRegisters, s + 0x100u, false,
+                                      0ull, fallbackMat))
         {
             ++g_lastUploadedSurfaces;
         }

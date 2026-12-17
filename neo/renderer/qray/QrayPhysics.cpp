@@ -578,6 +578,260 @@ int Bridge_IsRagdollActive(int entnum)
     return 1;
 }
 
+bool EqualBoneName(const char *a, const char *b)
+{
+    if (!a || !b)
+    {
+        return false;
+    }
+    while (*a && *b)
+    {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb)
+        {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+void SolveSymmetric4x4Eigen(double N[4][4], double outVec[4])
+{
+    double A[4][4];
+    double V[4][4];
+    for (int i = 0; i < 4; ++i)
+    {
+        for (int j = 0; j < 4; ++j)
+        {
+            A[i][j] = N[i][j];
+            V[i][j] = (i == j) ? 1.0 : 0.0;
+        }
+    }
+    for (int sweep = 0; sweep < 32; ++sweep)
+    {
+        int p = 0, q = 1;
+        double maxAbs = 0.0;
+        for (int i = 0; i < 4; ++i)
+        {
+            for (int j = i + 1; j < 4; ++j)
+            {
+                const double v = std::fabs(A[i][j]);
+                if (v > maxAbs)
+                {
+                    maxAbs = v;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if (maxAbs < 1e-12)
+        {
+            break;
+        }
+        const double app = A[p][p];
+        const double aqq = A[q][q];
+        const double apq = A[p][q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = (tau >= 0.0 ? 1.0 : -1.0) /
+                         (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
+        const double c = 1.0 / std::sqrt(1.0 + t * t);
+        const double s = t * c;
+        for (int k = 0; k < 4; ++k)
+        {
+            if (k == p || k == q)
+            {
+                continue;
+            }
+            const double akp = A[k][p];
+            const double akq = A[k][q];
+            A[k][p] = A[p][k] = c * akp - s * akq;
+            A[k][q] = A[q][k] = s * akp + c * akq;
+        }
+        A[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+        A[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+        A[p][q] = A[q][p] = 0.0;
+        for (int k = 0; k < 4; ++k)
+        {
+            const double vkp = V[k][p];
+            const double vkq = V[k][q];
+            V[k][p] = c * vkp - s * vkq;
+            V[k][q] = s * vkp + c * vkq;
+        }
+    }
+    int best = 0;
+    for (int i = 1; i < 4; ++i)
+    {
+        if (A[i][i] > A[best][best])
+        {
+            best = i;
+        }
+    }
+    for (int i = 0; i < 4; ++i)
+    {
+        outVec[i] = V[i][best];
+    }
+}
+
+int Bridge_GetRagdollBoneTransform(int entnum, const char *boneName, float outMat12[12])
+{
+    if (!g_initialized || !boneName || !outMat12)
+    {
+        return 0;
+    }
+    const ActiveRagdoll *entry = FindActiveRagdoll(entnum);
+    if (!entry || !entry->asset || !entry->asset->rig)
+    {
+        return 0;
+    }
+    const qr_rig_t *rig = entry->asset->rig;
+    int boneIndex = -1;
+    for (uint32_t b = 0u; b < rig->num_bones; ++b)
+    {
+        if (EqualBoneName(rig->bones[b].name, boneName))
+        {
+            boneIndex = static_cast<int>(b);
+            break;
+        }
+    }
+    if (boneIndex < 0)
+    {
+        return 0;
+    }
+
+    struct PartSample
+    {
+        double a[3];
+        double b[3];
+        double w;
+    };
+    std::vector<PartSample> samples;
+    const float *targetBind = rig->bones[boneIndex].bind_pos;
+    for (uint32_t p = 0u; p < rig->num_parts; ++p)
+    {
+        float pos[3]{};
+        if (!QR_PhysicsCore_GetRagdollPartWorldPos(entnum, p, pos))
+        {
+            continue;
+        }
+        bool duplicate = false;
+        for (const PartSample &s : samples)
+        {
+            const double dx = s.b[0] - pos[0];
+            const double dy = s.b[1] - pos[1];
+            const double dz = s.b[2] - pos[2];
+            if (dx * dx + dy * dy + dz * dz < 0.04)
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+        {
+            continue;
+        }
+        const qr_bone_t &partBone = rig->bones[rig->parts[p].bone_index];
+        PartSample sample{};
+        for (int k = 0; k < 3; ++k)
+        {
+            sample.a[k] = partBone.bind_pos[k];
+            sample.b[k] = pos[k];
+        }
+        const double dx = sample.a[0] - targetBind[0];
+        const double dy = sample.a[1] - targetBind[1];
+        const double dz = sample.a[2] - targetBind[2];
+        sample.w = 1.0 / (1.0 + (dx * dx + dy * dy + dz * dz) / 3600.0);
+        samples.push_back(sample);
+    }
+    if (samples.size() < 2u)
+    {
+        return 0;
+    }
+
+    double ca[3]{}, cb[3]{}, wsum = 0.0;
+    for (const PartSample &s : samples)
+    {
+        wsum += s.w;
+        for (int k = 0; k < 3; ++k)
+        {
+            ca[k] += s.a[k] * s.w;
+            cb[k] += s.b[k] * s.w;
+        }
+    }
+    if (wsum <= 1e-6)
+    {
+        return 0;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        ca[k] /= wsum;
+        cb[k] /= wsum;
+    }
+
+    double S[3][3]{};
+    for (const PartSample &s : samples)
+    {
+        double da[3], db[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            da[k] = s.a[k] - ca[k];
+            db[k] = s.b[k] - cb[k];
+        }
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                S[r][c] += s.w * da[r] * db[c];
+            }
+        }
+    }
+    const double Sxx = S[0][0], Sxy = S[0][1], Sxz = S[0][2];
+    const double Syx = S[1][0], Syy = S[1][1], Syz = S[1][2];
+    const double Szx = S[2][0], Szy = S[2][1], Szz = S[2][2];
+    double N[4][4] = {
+        { Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx },
+        { Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz },
+        { Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy },
+        { Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz },
+    };
+    double q[4]{};
+    SolveSymmetric4x4Eigen(N, q);
+    const double qlen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (qlen < 1e-9)
+    {
+        return 0;
+    }
+    for (int i = 0; i < 4; ++i)
+    {
+        q[i] /= qlen;
+    }
+    const double w = q[0], x = q[1], y = q[2], z = q[3];
+    const double R[3][3] = {
+        { 1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y) },
+        { 2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x) },
+        { 2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y) },
+    };
+    float kmat[12]{};
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            kmat[r * 4 + c] = static_cast<float>(R[r][c]);
+        }
+    }
+    for (int r = 0; r < 3; ++r)
+    {
+        kmat[r * 4 + 3] = static_cast<float>(cb[r] -
+            (R[r][0] * ca[0] + R[r][1] * ca[1] + R[r][2] * ca[2]));
+    }
+    float bindMat[12]{};
+    QR_Rig_Mat34FromPosQuat(rig->bones[boneIndex].bind_pos, rig->bones[boneIndex].bind_quat, bindMat);
+    QR_Rig_Mat34Mul(kmat, bindMat, outMat12);
+    return 1;
+}
+
 void Bridge_ApplyExplosion(const float posQu[3], float radiusQu, float damage, int allowDismember)
 {
     if (!g_initialized || !posQu)
@@ -618,6 +872,7 @@ const qrayGamePhysics_t g_gameBridge = {
     &Bridge_RetireRagdoll,
     &Bridge_IsRagdollActive,
     &Bridge_ResolveKill,
+    &Bridge_GetRagdollBoneTransform,
     &Bridge_ApplyExplosion,
     &Bridge_ApplyHitRay,
 };
@@ -1090,6 +1345,10 @@ bool QrayPhysics_GetRagdollSurface(int entityNum, uint32_t surfaceIndex, QrayRag
     if (!QR_PhysicsCore_GetRagdollRender(entityNum, entry->asset, &render) || !render.active)
     {
         return false;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        out->offsetQu[k] = render.pelvis_world_qu[k];
     }
 
     if (render.is_severed)

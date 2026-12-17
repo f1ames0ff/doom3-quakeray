@@ -1688,6 +1688,12 @@ idActor::UpdateAnimationControllers
 bool idActor::UpdateAnimationControllers( void ) {
 
 	if ( af.IsActive() ) {
+		if ( af.IsQrayActive() ) {
+			idEntity *headEnt = head.GetEntity();
+			if ( headEnt ) {
+				af.UpdateQrayAttachedHead( headEnt, spawnArgs.GetString( "head_joint", "" ) );
+			}
+		}
 		return idAFEntity_Base::UpdateAnimationControllers();
 	} else {
 		animator.ClearAFPose();
@@ -2135,7 +2141,7 @@ idActor::Gib
 */
 void idActor::Gib( const idVec3 &dir, const char *damageDefName ) {
 	// no gibbing in multiplayer - by self damage or by moving objects
-	if ( gameLocal.isMultiplayer ) {
+	if ( gameLocal.isMultiplayer || af.IsQrayActive() ) {
 		return;
 	}
 	// only gib once
@@ -2407,6 +2413,9 @@ idActor::SpawnGibs
 =====================
 */
 void idActor::SpawnGibs( const idVec3 &dir, const char *damageDefName ) {
+	if ( af.IsQrayActive() ) {
+		return;
+	}
 	idAFEntity_Gibbable::SpawnGibs( dir, damageDefName );
 	RemoveAttachments();
 }

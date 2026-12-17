@@ -1159,31 +1159,15 @@ void idAFEntity_Gibbable::Gib( const idVec3 &dir, const char *damageDefName ) {
 		return;
 	}
 
+	// QuakeRay/Jolt owns dismemberment and corpse removal. Fully disable Doom 3's
+	// standard gib models, dropped gib items and timed body disappearance.
+	if ( af.IsQrayActive() ) {
+		return;
+	}
+
 	const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName );
 	if ( !damageDef ) {
 		gameLocal.Error( "Unknown damageDef '%s'", damageDefName );
-	}
-
-	if ( af.IsQrayActive() ) {
-		UnlinkCombat();
-		if ( g_bloodEffects.GetBool() ) {
-			if ( gameLocal.time > gameLocal.GetGibTime() ) {
-				gameLocal.SetGibTime( gameLocal.time + GIB_DELAY );
-				if ( !af.IsQrayFullDismembered() && qrayGamePhysics && qrayGamePhysics->ApplyExplosion ) {
-					idVec3 center = renderEntity.origin + renderEntity.bounds.GetCenter() * renderEntity.axis;
-					const float pos[3] = { center.x, center.y, center.z };
-					qrayGamePhysics->ApplyExplosion( pos, 192.0f, 200.0f, 1 );
-				}
-				StartSound( "snd_gibbed", SND_CHANNEL_ANY, 0, false, NULL );
-				gibbed = true;
-			}
-		} else {
-			gibbed = true;
-		}
-		if ( !af.IsQrayFullDismembered() ) {
-			PostEventSec( &EV_Gibbed, 4.0f );
-		}
-		return;
 	}
 
 	if ( damageDef->GetBool( "gibNonSolid" ) ) {
@@ -1462,6 +1446,12 @@ idAFEntity_WithAttachedHead::Think
 ================
 */
 void idAFEntity_WithAttachedHead::Think( void ) {
+	if ( af.IsQrayActive() ) {
+		idAFAttachment *headEnt = head.GetEntity();
+		if ( headEnt ) {
+			af.UpdateQrayAttachedHead( headEnt, spawnArgs.GetString( "head_joint", "" ) );
+		}
+	}
 	idAFEntity_Base::Think();
 }
 
@@ -1550,7 +1540,7 @@ idAFEntity_WithAttachedHead::Gib
 */
 void idAFEntity_WithAttachedHead::Gib( const idVec3 &dir, const char *damageDefName ) {
 	// only gib once
-	if ( gibbed ) {
+	if ( gibbed || af.IsQrayActive() ) {
 		return;
 	}
 	idAFEntity_Gibbable::Gib( dir, damageDefName );

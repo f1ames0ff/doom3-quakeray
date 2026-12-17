@@ -30,6 +30,7 @@ struct QrayRagdollSurface {
     uint32_t       numVertices = 0;
     const uint32_t *indices = nullptr;
     uint32_t       numIndices = 0;
+    float          offsetQu[3] = { 0.0f, 0.0f, 0.0f };
     bool           meatCap = false;
 };
 

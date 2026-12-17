@@ -1243,11 +1243,43 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 	qrayEntnum = self->entityNumber;
 	isActive = true;
 	if ( fullDismember ) {
-		// The original entity is replaced visually by the Jolt chunks; hide it from rendering.
+		// The original entity is replaced visually by the Jolt chunks; keep the entity
+		// alive (only hidden from rendering), never schedule Doom 3's standard gib removal.
 		self->Hide();
-		self->PostEventSec( &EV_Remove, 4.0f );
 	}
 	return true;
+}
+
+/*
+================
+idAF::UpdateQrayAttachedHead
+
+Drives a separate attached head model (human/zombie heads are not part of the body mesh)
+from the matching Jolt ragdoll bone instead of the frozen pre-death animator pose.
+================
+*/
+void idAF::UpdateQrayAttachedHead( idEntity *headEnt, const char *jointName ) {
+	if ( !qrayActive || qrayFullDismembered || !headEnt || !jointName || !jointName[0] || !self ) {
+		return;
+	}
+	if ( !qrayGamePhysics || qrayGamePhysics->version != QRAY_GAME_PHYSICS_API_VERSION ||
+		 !qrayGamePhysics->GetRagdollBoneTransform ) {
+		return;
+	}
+	float mat12[12];
+	if ( !qrayGamePhysics->GetRagdollBoneTransform( self->entityNumber, jointName, mat12 ) ) {
+		return;
+	}
+	if ( headEnt->GetBindMaster() ) {
+		headEnt->Unbind();
+	}
+	idVec3 origin( mat12[3], mat12[7], mat12[11] );
+	idMat3 axis;
+	axis[0][0] = mat12[0];  axis[1][0] = mat12[1];  axis[2][0] = mat12[2];
+	axis[0][1] = mat12[4];  axis[1][1] = mat12[5];  axis[2][1] = mat12[6];
+	axis[0][2] = mat12[8];  axis[1][2] = mat12[9];  axis[2][2] = mat12[10];
+	headEnt->SetOrigin( origin );
+	headEnt->SetAxis( axis );
 }
 
 /*

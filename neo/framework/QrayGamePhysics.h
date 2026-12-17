@@ -35,7 +35,7 @@ along with Doom 3 Source Code.  If not, see <http://www.gnu.org/licenses/>.
 ===============================================================================
 */
 
-const int QRAY_GAME_PHYSICS_API_VERSION = 2;
+const int QRAY_GAME_PHYSICS_API_VERSION = 3;
 
 enum {
 	QRAY_KILL_RAGDOLL = 0,		// intact Jolt ragdoll
@@ -108,6 +108,7 @@ typedef struct qrayGamePhysics_s {
 	void	(*RetireRagdoll)( int entnum );
 	int		(*IsRagdollActive)( int entnum );
 	int		(*ResolveKill)( const qrayGameKillContext_t *ctx, qrayGameKillDecision_t *out );
+	int		(*GetRagdollBoneTransform)( int entnum, const char *boneName, float outMat12[12] );
 	void	(*ApplyExplosion)( const float posQu[3], float radiusQu, float damage, int allowDismember );
 	int		(*ApplyHitRay)( const float startQu[3], const float endQu[3], float radiusQu, float damage,
 							int ignoreEntnum, int weaponClass, int hasQuad, uint32_t cutSeed, int allowDismember );

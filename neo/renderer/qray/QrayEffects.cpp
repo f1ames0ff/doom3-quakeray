@@ -13,6 +13,7 @@
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorSceneRuntime.h>
@@ -1462,6 +1463,12 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         }
 
         const idRenderEntityLocal *entDef = ds->space->entityDef;
+        if (entDef && QrayPhysics_IsEntityRagdoll(entDef->parms.entityNum))
+        {
+            // Body geometry and gore are rendered from the Jolt ragdoll; stale overlay
+            // projections would otherwise remain at the pre-death standing pose.
+            continue;
+        }
         const bool isStaticWorldEnt =
             (entDef->parms.hModel && entDef->parms.hModel->IsStaticWorldModel()) ||
             QrayScene_IsBakedStaticEntity(entDef);
