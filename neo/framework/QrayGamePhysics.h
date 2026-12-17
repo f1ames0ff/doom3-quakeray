@@ -35,7 +35,7 @@ along with Doom 3 Source Code.  If not, see <http://www.gnu.org/licenses/>.
 ===============================================================================
 */
 
-const int QRAY_GAME_PHYSICS_API_VERSION = 3;
+const int QRAY_GAME_PHYSICS_API_VERSION = 5;
 
 enum {
 	QRAY_KILL_RAGDOLL = 0,		// intact Jolt ragdoll
@@ -79,6 +79,15 @@ typedef struct qrayGameRagdollSpawn_s {
 	float			hitDir[3];
 	uint32_t		cutSeed;
 	int				tierHint;
+	const char *	skinName;			// optional custom skin decl name (for chunk material remap)
+	const char *	customShaderName;	// optional custom shader decl name (for chunk material remap)
+	float			ownerOrigin[3];		// render entity state snapshot for hidden/full-dismember chunks
+	float			ownerAxis[9];		// row-major idMat3 axes
+	float			ownerShaderParms[12]; // MAX_ENTITY_SHADER_PARMS
+	int				ownerTimeGroup;
+	int				ownerAllowSurfaceInViewID;
+	int				ownerSuppressSurfaceInViewID;
+	int				ownerWeaponDepthHack;
 } qrayGameRagdollSpawn_t;
 
 typedef struct qrayGameKillContext_s {

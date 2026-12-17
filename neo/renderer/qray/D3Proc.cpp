@@ -2391,21 +2391,30 @@ bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAcceler
                 continue;
             }
             const float t = f * Dot3(e2, q);
-            if (t <= 0.01f || t >= bestT)
+            if (t <= 0.01f)
+            {
+                continue;
+            }
+            float gn[3]{};
+            Cross3(e1, e2, gn);
+            Normalize3(gn);
+            const bool frontFace = Dot3(gn, rd) < 0.0f;
+            // Coincident two-sided surfaces submit both winding copies; on an
+            // equal-distance tie prefer the front-facing copy deterministically.
+            const bool replaceEqual = t <= bestT + 1e-4f && frontFace && !outHit.frontFace;
+            if (t >= bestT && !replaceEqual)
             {
                 continue;
             }
 
-            bestT = t;
+            bestT = std::min(bestT, t);
             outHit.hit = true;
             outHit.distanceUnits = t;
             outHit.hitPoint[0] = originUnits[0] + rd[0] * t;
             outHit.hitPoint[1] = originUnits[1] + rd[1] * t;
             outHit.hitPoint[2] = originUnits[2] + rd[2] * t;
 
-            float gn[3]{};
-            Cross3(e1, e2, gn);
-            Normalize3(gn);
+            const float outwardN[3] = { gn[0], gn[1], gn[2] };
             if (Dot3(gn, rd) > 0.0f)
             {
                 gn[0] = -gn[0];
@@ -2415,6 +2424,10 @@ bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAcceler
             outHit.hitNormal[0] = gn[0];
             outHit.hitNormal[1] = gn[1];
             outHit.hitNormal[2] = gn[2];
+            outHit.surfaceNormal[0] = outwardN[0];
+            outHit.surfaceNormal[1] = outwardN[1];
+            outHit.surfaceNormal[2] = outwardN[2];
+            outHit.frontFace = frontFace;
             outHit.surfaceIndex = sIdx;
             outHit.textureName = surf.textureName;
             outHit.isSky = (surf.kind == EditorSurfaceKind::Sky);

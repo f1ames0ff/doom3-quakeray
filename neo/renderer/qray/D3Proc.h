@@ -22,6 +22,8 @@ struct D3SceneProbeHit
     float distanceUnits = 0.0f;
     float hitPoint[3] = { 0.0f, 0.0f, 0.0f };
     float hitNormal[3] = { 0.0f, 0.0f, 1.0f };
+    float surfaceNormal[3] = { 0.0f, 0.0f, 1.0f }; // outward CCW geometric normal (not flipped toward ray)
+    bool frontFace = false;                        // ray hit the outward-facing side of the triangle
     size_t surfaceIndex = 0;
     std::string textureName;
     bool isSky = false;

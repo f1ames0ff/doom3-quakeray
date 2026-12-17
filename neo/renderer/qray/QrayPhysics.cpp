@@ -4,8 +4,10 @@
 #include "framework/CVarSystem.h"
 #include "framework/QrayGamePhysics.h"
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
+#include "renderer/qray/QrayStains.h"
 #include "renderer/qray/D3Model.h"
 
 #include <EditorSpatial.h>
@@ -17,12 +19,14 @@
 #include <qray/rig.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 idCVar r_qrayPhysics("r_qrayPhysics", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
@@ -69,6 +73,7 @@ struct RagdollRigAsset
 struct ActiveRagdoll
 {
     int entnum = -1;
+    int skinToken = 0;
     RagdollRigAsset *asset = nullptr;
 };
 
@@ -78,9 +83,290 @@ struct CollectedChunkView
     std::vector<QrayChunkSurfaceView> surfaces;
 };
 
+struct EntitySkinOverride
+{
+    int entityNum = -1;
+    std::string skinName;
+    std::string customShaderName;
+    float origin[3] = { 0.0f, 0.0f, 0.0f };
+    float axis[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    float shaderParms[12] = {};
+    int timeGroup = 0;
+    int allowSurfaceInViewID = 0;
+    int suppressSurfaceInViewID = 0;
+    bool weaponDepthHack = false;
+};
+
+struct ActiveChunkSnapshot
+{
+    double age = -1.0;
+    const void *modelKey = nullptr;
+    float posQu[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+struct FrozenChunkSnapshot
+{
+    uint32_t slotId = 0u;
+    const void *modelKey = nullptr;
+    float posQu[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+struct ChunkSpawnSnapshot
+{
+    std::array<ActiveChunkSnapshot, QR_MAX_ACTIVE_CHUNKS> active{};
+    std::vector<FrozenChunkSnapshot> frozen;
+};
+
+constexpr const char *kQrayMeatMaterialName = "models/gibs/pork";
+constexpr int kMaxChunkBloodBurstsPerFrame = 16;
+constexpr int kMaxChunkBloodStainsPerFrame = 6;
+constexpr int kMaxChunkBloodProbesPerFrame = 8;
+constexpr int kMaxChunkSpawnBurstsPerCall = 8;
+
 std::unordered_map<std::string, std::unique_ptr<RagdollRigAsset>> g_ragdollRigs;
 std::unordered_map<int, ActiveRagdoll> g_activeRagdolls;
+std::unordered_map<int, EntitySkinOverride> g_entitySkinOverrides;
+int g_nextEntitySkinToken = 1;
 std::vector<CollectedChunkView> g_chunkViews;
+uint32_t g_chunkBloodSeedCounter = 1u;
+
+void EmitChunkBloodBurst(const float originQu[3], const float dir[3], float scale);
+
+ChunkSpawnSnapshot SnapshotChunkSpawns(void)
+{
+    ChunkSpawnSnapshot snapshot;
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) != 0 && chunk.active != 0)
+        {
+            ActiveChunkSnapshot &entry = snapshot.active[slot];
+            entry.age = chunk.age_sec;
+            entry.modelKey = chunk.model_key;
+            std::copy_n(chunk.curr_pos_qu, 3, entry.posQu);
+        }
+    }
+    const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+    snapshot.frozen.reserve(frozenCount);
+    for (uint32_t i = 0u; i < frozenCount; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) != 0 && chunk.active != 0)
+        {
+            FrozenChunkSnapshot entry;
+            entry.slotId = chunk.slot_id;
+            entry.modelKey = chunk.model_key;
+            std::copy_n(chunk.curr_pos_qu, 3, entry.posQu);
+            snapshot.frozen.push_back(entry);
+        }
+    }
+    return snapshot;
+}
+
+bool SnapshotChunkMatches(const void *modelKey, const float posQu[3], const float otherPosQu[3])
+{
+    if (modelKey == nullptr)
+    {
+        return false;
+    }
+    const float dx = posQu[0] - otherPosQu[0];
+    const float dy = posQu[1] - otherPosQu[1];
+    const float dz = posQu[2] - otherPosQu[2];
+    return dx * dx + dy * dy + dz * dz <= 64.0f;
+}
+
+void EmitNewChunkBloodBursts(const ChunkSpawnSnapshot &before)
+{
+    static const float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    int burstBudget = kMaxChunkSpawnBurstsPerCall;
+
+    std::unordered_set<uint32_t> beforeFrozenIds;
+    beforeFrozenIds.reserve(before.frozen.size() * 2u + 1u);
+    for (const FrozenChunkSnapshot &entry : before.frozen)
+    {
+        beforeFrozenIds.insert(entry.slotId);
+    }
+
+    std::unordered_set<uint32_t> afterFrozenIds;
+    const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+    afterFrozenIds.reserve(frozenCount * 2u + 1u);
+    for (uint32_t i = 0u; i < frozenCount; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) != 0 && chunk.active != 0)
+        {
+            afterFrozenIds.insert(chunk.slot_id);
+        }
+    }
+
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS && burstBudget > 0; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) == 0 || !chunk.active)
+        {
+            continue;
+        }
+        const ActiveChunkSnapshot &prev = before.active[slot];
+        bool isNewChunk = chunk.age_sec <= 1e-6 && (prev.age < 0.0 || prev.age > 1e-6);
+        if (!isNewChunk && chunk.age_sec <= 1e-6 && prev.age >= 0.0 && prev.age <= 1e-6)
+        {
+            // Same-tick slot reuse can leave both ages at zero; distinguish by identity.
+            isNewChunk = prev.modelKey != chunk.model_key ||
+                         !SnapshotChunkMatches(chunk.model_key, chunk.curr_pos_qu, prev.posQu);
+        }
+        if (!isNewChunk || chunk.is_weapon_prop)
+        {
+            continue;
+        }
+        bool wasThawed = false;
+        for (const FrozenChunkSnapshot &entry : before.frozen)
+        {
+            if (afterFrozenIds.find(entry.slotId) != afterFrozenIds.end())
+            {
+                continue;
+            }
+            if (entry.modelKey == chunk.model_key &&
+                SnapshotChunkMatches(chunk.model_key, entry.posQu, chunk.curr_pos_qu))
+            {
+                wasThawed = true;
+                break;
+            }
+        }
+        if (wasThawed)
+        {
+            continue;
+        }
+        EmitChunkBloodBurst(chunk.curr_pos_qu, kUp, 0.85f);
+        --burstBudget;
+    }
+
+    for (uint32_t i = 0u; i < frozenCount && burstBudget > 0; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) == 0 || !chunk.active ||
+            chunk.is_weapon_prop)
+        {
+            continue;
+        }
+        if (beforeFrozenIds.find(chunk.slot_id) != beforeFrozenIds.end())
+        {
+            continue;
+        }
+        // AllocateChunkSlot freezes the oldest active chunk when the dynamic pool
+        // is full; that creates a new frozen slot_id for an old chunk. Do not
+        // spray blood from evictions of already-existing active chunks.
+        bool wasEvictedOldChunk = false;
+        for (const ActiveChunkSnapshot &entry : before.active)
+        {
+            if (entry.age < 0.0)
+            {
+                continue;
+            }
+            if (entry.modelKey == chunk.model_key &&
+                SnapshotChunkMatches(chunk.model_key, entry.posQu, chunk.curr_pos_qu))
+            {
+                wasEvictedOldChunk = true;
+                break;
+            }
+        }
+        if (wasEvictedOldChunk)
+        {
+            continue;
+        }
+        EmitChunkBloodBurst(chunk.curr_pos_qu, kUp, 0.85f);
+        --burstBudget;
+    }
+}
+
+int StoreEntitySkin(int entnum, const qrayGameRagdollSpawn_t *in)
+{
+    if (!in || entnum < 0)
+    {
+        return 0;
+    }
+    if (g_nextEntitySkinToken <= 0)
+    {
+        g_entitySkinOverrides.clear();
+        g_nextEntitySkinToken = 1;
+    }
+    const int token = g_nextEntitySkinToken++;
+    EntitySkinOverride &overrideInfo = g_entitySkinOverrides[token];
+    overrideInfo.entityNum = entnum;
+    overrideInfo.skinName = (in->skinName && in->skinName[0]) ? in->skinName : "";
+    overrideInfo.customShaderName =
+        (in->customShaderName && in->customShaderName[0]) ? in->customShaderName : "";
+    for (int i = 0; i < 3; ++i)
+    {
+        overrideInfo.origin[i] = std::isfinite(in->ownerOrigin[i]) ? in->ownerOrigin[i] : 0.0f;
+    }
+    for (int i = 0; i < 9; ++i)
+    {
+        overrideInfo.axis[i] = std::isfinite(in->ownerAxis[i]) ? in->ownerAxis[i] : (i % 4 == 0 ? 1.0f : 0.0f);
+    }
+    for (int i = 0; i < 12; ++i)
+    {
+        overrideInfo.shaderParms[i] =
+            std::isfinite(in->ownerShaderParms[i]) ? in->ownerShaderParms[i] : 0.0f;
+    }
+    overrideInfo.timeGroup = in->ownerTimeGroup;
+    overrideInfo.allowSurfaceInViewID = in->ownerAllowSurfaceInViewID;
+    overrideInfo.suppressSurfaceInViewID = in->ownerSuppressSurfaceInViewID;
+    overrideInfo.weaponDepthHack = in->ownerWeaponDepthHack != 0;
+    return token;
+}
+
+void DiscardEntitySkinToken(int token)
+{
+    if (token > 0)
+    {
+        g_entitySkinOverrides.erase(token);
+    }
+}
+
+void PruneEntitySkinOverrides(void)
+{
+    if (g_entitySkinOverrides.size() <= 4096u)
+    {
+        return;
+    }
+    std::unordered_set<int> usedTokens;
+    usedTokens.reserve(256u);
+    for (const auto &kv : g_activeRagdolls)
+    {
+        if (kv.second.skinToken > 0)
+        {
+            usedTokens.insert(kv.second.skinToken);
+        }
+    }
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) != 0 && chunk.active != 0)
+        {
+            usedTokens.insert(chunk.skinnum);
+        }
+    }
+    const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+    for (uint32_t i = 0u; i < frozenCount; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) != 0 && chunk.active != 0)
+        {
+            usedTokens.insert(chunk.skinnum);
+        }
+    }
+    for (auto it = g_entitySkinOverrides.begin(); it != g_entitySkinOverrides.end();)
+    {
+        if (usedTokens.find(it->first) == usedTokens.end())
+        {
+            it = g_entitySkinOverrides.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
 
 float QrayWeaponImpulseScale(int weaponClass, void *)
 {
@@ -332,7 +618,7 @@ bool IsEntryRagdollRenderable(const ActiveRagdoll &entry)
 }
 
 bool BuildGameRagdollDesc(const qrayGameRagdollSpawn_t *in, RagdollRigAsset *asset,
-                          bool fullDismember, qr_ragdoll_spawn_desc_t &desc)
+                          bool fullDismember, int ownerToken, qr_ragdoll_spawn_desc_t &desc)
 {
     if (!in || !asset || !asset->rig)
     {
@@ -392,11 +678,14 @@ bool BuildGameRagdollDesc(const qrayGameRagdollSpawn_t *in, RagdollRigAsset *ass
 
     desc.surfaces = asset->cutSurfaces.data();
     desc.num_surfaces = static_cast<uint32_t>(asset->cutSurfaces.size());
-    desc.skinnum = 0;
-    desc.meat_uv_box[0] = 0.0f;
-    desc.meat_uv_box[1] = 0.0f;
-    desc.meat_uv_box[2] = 0.0f;
-    desc.meat_uv_box[3] = 0.0f;
+    // The SDK treats skinnum as an opaque host slot; carry a unique spawn token
+    // through ragdoll/chunk rendering so skin/owner state survives entity-number reuse.
+    desc.skinnum = ownerToken;
+    // Sample the middle of the Doom 3 pork gib meat texture for all cut faces.
+    desc.meat_uv_box[0] = 0.06f;
+    desc.meat_uv_box[1] = 0.06f;
+    desc.meat_uv_box[2] = 0.94f;
+    desc.meat_uv_box[3] = 0.94f;
     desc.sever_closest_limb = severCount;
     desc.preset = asset->hasPreset ? &asset->preset : nullptr;
     desc.ref_positions_xyz = asset->refPositions.empty() ? nullptr : asset->refPositions.data();
@@ -420,15 +709,24 @@ int Bridge_SpawnRagdoll(const qrayGameRagdollSpawn_t *in)
         return 0;
     }
 
+    const int ownerToken = StoreEntitySkin(in->entnum, in);
     qr_ragdoll_spawn_desc_t desc{};
-    if (!BuildGameRagdollDesc(in, asset, false, desc) ||
-        !QR_PhysicsCore_SpawnRagdoll(&desc))
+    if (!BuildGameRagdollDesc(in, asset, false, ownerToken, desc))
     {
+        DiscardEntitySkinToken(ownerToken);
         return 0;
     }
+    const ChunkSpawnSnapshot before = SnapshotChunkSpawns();
+    if (!QR_PhysicsCore_SpawnRagdoll(&desc))
+    {
+        DiscardEntitySkinToken(ownerToken);
+        return 0;
+    }
+    EmitNewChunkBloodBursts(before);
 
     ActiveRagdoll entry;
     entry.entnum = in->entnum;
+    entry.skinToken = ownerToken;
     entry.asset = asset;
     g_activeRagdolls[in->entnum] = entry;
     return 1;
@@ -445,12 +743,24 @@ int Bridge_SpawnDismemberedChunks(const qrayGameRagdollSpawn_t *in)
     {
         return 0;
     }
+    const int ownerToken = StoreEntitySkin(in->entnum, in);
     qr_ragdoll_spawn_desc_t desc{};
-    if (!BuildGameRagdollDesc(in, asset, true, desc))
+    if (!BuildGameRagdollDesc(in, asset, true, ownerToken, desc))
     {
+        DiscardEntitySkinToken(ownerToken);
         return 0;
     }
-    return QR_PhysicsCore_SpawnDismemberedChunks(&desc);
+    const ChunkSpawnSnapshot before = SnapshotChunkSpawns();
+    const int spawned = QR_PhysicsCore_SpawnDismemberedChunks(&desc);
+    if (spawned > 0)
+    {
+        EmitNewChunkBloodBursts(before);
+    }
+    else
+    {
+        DiscardEntitySkinToken(ownerToken);
+    }
+    return spawned;
 }
 
 int Bridge_ResolveKill(const qrayGameKillContext_t *ctx, qrayGameKillDecision_t *out)
@@ -838,7 +1148,9 @@ void Bridge_ApplyExplosion(const float posQu[3], float radiusQu, float damage, i
     {
         return;
     }
+    const ChunkSpawnSnapshot before = SnapshotChunkSpawns();
     QR_PhysicsCore_ApplyExplosion(posQu, radiusQu, damage, allowDismember, nullptr, 0);
+    EmitNewChunkBloodBursts(before);
 }
 
 int Bridge_ApplyHitRay(const float startQu[3], const float endQu[3], float radiusQu, float damage,
@@ -862,7 +1174,10 @@ int Bridge_ApplyHitRay(const float startQu[3], const float endQu[3], float radiu
     desc.has_quad = hasQuad;
     desc.cut_seed = cutSeed;
     desc.allow_dismember = allowDismember;
-    return QR_PhysicsCore_ApplyHitRay(&desc, nullptr);
+    const ChunkSpawnSnapshot before = SnapshotChunkSpawns();
+    const int result = QR_PhysicsCore_ApplyHitRay(&desc, nullptr);
+    EmitNewChunkBloodBursts(before);
+    return result;
 }
 
 const qrayGamePhysics_t g_gameBridge = {
@@ -897,6 +1212,103 @@ void Cmd_QrayPhysicsStats_f(const idCmdArgs &)
                    st.kinematic_brushes, st.active_chunks, st.dynamic_chunks, st.sleeping_chunks);
 }
 
+void EmitChunkBloodBurst(const float originQu[3], const float dir[3], float scale)
+{
+    if (!originQu || !std::isfinite(originQu[0]) || !std::isfinite(originQu[1]) ||
+        !std::isfinite(originQu[2]) || !std::isfinite(scale) || scale <= 0.0f)
+    {
+        return;
+    }
+    static const float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    float forward[3] = { 0.0f, 0.0f, 1.0f };
+    if (dir)
+    {
+        const float lenSq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if (std::isfinite(lenSq) && lenSq > 1e-8f)
+        {
+            std::copy_n(dir, 3, forward);
+        }
+    }
+    QrayGameplayFx_SpawnBurst("gameplay/bloodimpact", originQu, forward, kUp, scale);
+}
+
+// Blood from Jolt gore chunks: chunk spawn bursts are emitted from the bridge
+// spawn calls, and world impacts spawn liquid blood droplets plus persistent RT
+// blood stains through the surface-stain journal.
+void ProcessChunkBloodEvents(void)
+{
+    static const float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    const bool stainEnabled = QrayStains_IsEnabled();
+    int burstBudget = kMaxChunkBloodBurstsPerFrame;
+    int stainBudget = stainEnabled ? kMaxChunkBloodStainsPerFrame : 0;
+    int probeBudget = kMaxChunkBloodProbesPerFrame;
+    qr_chunk_impact_t impact{};
+    while (QR_PhysicsCore_PopChunkImpact(&impact))
+    {
+        if (impact.is_weapon_prop)
+        {
+            continue;
+        }
+        if (burstBudget <= 0 && stainBudget <= 0)
+        {
+            continue;
+        }
+
+        const float speed = std::clamp(std::isfinite(impact.speed_m_s) ? impact.speed_m_s : 0.0f,
+                                       0.0f, 30.0f);
+        float hitPoint[3] = { impact.pos_qu[0], impact.pos_qu[1], impact.pos_qu[2] };
+        float hitNormal[3] = { kUp[0], kUp[1], kUp[2] };
+        bool haveSurface = false;
+        if (probeBudget > 0 && (burstBudget > 0 || (stainBudget > 0 && !impact.in_liquid)))
+        {
+            haveSurface = QrayStains_ProbeStaticSurface(impact.pos_qu, hitPoint, hitNormal);
+            --probeBudget;
+        }
+
+        if (burstBudget > 0)
+        {
+            float scale = std::clamp(0.70f + speed * 0.10f, 0.70f, 1.50f);
+            if (impact.is_heavy_remnant)
+            {
+                scale *= 1.15f;
+            }
+            if (impact.bounce_index > 0)
+            {
+                scale *= 0.60f;
+            }
+            if (impact.in_liquid)
+            {
+                scale *= 0.70f;
+            }
+            EmitChunkBloodBurst(hitPoint, hitNormal, scale);
+            --burstBudget;
+        }
+
+        if (haveSurface && stainBudget > 0 && !impact.in_liquid)
+        {
+            float radiusMeters =
+                std::clamp(0.07f + speed * 0.025f + (impact.is_heavy_remnant ? 0.04f : 0.0f),
+                           0.07f, 0.30f);
+            if (impact.bounce_index > 0)
+            {
+                radiusMeters *= 0.70f;
+            }
+            uint32_t seed = g_chunkBloodSeedCounter++;
+            if (g_chunkBloodSeedCounter == 0u)
+            {
+                g_chunkBloodSeedCounter = 1u;
+            }
+            seed ^= static_cast<uint32_t>(impact.chunk_seq) * 0x9E3779B9u;
+            seed ^= static_cast<uint32_t>(impact.bounce_index + 1) * 0x85EBCA6Bu;
+            const float opacityScale = (impact.bounce_index > 0) ? 0.65f : 0.95f;
+            if (QrayStains_StampBloodSplat(hitPoint, hitNormal, radiusMeters, seed, opacityScale))
+            {
+                --stainBudget;
+            }
+        }
+    }
+}
+
 void AppendChunkView(const qr_chunk_render_t &chunk, uint64_t baseId)
 {
     if (!chunk.active)
@@ -906,6 +1318,24 @@ void AppendChunkView(const qr_chunk_render_t &chunk, uint64_t baseId)
     RagdollRigAsset *asset = FindRagdollAssetByKey(chunk.model_key);
     CollectedChunkView collected;
     collected.view.transform = chunk.transform;
+    const auto skinIt = g_entitySkinOverrides.find(chunk.skinnum);
+    if (skinIt != g_entitySkinOverrides.end())
+    {
+        const EntitySkinOverride &overrideInfo = skinIt->second;
+        collected.view.entityNum = overrideInfo.entityNum;
+        collected.view.skinName =
+            overrideInfo.skinName.empty() ? nullptr : overrideInfo.skinName.c_str();
+        collected.view.customShaderName = overrideInfo.customShaderName.empty()
+                                              ? nullptr
+                                              : overrideInfo.customShaderName.c_str();
+        std::copy_n(overrideInfo.origin, 3, collected.view.ownerOrigin);
+        std::copy_n(overrideInfo.axis, 9, collected.view.ownerAxis);
+        std::copy_n(overrideInfo.shaderParms, 12, collected.view.ownerShaderParms);
+        collected.view.ownerTimeGroup = overrideInfo.timeGroup;
+        collected.view.ownerAllowSurfaceInViewID = overrideInfo.allowSurfaceInViewID;
+        collected.view.ownerSuppressSurfaceInViewID = overrideInfo.suppressSurfaceInViewID;
+        collected.view.ownerWeaponDepthHack = overrideInfo.weaponDepthHack;
+    }
 
     auto appendSurface = [&](const qr_chunk_surf_render_t &surf, uint32_t surfaceIndex,
                              const char *materialName, bool meatCap)
@@ -936,7 +1366,7 @@ void AppendChunkView(const qr_chunk_render_t &chunk, uint64_t baseId)
         }
         appendSurface(chunk.surfaces[s], s, materialName, false);
     }
-    appendSurface(chunk.meat_cap, 0xFFu, fallbackMaterial, true);
+    appendSurface(chunk.meat_cap, 0xFFu, kQrayMeatMaterialName, true);
 
     if (collected.surfaces.empty())
     {
@@ -1010,6 +1440,8 @@ void QrayPhysics_Shutdown(void)
         return;
     }
     g_activeRagdolls.clear();
+    g_entitySkinOverrides.clear();
+    g_nextEntitySkinToken = 1;
     g_chunkViews.clear();
     QR_PhysicsCore_Shutdown();
     g_ragdollRigs.clear();
@@ -1024,6 +1456,8 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
     {
         return;
     }
+    g_entitySkinOverrides.clear();
+    g_nextEntitySkinToken = 1;
 
     std::vector<float> xyz;
     std::vector<uint32_t> indices;
@@ -1084,6 +1518,8 @@ void QrayPhysics_OnWorldFreed(void)
         return;
     }
     g_activeRagdolls.clear();
+    g_entitySkinOverrides.clear();
+    g_nextEntitySkinToken = 1;
     g_chunkViews.clear();
     QR_PhysicsCore_ClearDynamic();
     g_worldTris = 0;
@@ -1225,6 +1661,10 @@ void QrayPhysics_StepAndUpload(float dtSec)
     {
         g_activeRagdolls.clear();
         g_chunkViews.clear();
+        qr_chunk_impact_t staleImpact{};
+        while (QR_PhysicsCore_PopChunkImpact(&staleImpact))
+        {
+        }
         UploadDebugColliderWireframes(inst, fallbackMat);
         return;
     }
@@ -1233,6 +1673,7 @@ void QrayPhysics_StepAndUpload(float dtSec)
     QR_PhysicsCore_Step(dt);
     QR_PhysicsCore_UpdateChunks(dt, QR_MAX_ACTIVE_CHUNKS);
     QR_PhysicsCore_UpdateRagdollsSkinning(QR_MAX_ACTIVE_RAGDOLLS);
+    ProcessChunkBloodEvents();
 
     for (auto it = g_activeRagdolls.begin(); it != g_activeRagdolls.end();)
     {
@@ -1249,6 +1690,7 @@ void QrayPhysics_StepAndUpload(float dtSec)
     // Chunks/ragdolls themselves are uploaded by QrayDynamics with their model materials;
     // keep the render views in sync with the simulation state updated above.
     CollectChunkViews();
+    PruneEntitySkinOverrides();
 
     if (!inst)
     {
@@ -1382,7 +1824,7 @@ bool QrayPhysics_GetRagdollSurface(int entityNum, uint32_t surfaceIndex, QrayRag
                 return false;
             }
             out->meshIndex = asset.surfaces[0].meshIndex;
-            out->materialName = asset.surfaces[0].materialName.c_str();
+            out->materialName = kQrayMeatMaterialName;
             out->vertices = cap.vertices;
             out->numVertices = cap.num_vertices;
             out->indices = cap.indices;

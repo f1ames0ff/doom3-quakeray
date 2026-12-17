@@ -1625,6 +1625,11 @@ bool idActor::StartRagdoll( void ) {
 
 	// QuakeRaySDK/Jolt owns the ragdoll simulation and rendering for this existing entity.
 	if ( af.StartQrayRagdoll( spawnArgs.GetInt( "velocityTime", "0" ) ) ) {
+		// Full dismemberment replaces the body with Jolt chunks; hide the separate
+		// attached head entity so it does not remain frozen at its pre-death pose.
+		if ( af.IsQrayFullDismembered() && head.GetEntity() ) {
+			head.GetEntity()->Hide();
+		}
 		// drop any items the actor is holding
 		idMoveableItem::DropItems( this, "death", NULL );
 
@@ -1690,7 +1695,19 @@ bool idActor::UpdateAnimationControllers( void ) {
 	if ( af.IsActive() ) {
 		if ( af.IsQrayActive() ) {
 			idEntity *headEnt = head.GetEntity();
-			if ( headEnt ) {
+			if ( af.IsQrayFullDismembered() ) {
+				if ( headEnt ) {
+					headEnt->Hide();
+				}
+			} else if ( !af.IsQrayRagdollAlive() ) {
+				// The Jolt ragdoll was crushed/converted into chunks at runtime;
+				// hide the stale body and attached head render entities.
+				Hide();
+				if ( headEnt ) {
+					headEnt->Hide();
+				}
+				af.MarkQrayFullDismembered();
+			} else if ( headEnt ) {
 				af.UpdateQrayAttachedHead( headEnt, spawnArgs.GetString( "head_joint", "" ) );
 			}
 		}

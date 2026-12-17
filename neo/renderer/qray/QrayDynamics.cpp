@@ -1849,9 +1849,11 @@ bool UploadQrayRagdollEntity(
         {
             baseMat = declManager->FindMaterial("_default", false);
         }
-        const idMaterial *remappedMat =
-            baseMat ? R_RemapShaderBySkin(baseMat, entDef->parms.customSkin, entDef->parms.customShader)
-                    : nullptr;
+        const idMaterial *remappedMat = baseMat;
+        if (remappedMat && !surf.meatCap)
+        {
+            remappedMat = R_RemapShaderBySkin(baseMat, entDef->parms.customSkin, entDef->parms.customShader);
+        }
         if (!remappedMat)
         {
             continue;
@@ -1926,6 +1928,27 @@ void UploadQrayPhysicsChunks(
         {
             continue;
         }
+        // Full-dismemberment chunks outlive the hidden game entity's render def,
+        // so synthesize minimal owner parms from the spawn-time snapshot.
+        idRenderEntityLocal ownerDefStorage;
+        ownerDefStorage.parms.entityNum = chunk.entityNum;
+        ownerDefStorage.parms.origin.Set(chunk.ownerOrigin[0], chunk.ownerOrigin[1],
+                                         chunk.ownerOrigin[2]);
+        ownerDefStorage.parms.axis[0].Set(chunk.ownerAxis[0], chunk.ownerAxis[1],
+                                          chunk.ownerAxis[2]);
+        ownerDefStorage.parms.axis[1].Set(chunk.ownerAxis[3], chunk.ownerAxis[4],
+                                          chunk.ownerAxis[5]);
+        ownerDefStorage.parms.axis[2].Set(chunk.ownerAxis[6], chunk.ownerAxis[7],
+                                          chunk.ownerAxis[8]);
+        for (int i = 0; i < MAX_ENTITY_SHADER_PARMS; ++i)
+        {
+            ownerDefStorage.parms.shaderParms[i] = chunk.ownerShaderParms[i];
+        }
+        ownerDefStorage.parms.timeGroup = chunk.ownerTimeGroup;
+        ownerDefStorage.parms.allowSurfaceInViewID = chunk.ownerAllowSurfaceInViewID;
+        ownerDefStorage.parms.suppressSurfaceInViewID = chunk.ownerSuppressSurfaceInViewID;
+        ownerDefStorage.parms.weaponDepthHack = chunk.ownerWeaponDepthHack;
+        const idRenderEntityLocal *ownerDef = &ownerDefStorage;
         const QrTransform &xf = chunk.transform;
         for (uint32_t s = 0u; s < chunk.numSurfaces && g_lastUploadedSurfaces < kMaxDynamicGeometriesPerFrame; ++s)
         {
@@ -1946,6 +1969,24 @@ void UploadQrayPhysicsChunks(
             if (!mat)
             {
                 continue;
+            }
+            const idMaterial *remappedMat = mat;
+            if (!surf.meatCap && declManager)
+            {
+                const idDeclSkin *skin = (chunk.skinName && chunk.skinName[0])
+                                             ? declManager->FindSkin(chunk.skinName, false)
+                                             : nullptr;
+                const idMaterial *customShader = (chunk.customShaderName && chunk.customShaderName[0])
+                                                     ? declManager->FindMaterial(chunk.customShaderName, false)
+                                                     : nullptr;
+                if (skin || customShader)
+                {
+                    const idMaterial *remapped = R_RemapShaderBySkin(mat, skin, customShader);
+                    if (remapped)
+                    {
+                        remappedMat = remapped;
+                    }
+                }
             }
 
             chunkVerts.resize(surf.numVertices);
@@ -1999,9 +2040,10 @@ void UploadQrayPhysicsChunks(
             tri.facePlanesCalculated = false;
             tri.generateNormals = false;
 
-            const float *shaderRegisters = EvaluateDynamicSurfaceRegisters(mat, nullptr, vd, regsScratch);
-            if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, mat, &tri, identity,
-                                          nullptr, vd, shaderRegisters, s + 0x200u, false,
+            const float *shaderRegisters =
+                EvaluateDynamicSurfaceRegisters(remappedMat, ownerDef, vd, regsScratch);
+            if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, remappedMat, &tri, identity,
+                                          ownerDef, vd, shaderRegisters, s + 0x200u, false,
                                           surf.uniqueID, fallbackMat))
             {
                 ++g_lastUploadedSurfaces;

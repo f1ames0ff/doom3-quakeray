@@ -1448,7 +1448,17 @@ idAFEntity_WithAttachedHead::Think
 void idAFEntity_WithAttachedHead::Think( void ) {
 	if ( af.IsQrayActive() ) {
 		idAFAttachment *headEnt = head.GetEntity();
-		if ( headEnt ) {
+		if ( af.IsQrayFullDismembered() ) {
+			if ( headEnt ) {
+				headEnt->Hide();
+			}
+		} else if ( !af.IsQrayRagdollAlive() ) {
+			Hide();
+			if ( headEnt ) {
+				headEnt->Hide();
+			}
+			af.MarkQrayFullDismembered();
+		} else if ( headEnt ) {
 			af.UpdateQrayAttachedHead( headEnt, spawnArgs.GetString( "head_joint", "" ) );
 		}
 	}

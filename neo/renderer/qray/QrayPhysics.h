@@ -54,6 +54,18 @@ struct QrayChunkView {
     QrTransform                    transform{};
     const QrayChunkSurfaceView *   surfaces = nullptr;
     uint32_t                       numSurfaces = 0;
+    int                            entityNum = -1;       // owner Doom 3 entity for shader registers
+    const char *                   skinName = nullptr;   // owner custom skin decl name (may be null)
+    const char *                   customShaderName = nullptr;
+    // Snapshot of owner render entity state captured at spawn time; survives
+    // full-dismemberment Hide()/entity-number reuse.
+    float                          ownerOrigin[3] = { 0.0f, 0.0f, 0.0f };
+    float                          ownerAxis[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    float                          ownerShaderParms[12] = {};
+    int                            ownerTimeGroup = 0;
+    int                            ownerAllowSurfaceInViewID = 0;
+    int                            ownerSuppressSurfaceInViewID = 0;
+    bool                           ownerWeaponDepthHack = false;
 };
 
 uint32_t QrayPhysics_GetChunkViewCount(void);

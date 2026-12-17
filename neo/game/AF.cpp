@@ -30,6 +30,8 @@ If you have questions concerning this license or the applicable additional terms
 #include "idlib/geometry/JointTransform.h"
 
 #include "gamesys/SysCvar.h"
+#include "framework/DeclManager.h"
+#include "framework/DeclSkin.h"
 
 #include "AF.h"
 
@@ -1200,6 +1202,8 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 	desc.hasQuad = qrayHasQuad ? 1 : 0;
 	desc.cutSeed = static_cast<uint32_t>( self->entityNumber ) * 747796405u +
 				   static_cast<uint32_t>( gameLocal.time ) * 277803737u + 1u;
+	desc.skinName = re->customSkin ? re->customSkin->GetName() : NULL;
+	desc.customShaderName = re->customShader ? re->customShader->GetName() : NULL;
 	if ( qrayHasImpulse ) {
 		idVec3 center = re->origin + re->bounds.GetCenter() * re->axis;
 		desc.hitPosQu[0] = center.x;
@@ -1248,6 +1252,26 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 		self->Hide();
 	}
 	return true;
+}
+
+/*
+================
+idAF::IsQrayRagdollAlive
+
+Returns false once Jolt has retired/converted the ragdoll slot (for example
+when a crush converts it into chunks), so callers can hide stale body/head
+render entities instead of freezing them at the pre-death pose.
+================
+*/
+bool idAF::IsQrayRagdollAlive( void ) const {
+	if ( !qrayActive || qrayFullDismembered ) {
+		return false;
+	}
+	if ( !qrayGamePhysics || qrayGamePhysics->version != QRAY_GAME_PHYSICS_API_VERSION ||
+		 !qrayGamePhysics->IsRagdollActive ) {
+		return true;
+	}
+	return qrayGamePhysics->IsRagdollActive( qrayEntnum ) != 0;
 }
 
 /*

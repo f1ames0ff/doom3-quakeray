@@ -89,6 +89,8 @@ public:
 	void					StopQrayRagdoll( void );
 	bool					IsQrayActive( void ) const { return qrayActive; }
 	bool					IsQrayFullDismembered( void ) const { return qrayFullDismembered; }
+	bool					IsQrayRagdollAlive( void ) const;
+	void					MarkQrayFullDismembered( void ) { qrayFullDismembered = true; }
 	void					UpdateQrayAttachedHead( idEntity *headEnt, const char *jointName );
 	void					SetConstraintPosition( const char *name, const idVec3 &pos );
 

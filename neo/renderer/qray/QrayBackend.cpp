@@ -1322,16 +1322,17 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     runtime.UploadLights(g_instance, vd->floatTime, true);
                     runtime.StepAndUploadLevelEffects(g_instance, g_main3DView.origin, frameDt);
                     runtime.UploadParticleSystems(g_instance, assets, false);
+                    const auto tBeforePhys = std::chrono::steady_clock::now();
+
+                    // Step Jolt before gameplay FX and dynamic geometry upload so chunk
+                    // impact blood bursts/stains and ragdoll skinning are visible this frame.
+                    QrayPhysics_StepAndUpload(frameDt);
+                    const auto tAfterPhys = std::chrono::steady_clock::now();
                     QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
                                                  vd->floatTime);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
-
-                    // Step Jolt before uploading dynamic entity geometry so ragdoll
-                    // skinning and freshly spawned ragdolls are visible this frame.
-                    QrayPhysics_StepAndUpload(frameDt);
-                    const auto t2 = std::chrono::steady_clock::now();
 
                     QrayDynamics_UploadView(vd);
                     const std::vector<EditorEmissiveLight> &dynEmissiveLights =
@@ -1351,9 +1352,10 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     QrayAudio_UpdateRoomProbeMainThread(g_main3DView.origin, vd->floatTime);
                     const auto t6 = std::chrono::steady_clock::now();
 
-                    g_cpuStageTimings.sceneMs = ElapsedMs(t0, t1);
-                    g_cpuStageTimings.physMs = ElapsedMs(t1, t2);
-                    g_cpuStageTimings.dynMs = ElapsedMs(t2, t3);
+                    g_cpuStageTimings.sceneMs =
+                        ElapsedMs(t0, tBeforePhys) + ElapsedMs(tAfterPhys, t1);
+                    g_cpuStageTimings.physMs = ElapsedMs(tBeforePhys, tAfterPhys);
+                    g_cpuStageTimings.dynMs = ElapsedMs(t1, t3);
                     g_cpuStageTimings.lightsMs = ElapsedMs(t3, t4);
                     g_cpuStageTimings.fxMs = ElapsedMs(t4, t5);
                     g_cpuStageTimings.audioMs = ElapsedMs(t5, t6);

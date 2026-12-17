@@ -223,7 +223,13 @@ EditorParticleEmitterDef BuildTemplate(QrayGameplayFxCategory category, const ch
     case QRAY_GPFX_BLOOD:
         ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, def);
         def.preset = EditorParticlePreset::Custom;
-        // Wall decals are owned by the existing Doom 3 decal pipeline for now.
+        // Blood droplets use the baked liquid dome renderer (and blood optics in
+        // the SDK) rather than retro square sprites. The stain kind is carried in
+        // the particle metadata so liquid blood is classified correctly; persistent
+        // stains are stamped by the host chunk-impact path (QrayStains) instead of
+        // duplicating them through per-particle GPU stain events.
+        def.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+        def.stainKind = QR_SURFACE_STAIN_BLOOD;
         def.leaveStain = false;
         break;
     case QRAY_GPFX_SMOKE:
@@ -372,6 +378,20 @@ EditorParticleEmitterDef BuildTemplate(QrayGameplayFxCategory category, const ch
     return def;
 }
 
+QrParticleBurstInfo BuildGameplayBurstQuakeUnits(const EditorParticleEmitterDef &def,
+                                                 QrMaterial material = QR_NO_MATERIAL)
+{
+    QrParticleBurstInfo burst = BuildEditorBurstQuakeUnits(def, material);
+    // BuildEditorBurstQuakeUnits only copies stain parameters when leaveStain is
+    // enabled, but the GPU particle shaders use stain.kind to resolve liquid
+    // optics (notably blood) even for particles that do not stamp surfaces.
+    if (!def.leaveStain && def.stainKind != QR_SURFACE_STAIN_NONE)
+    {
+        burst.stain.kind = def.stainKind;
+    }
+    return burst;
+}
+
 void SetTemplatePose(EditorParticleEmitterDef &def, QrayGameplayFxCategory category,
                       const float origin[3], const float forward[3], const float up[3])
 {
@@ -430,7 +450,7 @@ bool BuildEditorEmitterInfo(EditorSceneRuntime &runtime, QrInstance instance,
     outInfo = {};
     outInfo.uniqueID = static_cast<uint64_t>(index + 1u);
     outInfo.spawnRate = def.spawnRate;
-    outInfo.burst = BuildEditorBurstQuakeUnits(def, mat);
+    outInfo.burst = BuildGameplayBurstQuakeUnits(def, mat);
     if (outInfo.burst.cluster == 0u)
     {
         uint32_t cluster = ResolveEditorLightCluster(runtime.scene, def.origin);
@@ -468,7 +488,7 @@ bool BuildGameplayEmitterInfo(const GameplayEmitter &emitter, const EditorSceneR
     def.cluster = ResolveCluster(runtime, def.origin);
     outInfo = {};
     outInfo.spawnRate = def.spawnRate;
-    outInfo.burst = BuildEditorBurstQuakeUnits(def);
+    outInfo.burst = BuildGameplayBurstQuakeUnits(def);
     outInfo.burst.cluster = def.cluster;
     EditorMetersParticleEmitter(outInfo);
     return true;
@@ -1032,7 +1052,7 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
     for (GameplayTemplate &tpl : bursts)
     {
         tpl.def.cluster = ResolveCluster(runtime, tpl.def.origin);
-        QrParticleBurstInfo burst = BuildEditorBurstQuakeUnits(tpl.def);
+        QrParticleBurstInfo burst = BuildGameplayBurstQuakeUnits(tpl.def);
         burst.cluster = tpl.def.cluster;
         EditorMetersParticleBurst(burst);
         qrSpawnParticleBurst(instance, &burst);

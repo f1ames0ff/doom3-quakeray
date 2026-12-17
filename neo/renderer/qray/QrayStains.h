@@ -11,6 +11,7 @@ typedef struct QrInstance_T *QrInstance;
 struct QrSurfaceStainInfo;
 
 // Host bridge from Doom 3 combat decals to QuakeRaySDK persistent surface stains.
+bool QrayStains_IsEnabled(void);
 bool QrayStains_ShouldConvertMaterial(const char *materialName);
 
 // Enqueues one or more persistent RT surface stains derived from a world decal
@@ -18,6 +19,17 @@ bool QrayStains_ShouldConvertMaterial(const char *materialName);
 // when no static-world surface was hit so the caller can keep the classic decal.
 bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projectionOrigin,
                            bool parallel, float fadeDepth, const idMaterial *material);
+
+// Finds the nearest static-world surface around a point (all inputs/outputs in
+// Quake units). Used by Jolt gore chunks, whose impact events only provide a
+// contact point, to orient blood bursts and persistent blood stains.
+bool QrayStains_ProbeStaticSurface(const float positionQu[3], float outPointQu[3],
+                                   float outNormal[3]);
+
+// Stamps a persistent blood stain directly at a static-world surface point.
+// pointQu/normal are in Quake units, radiusMeters is the stamp radius in metres.
+bool QrayStains_StampBloodSplat(const float pointQu[3], const float normal[3],
+                                float radiusMeters, uint32_t seed, float opacityScale = 1.0f);
 
 // Advances the host stain clock and submits queued stamps (at most 128/frame,
 // matching SDK MAX_CPU_EVENTS) before the frame is drawn.
