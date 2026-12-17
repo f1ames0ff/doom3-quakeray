@@ -1458,12 +1458,19 @@ void FinalizeSkyClusterVisibility(const ProcParsedData &proc, const std::vector<
     {
         return;
     }
+    auto setSkyVisible = [&wc](uint32_t cluster) {
+        if (cluster >= wc.mins.size() || (cluster >> 3) >= wc.skyVis.size())
+        {
+            return;
+        }
+        wc.skyVis[cluster >> 3] |= static_cast<uint8_t>(1u << (cluster & 7u));
+    };
     for (size_t i = 1; i < areaSkyFlags.size() && i < wc.leafCluster.size(); ++i)
     {
         if (areaSkyFlags[i])
         {
             const uint32_t c = wc.leafCluster[i];
-            wc.skyVis[c] = 1u;
+            setSkyVisible(c);
             const size_t areaIdx = i - 1u;
             if (areaIdx < proc.areaAdjacency.size())
             {
@@ -1471,7 +1478,7 @@ void FinalizeSkyClusterVisibility(const ProcParsedData &proc, const std::vector<
                 {
                     if (adjArea >= 0 && static_cast<size_t>(adjArea + 1) < wc.leafCluster.size())
                     {
-                        wc.skyVis[wc.leafCluster[static_cast<size_t>(adjArea + 1)]] = 1u;
+                        setSkyVisible(wc.leafCluster[static_cast<size_t>(adjArea + 1)]);
                     }
                 }
             }
@@ -1679,7 +1686,12 @@ bool IsD3FogLightEntity(const MapEntity &ent, const D3MaterialLibrary *matLib)
     }
     const std::string texNorm = NormalizeD3MaterialName(ent.Get("texture"));
     const D3MaterialDef *matDef = (matLib && !texNorm.empty()) ? matLib->Find(texNorm) : nullptr;
-    return texNorm.rfind("fogs/", 0) == 0 || (matDef && matDef->isFogLight);
+    if (matDef)
+    {
+        return matDef->isFogLight && !matDef->isBlendLight && !matDef->isAmbientLight &&
+               matDef->spectrum == 0;
+    }
+    return texNorm.rfind("fogs/", 0) == 0;
 }
 
 void AppendD3SpriteMarkersFromEntities(const std::vector<MapEntity> &entities, EditorScene &scene)
@@ -1687,6 +1699,11 @@ void AppendD3SpriteMarkersFromEntities(const std::vector<MapEntity> &entities, E
     scene.spriteMarkers.clear();
     for (const MapEntity &ent : entities)
     {
+        if (ent.Get("start_off") == "1" || ent.Get("cinematic") == "1" ||
+            ent.Get("hide") == "1")
+        {
+            continue;
+        }
         const std::string className = ent.Get("classname");
         const std::string lowerClass = ToLowerAscii(className);
         std::string spriteModel;
@@ -1826,10 +1843,24 @@ bool BuildD3FogZoneFromEntity(const MapEntity &ent, const D3MaterialLibrary *mat
         ParseVec3String(ent.Get("_color"), tint, 1.0f, 1.0f, 1.0f);
     }
 
+    float stageAlpha = 1.0f;
+    const std::string shaderParm3 = ent.Get("shaderparm3");
+    if (!shaderParm3.empty())
+    {
+        const float parsed = std::strtof(shaderParm3.c_str(), nullptr);
+        if (std::isfinite(parsed))
+        {
+            stageAlpha = parsed;
+        }
+    }
+
     float boundsMin[3];
     float boundsMax[3];
-    d3fog::ComputeLightBoxBounds(basePos, rot, radius, boundsMin, boundsMax);
-    return d3fog::BuildFogZoneMeters(boundsMin, boundsMax, tint, 1.0f, outZone);
+    if (!d3fog::ComputeLightBoxBounds(basePos, rot, radius, boundsMin, boundsMax))
+    {
+        return false;
+    }
+    return d3fog::BuildFogZoneMeters(boundsMin, boundsMax, tint, stageAlpha, outZone);
 }
 
 void PopulateProcGeometryFromVerts(const ProcSurface &surf, std::vector<QrVertex> &outVerts)
@@ -2265,7 +2296,12 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
 
         BakeStaticMapEntities(entities, namedSubmodels, options, sourceName,
                               options.includeInlineSubmodels, &builder, nullptr);
-        AppendD3SpriteMarkersFromEntities(entities, scene);
+        if (options.includeInlineSubmodels)
+        {
+            // Editor-only marker table: the game runtime already renders live particle
+            // systems and converts their smoke draws to volumetric puffs.
+            AppendD3SpriteMarkersFromEntities(entities, scene);
+        }
 
         // Strict Pitfall 3/4 compliance: populate scene.lights ONLY when parseBspLights == true
         if (options.parseBspLights)

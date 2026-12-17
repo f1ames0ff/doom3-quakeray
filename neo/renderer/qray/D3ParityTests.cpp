@@ -2125,16 +2125,25 @@ void RunRealDoom3Checks()
                 (spawnLeaf > 0 && static_cast<size_t>(spawnLeaf) < scene.worldClusters.leafCluster.size())
                     ? scene.worldClusters.leafCluster[static_cast<size_t>(spawnLeaf)]
                     : 0u;
-            const size_t skyClusterCount = static_cast<size_t>(std::count_if(
-                scene.worldClusters.skyVis.begin(), scene.worldClusters.skyVis.end(),
-                [](uint8_t v) { return v != 0u; }));
+            auto clusterIsSkyVisible = [&scene](uint32_t cluster) {
+                const size_t byte = cluster >> 3u;
+                return byte < scene.worldClusters.skyVis.size() &&
+                       (scene.worldClusters.skyVis[byte] & (1u << (cluster & 7u))) != 0u;
+            };
+            size_t skyClusterCount = 0u;
+            for (uint32_t c = 0u; c < scene.worldClusters.mins.size(); ++c)
+            {
+                if (clusterIsSkyVisible(c))
+                {
+                    ++skyClusterCount;
+                }
+            }
             Expect(!scene.skyboxName.empty(),
                    "maps/game/mars_city2.proc keeps legitimate outdoor commoutside skybox");
-            Expect(spawnCluster != 0u &&
-                       spawnCluster < scene.worldClusters.skyVis.size() &&
-                       scene.worldClusters.skyVis[spawnCluster] == 0u,
+            Expect(spawnCluster != 0u && spawnCluster < scene.worldClusters.mins.size() &&
+                       !clusterIsSkyVisible(spawnCluster),
                    "maps/game/mars_city2.proc indoor spawn cluster has skyVis == 0");
-            Expect(skyClusterCount < scene.worldClusters.skyVis.size() / 4u,
+            Expect(skyClusterCount < scene.worldClusters.mins.size() / 4u,
                    "maps/game/mars_city2.proc indoor rooms not polluted with skyVis");
         }
 
@@ -2580,6 +2589,14 @@ lights/test_ambient {
         map lights/ambientlightnfo.tga
     }
 }
+fogs/glare {
+    blendLight
+    noShadows
+    {
+        blend add
+        map lights/squarelight1.tga
+    }
+}
 )";
     D3MaterialLibrary matLib;
     Expect(matLib.ParseMtrBuffer(mtrText.data(), mtrText.size()),
@@ -2587,12 +2604,15 @@ lights/test_ambient {
     const D3MaterialDef *fogDef = matLib.Find("lights/test_fog");
     const D3MaterialDef *blendDef = matLib.Find("lights/test_blend");
     const D3MaterialDef *ambDef = matLib.Find("lights/test_ambient");
+    const D3MaterialDef *fogBlendDef = matLib.Find("fogs/glare");
     Expect(fogDef && fogDef->isFogLight && !fogDef->isBlendLight,
            "fogLight parsed on D3MaterialDef");
     Expect(blendDef && blendDef->isBlendLight && !blendDef->isFogLight,
            "blendLight parsed on D3MaterialDef");
     Expect(ambDef && ambDef->isAmbientLight && !ambDef->isFogLight,
            "ambientLight parsed on D3MaterialDef");
+    Expect(fogBlendDef && fogBlendDef->isBlendLight && !fogBlendDef->isFogLight,
+           "fogs/* blendLight is not classified as fogLight");
 
     // 2. Synthetic .proc + .map light extraction rules
     const std::filesystem::path tmpDir =
@@ -2676,6 +2696,13 @@ nodes { 1
 "texture" "fogs/basicfog"
 "light_radius" "80 160 240"
 "_color" "0.5 0.25 1"
+"shaderParm3" "800"
+}
+{
+"classname" "light"
+"origin" "10 10 10"
+"texture" "fogs/glare"
+"_color" "1 1 1"
 }
 {
 "classname" "light"
@@ -2698,6 +2725,24 @@ nodes { 1
 "origin" "-64 0 32"
 "model" "particles/steam_jet.prt"
 "angle" "90"
+}
+{
+"classname" "func_smoke"
+"origin" "1 1 1"
+"smoke" "particles/dormant.prt"
+"start_off" "1"
+}
+{
+"classname" "func_emitter"
+"origin" "2 2 2"
+"model" "particles/cinematic.prt"
+"cinematic" "1"
+}
+{
+"classname" "func_smoke"
+"origin" "3 3 3"
+"smoke" "particles/hidden.prt"
+"hide" "1"
 }
 )";
     WriteFileBytes(tmpDir / "maps/test_lights.proc", procText.data(), procText.size());
@@ -2780,19 +2825,20 @@ nodes { 1
                    std::fabs(z0.pointB[0] - 7.5f) < 1e-3f &&
                    std::fabs(z0.pointA[2] - (-6.5f)) < 1e-3f &&
                    std::fabs(z0.pointB[2] - 8.5f) < 1e-3f &&
-                   std::fabs(z0.halfExtinctionDistance - 12.5f) < 1e-3f &&
+                   std::fabs(z0.halfExtinctionDistance - 1.8706154f) < 1e-4f &&
                    std::fabs(z0.color[0] - 1.0f) < 1e-3f,
-               "default Doom 3 fog-light box/color/distance converted to meters");
+               "default Doom 3 fog-light box/color/extinction converted to meters");
         Expect(std::fabs(z1.pointA[0] - 8.0f) < 1e-3f &&
                    std::fabs(z1.pointB[0] - 12.0f) < 1e-3f &&
                    std::fabs(z1.pointA[1] + 4.0f) < 1e-3f &&
                    std::fabs(z1.pointB[1] - 4.0f) < 1e-3f &&
                    std::fabs(z1.pointA[2] + 6.0f) < 1e-3f &&
                    std::fabs(z1.pointB[2] - 6.0f) < 1e-3f &&
+                   std::fabs(z1.halfExtinctionDistance - 2.9929846f) < 1e-4f &&
                    std::fabs(z1.color[0] - 0.5f) < 1e-3f &&
                    std::fabs(z1.color[1] - 0.25f) < 1e-3f &&
                    std::fabs(z1.color[2] - 1.0f) < 1e-3f,
-               "custom light_radius and _color preserved in fog zone");
+               "custom light_radius/_color/shaderParm3 preserved in fog zone");
     }
 
     D3FogZoneMeters unitZone;
@@ -2804,12 +2850,15 @@ nodes { 1
         std::fabs(unitZone.pointB[0] - 2.0f) < 1e-4f &&
         std::fabs(unitZone.pointB[1] - 4.0f) < 1e-4f &&
         std::fabs(unitZone.pointB[2] - 6.0f) < 1e-4f &&
-        std::fabs(unitZone.halfExtinctionDistance - 12.5f) < 1e-4f;
+        std::fabs(unitZone.halfExtinctionDistance - 1.8706154f) < 1e-4f;
     const bool okAlphaDistance =
         d3fog::BuildFogZoneMeters(unitMin, unitMax, unitRgb, 800.0f, unitZone) &&
-        std::fabs(unitZone.halfExtinctionDistance - 20.0f) < 1e-4f;
-    Expect(okDefaultAlpha && okAlphaDistance,
-           "fog distance uses 500-unit default for alpha<=1 and alpha as distance for >1");
+        std::fabs(unitZone.halfExtinctionDistance - 2.9929846f) < 1e-4f;
+    const float zeroRgb[3] = { 0.0f, 0.0f, 0.0f };
+    const bool rejectsZeroColor =
+        !d3fog::BuildFogZoneMeters(unitMin, unitMax, zeroRgb, 800.0f, unitZone);
+    Expect(okDefaultAlpha && okAlphaDistance && rejectsZeroColor,
+           "fog distance maps alpha<=1 to 500 units, >1 to alpha, converts extinction curve, skips black fog");
 
     std::vector<std::array<float, 3>> staticOrigins;
     Expect(ExtractD3ProcStaticMapLightOriginsMemory(synProcBytes, "maps/test_lights.proc", loadOpts,

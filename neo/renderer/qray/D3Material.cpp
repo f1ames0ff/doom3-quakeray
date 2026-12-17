@@ -384,7 +384,8 @@ void ApplySurfaceKeywordClassification(D3MaterialDef &def)
     {
         def.isSky = true;
     }
-    if (lowerName.rfind("fogs/", 0) == 0)
+    if (lowerName.rfind("fogs/", 0) == 0 && !def.isBlendLight && !def.isAmbientLight &&
+        def.spectrum == 0)
     {
         def.isFogLight = true;
     }

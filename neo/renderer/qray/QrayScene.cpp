@@ -732,6 +732,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayFog_Reset();
     QrayPhysics_OnWorldFreed();
 
     if (QrInstance inst = QrayBackend_GetInstance())

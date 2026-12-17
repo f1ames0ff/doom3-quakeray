@@ -5,7 +5,6 @@
 #include "renderer/RenderWorld_local.h"
 #include "renderer/tr_local.h"
 #include "renderer/qray/D3Fog.h"
-#include "renderer/qray/D3Material.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayFog.h"
 
@@ -32,7 +31,7 @@ struct FogCandidate
 QrInstance g_fogInstance = nullptr;
 QrFogVolume g_lastFogVolumes[QR_MAX_FOG_VOLUMES] = {};
 uint32_t g_lastFogVolumeCount = 0;
-bool g_fogUploaded = false;
+bool g_fogNeedsSync = true;
 
 float DistanceSqToVolume(const QrFogVolume &v, const float origin[3])
 {
@@ -71,16 +70,31 @@ bool FogSetChanged(const std::vector<FogCandidate> &candidates, uint32_t count)
 
 bool IsFogLightMaterial(const idMaterial *shader)
 {
-    if (!shader)
-    {
-        return false;
-    }
-    if (shader->IsFogLight())
+    return shader && shader->IsFogLight() && !shader->IsBlendLight() &&
+           !shader->IsAmbientLight() && shader->Spectrum() == 0;
+}
+
+bool LightTouchesConnectedArea(const viewDef_t *vd, const idRenderLightLocal *ld)
+{
+    if (!vd || !vd->connectedAreas || !vd->renderWorld || vd->areaNum < 0 || !ld ||
+        ld->parms.parallel)
     {
         return true;
     }
-    const std::string normName = NormalizeD3MaterialName(shader->GetName());
-    return normName.rfind("fogs/", 0) == 0;
+    const int numAreas = vd->renderWorld->numPortalAreas;
+    if (ld->areaNum >= 0 && ld->areaNum < numAreas && vd->connectedAreas[ld->areaNum])
+    {
+        return true;
+    }
+    for (const areaReference_t *ref = ld->references; ref != nullptr; ref = ref->ownerNext)
+    {
+        if (ref->area && ref->area->areaNum >= 0 && ref->area->areaNum < numAreas &&
+            vd->connectedAreas[ref->area->areaNum])
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 void EvaluateFogLightColor(const idMaterial *shader, const float *regs,
@@ -111,7 +125,7 @@ void EvaluateFogLightColor(const idMaterial *shader, const float *regs,
             outRgb[1] = regs[stage->color.registers[1]];
             outRgb[2] = regs[stage->color.registers[2]];
             outAlpha = regs[stage->color.registers[3]];
-            if (std::isfinite(outRgb[0]) || std::isfinite(outRgb[1]) || std::isfinite(outRgb[2]))
+            if (std::isfinite(outRgb[0]) && std::isfinite(outRgb[1]) && std::isfinite(outRgb[2]))
             {
                 return;
             }
@@ -128,9 +142,13 @@ void EvaluateFogLightColor(const idMaterial *shader, const float *regs,
 
 void QrayFog_Reset(void)
 {
+    if (QrInstance inst = QrayBackend_GetInstance())
+    {
+        qrSetFogVolumes(inst, 0, nullptr);
+    }
     g_fogInstance = nullptr;
     g_lastFogVolumeCount = 0;
-    g_fogUploaded = false;
+    g_fogNeedsSync = true;
     std::memset(g_lastFogVolumes, 0, sizeof(g_lastFogVolumes));
 }
 
@@ -146,7 +164,7 @@ void QrayFog_UploadView(const struct viewDef_s *vd)
     {
         g_fogInstance = inst;
         g_lastFogVolumeCount = 0;
-        g_fogUploaded = false;
+        g_fogNeedsSync = true;
     }
 
     const bool enabled = r_qrayMapFogVolumesCvar.GetBool() && vd && vd->renderWorld &&
@@ -168,6 +186,11 @@ void QrayFog_UploadView(const struct viewDef_s *vd)
         {
             const idRenderLightLocal *lightDef = rw->lightDefs[i];
             if (!lightDef)
+            {
+                continue;
+            }
+            if ((lightDef->references == nullptr && lightDef->areaNum < 0) ||
+                !LightTouchesConnectedArea(vd, lightDef))
             {
                 continue;
             }
@@ -235,7 +258,10 @@ void QrayFog_UploadView(const struct viewDef_s *vd)
                 const float origin[3] = { parms.origin.x, parms.origin.y, parms.origin.z };
                 const float radius[3] = { parms.lightRadius.x, parms.lightRadius.y,
                                           parms.lightRadius.z };
-                d3fog::ComputeLightBoxBounds(origin, rot, radius, boundsMin, boundsMax);
+                if (!d3fog::ComputeLightBoxBounds(origin, rot, radius, boundsMin, boundsMax))
+                {
+                    continue;
+                }
             }
             else
             {
@@ -282,7 +308,7 @@ void QrayFog_UploadView(const struct viewDef_s *vd)
     });
 
     const uint32_t count = static_cast<uint32_t>(candidates.size());
-    if (!FogSetChanged(candidates, count))
+    if (!g_fogNeedsSync && !FogSetChanged(candidates, count))
     {
         return;
     }
@@ -300,7 +326,7 @@ void QrayFog_UploadView(const struct viewDef_s *vd)
         {
             g_lastFogVolumes[i] = volumes[i];
         }
-        g_fogUploaded = true;
+        g_fogNeedsSync = false;
     }
 }
 

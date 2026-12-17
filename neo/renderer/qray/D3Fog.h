@@ -23,6 +23,14 @@ inline constexpr float kUnitsPerMeter = 40.0f;
 inline constexpr float kDefaultDistanceUnits = 500.0f;
 inline constexpr float kMinHalfExtinctionMeters = 0.25f;
 
+// Doom 3's R_FogImage alpha is 1 - 0.982^(255 * d / D), i.e. extinction per unit
+// distance is -255 * ln(0.982) / D. QuakeRay's local fog uses density
+// ln(2) / halfExtinctionDistance, so convert the Doom 3 fog distance D to the
+// SDK half-extinction distance: ln(2) * D / (255 * -ln(0.982)) (~0.14965 * D).
+inline constexpr float kDoom3FogExtinction = 255.0f * 0.0181639706f; // -255 * ln(0.982)
+inline constexpr float kLn2 = 0.69314718056f;
+inline constexpr float kHalfExtinctionScale = kLn2 / kDoom3FogExtinction;
+
 inline bool IsFinite3(const float v[3])
 {
     return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
@@ -37,6 +45,14 @@ inline float FogDistanceUnits(float stageAlpha)
         return kDefaultDistanceUnits;
     }
     return stageAlpha;
+}
+
+inline float HalfExtinctionDistanceMeters(float stageAlpha, float unitsPerMeter)
+{
+    const float distanceMeters =
+        std::max(kMinHalfExtinctionMeters, FogDistanceUnits(stageAlpha) / unitsPerMeter);
+    const float halfExtinction = distanceMeters * kHalfExtinctionScale;
+    return std::max(kMinHalfExtinctionMeters, halfExtinction);
 }
 
 inline bool BuildFogZoneMeters(const float boundsMinUnits[3], const float boundsMaxUnits[3],
@@ -68,43 +84,55 @@ inline bool BuildFogZoneMeters(const float boundsMinUnits[3], const float bounds
         }
     }
 
-    const float distanceMeters =
-        std::max(kMinHalfExtinctionMeters, FogDistanceUnits(stageAlpha) / unitsPerMeter);
+    const float colorR = std::clamp(rgb[0], 0.0f, 64.0f);
+    const float colorG = std::clamp(rgb[1], 0.0f, 64.0f);
+    const float colorB = std::clamp(rgb[2], 0.0f, 64.0f);
+    if (std::max({ colorR, colorG, colorB }) < 1e-4f)
+    {
+        return false;
+    }
 
     outZone = D3FogZoneMeters{};
     for (int axis = 0; axis < 3; ++axis)
     {
         outZone.pointA[axis] = minM[axis];
         outZone.pointB[axis] = maxM[axis];
-        outZone.color[axis] = std::clamp(rgb[axis], 0.0f, 64.0f);
     }
-    outZone.halfExtinctionDistance = distanceMeters;
+    outZone.color[0] = colorR;
+    outZone.color[1] = colorG;
+    outZone.color[2] = colorB;
+    outZone.halfExtinctionDistance = HalfExtinctionDistanceMeters(stageAlpha, unitsPerMeter);
     outZone.softface = 0;
     return true;
 }
 
 // Axis-aligned bounds (in Doom 3 map units) of a rotated point-light box.
-inline void ComputeLightBoxBounds(const float origin[3], const float rot[3][3],
+inline bool ComputeLightBoxBounds(const float origin[3], const float rot[3][3],
                                   const float radius[3], float outMin[3], float outMax[3])
 {
+    if (!origin || !rot || !radius || !IsFinite3(origin))
+    {
+        return false;
+    }
     outMin[0] = outMin[1] = outMin[2] = 1e30f;
     outMax[0] = outMax[1] = outMax[2] = -1e30f;
-    if (!origin || !rot || !radius)
-    {
-        return;
-    }
+    bool anyCorner = false;
     for (int mask = 0; mask < 8; ++mask)
     {
         const float lx = (mask & 1) ? std::fabs(radius[0]) : -std::fabs(radius[0]);
         const float ly = (mask & 2) ? std::fabs(radius[1]) : -std::fabs(radius[1]);
         const float lz = (mask & 4) ? std::fabs(radius[2]) : -std::fabs(radius[2]);
+        if (!std::isfinite(lx) || !std::isfinite(ly) || !std::isfinite(lz))
+        {
+            return false;
+        }
         // Doom 3 idMat3 rows are the local axes in world space.
         const float wx = origin[0] + rot[0][0] * lx + rot[1][0] * ly + rot[2][0] * lz;
         const float wy = origin[1] + rot[0][1] * lx + rot[1][1] * ly + rot[2][1] * lz;
         const float wz = origin[2] + rot[0][2] * lx + rot[1][2] * ly + rot[2][2] * lz;
         if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz))
         {
-            continue;
+            return false;
         }
         outMin[0] = std::min(outMin[0], wx);
         outMin[1] = std::min(outMin[1], wy);
@@ -112,7 +140,9 @@ inline void ComputeLightBoxBounds(const float origin[3], const float rot[3][3],
         outMax[0] = std::max(outMax[0], wx);
         outMax[1] = std::max(outMax[1], wy);
         outMax[2] = std::max(outMax[2], wz);
+        anyCorner = true;
     }
+    return anyCorner;
 }
 
 } // namespace d3fog
