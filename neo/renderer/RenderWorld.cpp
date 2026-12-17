@@ -563,7 +563,7 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 				( model->IsStaticWorldModel() || QrayScene_IsBakedStaticEntity( def ) ) ) {
 				if ( !stainAttempted ) {
 					stainAttempted = true;
-					stainStamped = QrayStains_StampDecal( winding, projectionOrigin, parallel, fadeDepth, material );
+					stainStamped = QrayStains_StampDecal( this, winding, projectionOrigin, parallel, fadeDepth, material );
 				}
 				if ( stainStamped ) {
 					continue;

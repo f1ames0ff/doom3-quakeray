@@ -220,24 +220,29 @@ inline bool DeserializeStainJournal(const uint8_t *data, size_t size, double now
         info.normal.data[1] /= nlen;
         info.normal.data[2] /= nlen;
 
-        info.radius = ReadF32LE(p + 36u);
+        const float radius = ReadF32LE(p + 36u);
         if (!ReadStainFloat3(p + 40u, info.color))
         {
             out.clear();
             return false;
         }
-        info.opacity = std::clamp(ReadF32LE(p + 52u), 0.0f, 1.0f);
-        info.wetness = std::clamp(ReadF32LE(p + 56u), 0.0f, 1.0f);
-        info.heat = std::clamp(ReadF32LE(p + 60u), 0.0f, 1.0f);
-        info.kind = static_cast<QrSurfaceStainKind>(ReadU32LE(p + 64u) & 0xFFu);
+        const float opacity = ReadF32LE(p + 52u);
+        const float wetness = ReadF32LE(p + 56u);
+        const float heat = ReadF32LE(p + 60u);
+        const uint32_t kind = ReadU32LE(p + 64u);
+        info.kind = static_cast<QrSurfaceStainKind>(kind);
         info.seed = ReadU32LE(p + 68u);
-        if (!std::isfinite(info.radius) || info.radius <= 0.0f ||
-            !std::isfinite(info.opacity) || !std::isfinite(info.wetness) ||
-            !std::isfinite(info.heat))
+        if (!std::isfinite(radius) || radius <= 0.0f ||
+            !std::isfinite(opacity) || !std::isfinite(wetness) || !std::isfinite(heat) ||
+            kind > static_cast<uint32_t>(QR_SURFACE_STAIN_CUSTOM))
         {
             out.clear();
             return false;
         }
+        info.radius = std::clamp(radius, 0.015f, 0.40f);
+        info.opacity = std::clamp(opacity, 0.0f, 1.0f);
+        info.wetness = std::clamp(wetness, 0.0f, 1.0f);
+        info.heat = std::clamp(heat, 0.0f, 1.0f);
         info.color.data[0] = std::clamp(info.color.data[0], 0.0f, 1.0f);
         info.color.data[1] = std::clamp(info.color.data[1], 0.0f, 1.0f);
         info.color.data[2] = std::clamp(info.color.data[2], 0.0f, 1.0f);

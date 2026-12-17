@@ -4931,6 +4931,18 @@ void RunSurfaceStainBridgeTests()
     Expect(!qrayd3::DeserializeStainJournal(truncated.data(), truncated.size(), 30.0, restored) &&
                restored.empty(),
            "stain journal rejects truncated/corrupt blobs");
+
+    std::vector<uint8_t> badKind = blob;
+    badKind[qrayd3::kStainJournalHeaderBytes + 64u] = 200u;
+    Expect(!qrayd3::DeserializeStainJournal(badKind.data(), badKind.size(), 30.0, restored) &&
+               restored.empty(),
+           "stain journal rejects out-of-range stain kind");
+
+    records[0].info.radius = 5.0f;
+    Expect(qrayd3::SerializeStainJournal(records, 20.0, blob) &&
+               qrayd3::DeserializeStainJournal(blob.data(), blob.size(), 30.0, restored) &&
+               std::fabs(restored[0].info.radius - 0.40f) < 1e-5f,
+           "stain journal clamps restored radius to SDK limit");
 }
 
 void RunSingleSlotWorkerTests()

@@ -3,13 +3,13 @@
 #include "framework/CVarSystem.h"
 #include "framework/File.h"
 #include "renderer/tr_local.h"
-#include "renderer/qray/D3Proc.h"
+#include "renderer/RenderWorld_local.h"
+#include "renderer/qray/D3Material.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayScene.h"
 #include "renderer/qray/QrayStains.h"
 #include "renderer/qray/QrayStainsCore.h"
 
-#include <EditorSceneRuntime.h>
 #include <EditorSpatial.h>
 #include <qray/qray.h>
 
@@ -31,12 +31,12 @@ namespace
 constexpr uint32_t kMaxStampsPerFlush = 128u;
 constexpr float kMaxStampRadiusMeters = 0.40f;
 constexpr float kEditorUnitsPerMeterF = 40.0f;
+constexpr float kTraceSlackUnits = 0.5f;
+constexpr float kScatterProbeHalfDepthUnits = 24.0f;
 constexpr uint8_t kSavegameChunkMagic[8] = { 'Q', 'R', 'S', 'T', 'N', 'S', 'A', 'V' };
 constexpr uint32_t kMaxSavegameChunkBytes = 32u * 1024u * 1024u;
 
 std::mutex g_stainMutex;
-std::mutex g_rayMutex;
-D3SceneRayAccelerator g_rayAccel;
 std::vector<qrayd3::StainRecord> g_journal;
 size_t g_submittedCount = 0;
 double g_simTimeSeconds = 0.0;
@@ -146,45 +146,98 @@ void BakeRecordDecayLocked(qrayd3::StainRecord &rec, double nowSec)
     rec.stampTimeSec = nowSec;
 }
 
-// Finds the actual static-world surface a decal projection lands on. This is
-// required for projections whose origin is not a collision point (barrel
-// burnmarks, func_splat, FX decals) and gives the exact geometric normal used
-// by the surface-stain tile lookup.
-bool TraceStaticStainSurface(const idVec3 &rayOriginUnits, const idVec3 &rayDirUnits,
-                             float maxDistUnits, idVec3 &outPointUnits, idVec3 &outNormal)
+void BakeJournalDecayLocked(double nowSec)
 {
-    if (!QrayScene_HasLoadedWorld() || maxDistUnits <= 0.01f)
+    for (qrayd3::StainRecord &rec : g_journal)
     {
-        return false;
+        BakeRecordDecayLocked(rec, nowSec);
     }
-    EditorSceneRuntime &runtime = QrayScene_GetRuntime();
-    const EditorScene &scene = runtime.scene;
-    if (scene.surfaces.empty())
-    {
-        return false;
-    }
+}
 
-    std::lock_guard<std::mutex> rayLock(g_rayMutex);
-    if (g_rayAccel.surfacesPtr != scene.surfaces.data() ||
-        g_rayAccel.surfaceCount != scene.surfaces.size() ||
-        g_rayAccel.surfaceAabbs.size() != scene.surfaces.size())
+const idRenderEntityLocal *FindTraceDef(const idRenderWorldLocal *world,
+                                        const renderEntity_t *parms)
+{
+    if (!world || !parms)
     {
-        BuildD3SceneRayAccelerator(scene, g_rayAccel);
+        return nullptr;
     }
+    for (int i = 0; i < world->entityDefs.Num(); ++i)
+    {
+        idRenderEntityLocal *def = world->entityDefs[i];
+        if (def && &def->parms == parms)
+        {
+            return def;
+        }
+    }
+    return nullptr;
+}
 
-    const float origin[3] = { rayOriginUnits.x, rayOriginUnits.y, rayOriginUnits.z };
-    const float dir[3] = { rayDirUnits.x, rayDirUnits.y, rayDirUnits.z };
-    D3SceneProbeHit hit;
-    if (!ProbeD3EditorSceneRayFast(scene, g_rayAccel, origin, dir, maxDistUnits, hit, true))
+bool MaterialCanReceiveStain(const idMaterial *material)
+{
+    if (!material || !material->IsDrawn() || !material->AllowOverlays() ||
+        material->Coverage() == MC_TRANSLUCENT)
     {
         return false;
     }
-    if (hit.isSky || hit.isWater || hit.isGlass)
+    const std::string normName = NormalizeD3MaterialName(material->GetName());
+    if (const std::shared_ptr<const D3MaterialLibrary> matLib =
+            GetCachedD3MaterialLibrary(&QrayScene_GetAssets()))
+    {
+        if (const D3MaterialDef *def = matLib->Find(normName))
+        {
+            if (def->isGlass || def->isWater || def->isMirror || def->isSky ||
+                def->noDraw || def->translucent)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Traces the rendered static world (including movers/doors/props) so the
+// nearest surface decides whether this projection actually targets static RT
+// geometry. Surfaces the stain shader rejects fall back to classic decals.
+bool TraceStainHit(const idRenderWorldLocal *world, const idVec3 &start, const idVec3 &end,
+                   idVec3 &outPointUnits, idVec3 &outNormal)
+{
+    if (!world)
     {
         return false;
     }
-    outPointUnits.Set(hit.hitPoint[0], hit.hitPoint[1], hit.hitPoint[2]);
-    outNormal.Set(hit.hitNormal[0], hit.hitNormal[1], hit.hitNormal[2]);
+    modelTrace_t trace;
+    if (!world->Trace(trace, start, end, 0.0f, true, false) ||
+        !trace.entity || !trace.material)
+    {
+        return false;
+    }
+    const idRenderEntityLocal *def = FindTraceDef(world, trace.entity);
+    if (!def || def->parms.callback || !def->parms.hModel)
+    {
+        return false;
+    }
+    const bool isWorld = def->parms.hModel->IsStaticWorldModel();
+    const bool isBaked = QrayScene_IsBakedStaticEntity(def);
+    if (!isWorld && !isBaked)
+    {
+        return false;
+    }
+    if (!MaterialCanReceiveStain(trace.material))
+    {
+        return false;
+    }
+    outNormal = trace.normal;
+    if (outNormal.Normalize() < 1e-4f)
+    {
+        return false;
+    }
+    outPointUnits = trace.point;
+    if (!std::isfinite(outPointUnits.x) || !std::isfinite(outPointUnits.y) ||
+        !std::isfinite(outPointUnits.z) || !std::isfinite(outNormal.x) ||
+        !std::isfinite(outNormal.y) || !std::isfinite(outNormal.z))
+    {
+        return false;
+    }
     return true;
 }
 
@@ -203,11 +256,12 @@ bool QrayStains_ShouldConvertMaterial(const char *materialName)
     return qrayd3::ClassifyStainMaterial(materialName) != QR_SURFACE_STAIN_NONE;
 }
 
-bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projectionOrigin,
-                           bool parallel, float fadeDepth, const idMaterial *material)
+bool QrayStains_StampDecal(const idRenderWorldLocal *world, const idFixedWinding &winding,
+                           const idVec3 &projectionOrigin, bool parallel, float fadeDepth,
+                           const idMaterial *material)
 {
     (void)fadeDepth;
-    if (!material)
+    if (!material || !world)
     {
         return false;
     }
@@ -219,8 +273,7 @@ bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projecti
     const QrSurfaceStainKind kind = qrayd3::ClassifyStainMaterial(materialName);
     const KindParams params = ResolveKindParams(materialName, kind);
 
-    const int numPoints = winding.GetNumPoints();
-    if (numPoints < 4)
+    if (winding.GetNumPoints() < 4)
     {
         return false;
     }
@@ -251,26 +304,22 @@ bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projecti
         }
     }
     const idVec3 rayDir = -derivedNormal;
+    const idVec3 midpoint = parallel ? (projectionOrigin + centroid) * 0.5f : projectionOrigin;
+    const float forwardDistance = parallel ? projDistance * 0.5f : projDistance;
+    if (forwardDistance < 0.01f)
+    {
+        return false;
+    }
+
+    // Start just behind the projection origin so a decal sitting directly on a
+    // surface and a decal projected across a room both hit the intended surface
+    // without sweeping the empty space behind the caller's origin.
+    const idVec3 traceStart = midpoint - rayDir * kTraceSlackUnits;
+    const idVec3 traceEnd = midpoint + rayDir * (forwardDistance + kTraceSlackUnits);
 
     idVec3 hitPointUnits;
     idVec3 normal;
-    if (parallel)
-    {
-        if (!TraceStaticStainSurface(projectionOrigin, rayDir, projDistance + 0.05f,
-                                     hitPointUnits, normal))
-        {
-            return false;
-        }
-    }
-    else
-    {
-        // Non-parallel projection originates on the surface itself.
-        hitPointUnits = projectionOrigin;
-        normal = derivedNormal;
-    }
-    if (!std::isfinite(hitPointUnits.x) || !std::isfinite(hitPointUnits.y) ||
-        !std::isfinite(hitPointUnits.z) || !std::isfinite(normal.x) ||
-        !std::isfinite(normal.y) || !std::isfinite(normal.z))
+    if (!TraceStainHit(world, traceStart, traceEnd, hitPointUnits, normal))
     {
         return false;
     }
@@ -302,11 +351,6 @@ bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projecti
     // Winding edge lengths are the decal's full width/height in Quake units.
     const float halfWidthUnits = 0.25f * (lenU + lenV);
     const float halfWidthMeters = EditorMetersLength(halfWidthUnits);
-    const float hitMeters[3] = {
-        EditorMetersLength(hitPointUnits.x),
-        EditorMetersLength(hitPointUnits.y),
-        EditorMetersLength(hitPointUnits.z),
-    };
 
     float desiredRadius = 0.25f;
     switch (kind)
@@ -346,28 +390,40 @@ bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projecti
     for (int i = 0; i < stampCount; ++i)
     {
         const uint32_t stampSeed = serial ^ (static_cast<uint32_t>(i + 1) * 0x85EBCA6Bu);
-        float offset = 0.0f;
+        float offsetMeters = 0.0f;
         float angle = phase;
         if (stampCount > 1)
         {
             constexpr float kGoldenAngle = 2.39996322973f;
             angle = phase + static_cast<float>(i) * kGoldenAngle;
-            offset = maxOffsetMeters * std::sqrt((static_cast<float>(i) + 0.5f) /
-                                                 static_cast<float>(stampCount));
+            offsetMeters = maxOffsetMeters * std::sqrt((static_cast<float>(i) + 0.5f) /
+                                                       static_cast<float>(stampCount));
         }
 
-        idVec3 posMeters(hitMeters[0], hitMeters[1], hitMeters[2]);
-        posMeters += tangentU * (std::cos(angle) * offset);
-        posMeters += tangentV * (std::sin(angle) * offset);
+        idVec3 stampPointUnits = hitPointUnits;
+        idVec3 stampNormal = normal;
+        if (offsetMeters > 0.0f)
+        {
+            const float offsetUnits = offsetMeters * kEditorUnitsPerMeterF;
+            const idVec3 probeCenter = hitPointUnits +
+                                       tangentU * (std::cos(angle) * offsetUnits) +
+                                       tangentV * (std::sin(angle) * offsetUnits);
+            const idVec3 probeStart = probeCenter + normal * kScatterProbeHalfDepthUnits;
+            const idVec3 probeEnd = probeCenter - normal * kScatterProbeHalfDepthUnits;
+            if (!TraceStainHit(world, probeStart, probeEnd, stampPointUnits, stampNormal))
+            {
+                continue;
+            }
+        }
 
         qrayd3::StainRecord rec{};
         QrSurfaceStainInfo &info = rec.info;
-        info.position.data[0] = posMeters.x;
-        info.position.data[1] = posMeters.y;
-        info.position.data[2] = posMeters.z;
-        info.normal.data[0] = normal.x;
-        info.normal.data[1] = normal.y;
-        info.normal.data[2] = normal.z;
+        info.position.data[0] = EditorMetersLength(stampPointUnits.x);
+        info.position.data[1] = EditorMetersLength(stampPointUnits.y);
+        info.position.data[2] = EditorMetersLength(stampPointUnits.z);
+        info.normal.data[0] = stampNormal.x;
+        info.normal.data[1] = stampNormal.y;
+        info.normal.data[2] = stampNormal.z;
         info.velocity.data[0] = 0.0f;
         info.velocity.data[1] = 0.0f;
         info.velocity.data[2] = 0.0f;
@@ -397,6 +453,10 @@ bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projecti
         rec.stampTimeSec = 0.0;
         pending.push_back(rec);
     }
+    if (pending.empty())
+    {
+        return false;
+    }
 
     std::lock_guard<std::mutex> lock(g_stainMutex);
     const double now = g_simTimeSeconds;
@@ -413,7 +473,7 @@ bool QrayStains_StampDecal(const idFixedWinding &winding, const idVec3 &projecti
             --g_submittedCount;
         }
     }
-    return !pending.empty();
+    return true;
 }
 
 void QrayStains_Flush(QrInstance instance, float frameDtSeconds)
@@ -426,7 +486,7 @@ void QrayStains_Flush(QrInstance instance, float frameDtSeconds)
     std::lock_guard<std::mutex> lock(g_stainMutex);
     if (std::isfinite(frameDtSeconds) && frameDtSeconds > 0.0f)
     {
-        g_simTimeSeconds += static_cast<double>(std::min(frameDtSeconds, 0.25f));
+        g_simTimeSeconds += static_cast<double>(std::min(frameDtSeconds, 0.1f));
     }
 
     if (!r_qraySurfaceStains.GetBool())
@@ -434,8 +494,9 @@ void QrayStains_Flush(QrInstance instance, float frameDtSeconds)
         if (!g_cvarDisabled)
         {
             g_cvarDisabled = true;
-            g_clearPending = true;
+            BakeJournalDecayLocked(g_simTimeSeconds);
             g_submittedCount = 0u;
+            g_clearPending = true;
         }
         if (g_clearPending)
         {
@@ -448,6 +509,7 @@ void QrayStains_Flush(QrInstance instance, float frameDtSeconds)
     if (g_cvarDisabled)
     {
         g_cvarDisabled = false;
+        BakeJournalDecayLocked(g_simTimeSeconds);
         g_clearPending = true;
         g_submittedCount = 0u;
     }
@@ -467,6 +529,7 @@ void QrayStains_Flush(QrInstance instance, float frameDtSeconds)
         {
             break;
         }
+        g_journal[g_submittedCount].stampTimeSec = g_simTimeSeconds;
         ++g_submittedCount;
         ++submittedThisFrame;
     }
@@ -474,10 +537,6 @@ void QrayStains_Flush(QrInstance instance, float frameDtSeconds)
 
 void QrayStains_ResetForMap(void)
 {
-    {
-        std::lock_guard<std::mutex> rayLock(g_rayMutex);
-        g_rayAccel = D3SceneRayAccelerator{};
-    }
     std::lock_guard<std::mutex> lock(g_stainMutex);
     g_journal.clear();
     g_submittedCount = 0u;
@@ -489,11 +548,7 @@ void QrayStains_ResetForMap(void)
 void QrayStains_OnBackendReset(void)
 {
     std::lock_guard<std::mutex> lock(g_stainMutex);
-    const double now = g_simTimeSeconds;
-    for (qrayd3::StainRecord &rec : g_journal)
-    {
-        BakeRecordDecayLocked(rec, now);
-    }
+    BakeJournalDecayLocked(g_simTimeSeconds);
     g_submittedCount = 0u;
     g_clearPending = true;
     g_cvarDisabled = false;
@@ -525,6 +580,16 @@ bool QrayStains_WriteSavegameState(idFile *file)
     std::vector<uint8_t> blob;
     {
         std::lock_guard<std::mutex> lock(g_stainMutex);
+        // Records still waiting for submission have not started GPU decay yet;
+        // cvar-disabled journals were baked at disable time and keep aging.
+        if (!g_cvarDisabled)
+        {
+            const size_t firstPending = std::min(g_submittedCount, g_journal.size());
+            for (size_t i = firstPending; i < g_journal.size(); ++i)
+            {
+                g_journal[i].stampTimeSec = g_simTimeSeconds;
+            }
+        }
         if (!qrayd3::SerializeStainJournal(g_journal, g_simTimeSeconds, blob))
         {
             return false;
@@ -582,6 +647,7 @@ bool QrayStains_ReadSavegameState(idFile *file)
     g_journal.swap(restored);
     g_submittedCount = 0u;
     g_clearPending = true;
+    g_cvarDisabled = false;
     if (!g_journal.empty())
     {
         common->Printf("QuakeRay: restored %u surface stain stamps from savegame\n",

@@ -1182,9 +1182,12 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     EditorSceneRuntime &runtime = QrayScene_GetRuntime();
                     EditorAssetSource &assets = QrayScene_GetAssets();
                     static float s_prevFrameTime = -1.0f;
-                    const float frameDt = (s_prevFrameTime >= 0.0f && vd->floatTime >= s_prevFrameTime)
-                                              ? std::clamp(vd->floatTime - s_prevFrameTime, 0.001f, 0.05f)
-                                              : (1.0f / 60.0f);
+                    const float rawFrameDt =
+                        (s_prevFrameTime >= 0.0f && vd->floatTime >= s_prevFrameTime)
+                            ? (vd->floatTime - s_prevFrameTime)
+                            : (1.0f / 60.0f);
+                    const float frameDt = std::clamp(rawFrameDt, 0.001f, 0.05f);
+                    const float stainDt = std::clamp(std::max(rawFrameDt, 0.001f), 0.0f, 0.1f);
                     s_prevFrameTime = vd->floatTime;
 
                     const auto t0 = std::chrono::steady_clock::now();
@@ -1214,7 +1217,7 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const auto t4 = std::chrono::steady_clock::now();
 
                     QrayEffects_UploadView(vd);
-                    QrayStains_Flush(g_instance, frameDt);
+                    QrayStains_Flush(g_instance, stainDt);
                     const auto t5 = std::chrono::steady_clock::now();
 
                     QrayAudio_UpdateRoomProbeMainThread(g_main3DView.origin, vd->floatTime);
