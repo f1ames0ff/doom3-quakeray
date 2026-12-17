@@ -1,6 +1,7 @@
 #include "sys/platform.h"
 #include "framework/Common.h"
 #include "framework/CVarSystem.h"
+#include "framework/Game.h"
 #include "renderer/tr_local.h"
 #include "renderer/Model.h"
 #include "renderer/Model_local.h"
@@ -12,6 +13,7 @@
 #include <EditorSpatial.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -32,6 +34,55 @@ constexpr uint64_t kLightKeyTag = 0x4c49474854594b31ull;
 
 QrayGameplayDistortionState g_state;
 const idRenderWorldLocal *g_lastWorld = nullptr;
+float g_lastFrameTimeSeconds = -1.0f;
+
+bool ContainsNoCaseRuntime(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !needle[0])
+    {
+        return false;
+    }
+    for (const char *h = haystack; *h; ++h)
+    {
+        const char *a = h;
+        const char *b = needle;
+        while (*a && *b &&
+               std::tolower(static_cast<unsigned char>(*a)) ==
+                   std::tolower(static_cast<unsigned char>(*b)))
+        {
+            ++a;
+            ++b;
+        }
+        if (!*b)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LightTouchesConnectedArea(const viewDef_t *vd, const idRenderLightLocal *ld)
+{
+    if (!vd || !vd->connectedAreas || !vd->renderWorld || vd->areaNum < 0 || !ld ||
+        ld->parms.parallel)
+    {
+        return true;
+    }
+    const int numAreas = vd->renderWorld->numPortalAreas;
+    if (ld->areaNum >= 0 && ld->areaNum < numAreas && vd->connectedAreas[ld->areaNum])
+    {
+        return true;
+    }
+    for (const areaReference_t *ref = ld->references; ref != nullptr; ref = ref->ownerNext)
+    {
+        if (ref->area && ref->area->areaNum >= 0 && ref->area->areaNum < numAreas &&
+            vd->connectedAreas[ref->area->areaNum])
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 void ComputeDrawSurfWorldAabb(const drawSurf_t *ds, float outMin[3], float outMax[3])
 {
@@ -91,10 +142,10 @@ uint64_t Mix64(uint64_t x)
     return x ^ (x >> 31u);
 }
 
-uint64_t MakeSourceKey(uint64_t tag, uint32_t id, int64_t spawnMs, int category)
+uint64_t MakeSourceKey(uint64_t tag, uint32_t id, int64_t spawnMs)
 {
     uint64_t h = Mix64(tag ^ (static_cast<uint64_t>(id) * 0x9e3779b97f4a7c15ull));
-    h ^= Mix64(static_cast<uint64_t>(spawnMs) ^ (static_cast<uint64_t>(category) << 56u));
+    h ^= Mix64(static_cast<uint64_t>(spawnMs));
     h = Mix64(h);
     return h != 0 ? h : 1u;
 }
@@ -114,7 +165,9 @@ int64_t SpawnMsFromTimeOffset(float timeOffset)
     {
         return 0;
     }
-    return static_cast<int64_t>(std::llround(-static_cast<double>(timeOffset) * 1000.0));
+    const double ms =
+        std::clamp(-static_cast<double>(timeOffset) * 1000.0, 0.0, 1.0e12);
+    return static_cast<int64_t>(std::llround(ms));
 }
 
 struct EntityAggregate
@@ -142,7 +195,8 @@ void ExpandAggregateBounds(EntityAggregate &agg, const float bmin[3], const floa
 void CollectEntitySources(const viewDef_t *vd,
                           std::vector<QrayGameplayDistortionSource> &outSources)
 {
-    std::unordered_map<const idRenderEntityLocal *, EntityAggregate> aggregates;
+    static std::unordered_map<const idRenderEntityLocal *, EntityAggregate> aggregates;
+    aggregates.clear();
     const int numDrawSurfs = vd->numDrawSurfs;
     for (int i = 0; i < numDrawSurfs; ++i)
     {
@@ -156,7 +210,13 @@ void CollectEntitySources(const viewDef_t *vd,
         {
             continue;
         }
-        if (ent->parms.hModel->IsStaticWorldModel() || QrayScene_IsBakedStaticEntity(ent))
+        if (ent->parms.hModel->IsStaticWorldModel() || ent->parms.weaponDepthHack ||
+            ent->parms.allowSurfaceInViewID != 0 || ds->space->weaponDepthHack)
+        {
+            continue;
+        }
+        const char *modelName = ent->parms.hModel->Name();
+        if (!modelName || ContainsNoCaseRuntime(modelName, "smokeparticle_snapshot"))
         {
             continue;
         }
@@ -166,12 +226,13 @@ void CollectEntitySources(const viewDef_t *vd,
             continue;
         }
 
-        const QrayGameplayDistortionCategory cat = QrayGameplayDistortions_Classify(
-            ent->parms.hModel->Name(), matName, false, 0);
         auto it = aggregates.find(ent);
         if (it == aggregates.end())
         {
-            if (cat == QrayGameplayDistortionCategory::None)
+            const QrayGameplayDistortionCategory cat =
+                QrayGameplayDistortions_Classify(modelName, matName, false, 0);
+            if (cat == QrayGameplayDistortionCategory::None ||
+                QrayScene_IsBakedStaticEntity(ent))
             {
                 continue;
             }
@@ -179,9 +240,15 @@ void CollectEntitySources(const viewDef_t *vd,
             created.category = cat;
             it = aggregates.emplace(ent, created).first;
         }
-        else if (cat != QrayGameplayDistortionCategory::None)
+        else
         {
-            it->second.category = QrayGameplayDistortions_Combine(it->second.category, cat);
+            const QrayGameplayDistortionCategory cat =
+                QrayGameplayDistortions_Classify(modelName, matName, false, 0);
+            if (cat != QrayGameplayDistortionCategory::None)
+            {
+                it->second.category =
+                    QrayGameplayDistortions_Combine(it->second.category, cat);
+            }
         }
 
         float bmin[3]{};
@@ -190,7 +257,6 @@ void CollectEntitySources(const viewDef_t *vd,
         ExpandAggregateBounds(it->second, bmin, bmax);
     }
 
-    const float viewTimeSeconds = static_cast<float>(vd->renderView.time) * 0.001f;
     for (const auto &entry : aggregates)
     {
         const idRenderEntityLocal *ent = entry.first;
@@ -209,20 +275,27 @@ void CollectEntitySources(const viewDef_t *vd,
             std::max(8.0f, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
         const float heightUnits = std::max(16.0f, dz);
 
+        const int timeGroup = ent->parms.timeGroup;
+        const int clockMs = (timeGroup != 0 && game) ? game->GetTimeGroupTime(timeGroup)
+                                                     : vd->renderView.time;
+        const float entityTimeSeconds = static_cast<float>(clockMs) * 0.001f;
         const float timeOffset = ent->parms.shaderParms[SHADERPARM_TIMEOFFSET];
         const uint32_t entityId = static_cast<uint32_t>(
-            ent->index >= 0 ? ent->index : static_cast<int>(reinterpret_cast<uintptr_t>(ent) & 0xFFFFFFFFu));
+            ent->parms.entityNum > 0
+                ? ent->parms.entityNum
+                : (ent->index >= 0
+                       ? ent->index
+                       : static_cast<int>(reinterpret_cast<uintptr_t>(ent) & 0xFFFFFFFFu)));
 
         QrayGameplayDistortionSource source;
         source.category = agg.category;
-        source.key = MakeSourceKey(kEntityKeyTag, entityId, SpawnMsFromTimeOffset(timeOffset),
-                                   static_cast<int>(agg.category));
+        source.key = MakeSourceKey(kEntityKeyTag, entityId, SpawnMsFromTimeOffset(timeOffset));
         source.positionMeters[0] = EditorMetersLength(centerX);
         source.positionMeters[1] = EditorMetersLength(centerY);
         source.positionMeters[2] = EditorMetersLength(centerZ);
         source.radiusMeters = EditorMetersLength(radiusUnits);
         source.heightMeters = EditorMetersLength(heightUnits);
-        source.ageSeconds = ComputeAgeSeconds(viewTimeSeconds, timeOffset);
+        source.ageSeconds = ComputeAgeSeconds(entityTimeSeconds, timeOffset);
         source.seed = 0.0f;
         outSources.push_back(source);
     }
@@ -232,10 +305,12 @@ struct LightCandidate
 {
     QrayGameplayDistortionSource source;
     int lightId = 0;
+    uint32_t sourceId = 0;
     int64_t spawnMs = 0;
 };
 
 void CollectLightSources(const viewDef_t *vd,
+                         const std::vector<QrayGameplayDistortionSource> &entitySources,
                          std::vector<QrayGameplayDistortionSource> &outSources)
 {
     const idRenderWorldLocal *rw = vd->renderWorld;
@@ -243,8 +318,12 @@ void CollectLightSources(const viewDef_t *vd,
     {
         return;
     }
+    static std::vector<LightCandidate> lightCandidates;
+    static std::vector<LightCandidate> kept;
+    lightCandidates.clear();
+    kept.clear();
     const float viewTimeSeconds = static_cast<float>(vd->renderView.time) * 0.001f;
-    std::vector<LightCandidate> lightCandidates;
+    const int viewId = vd->renderView.viewID;
 
     for (int i = 0; i < rw->lightDefs.Num(); ++i)
     {
@@ -254,10 +333,6 @@ void CollectLightSources(const viewDef_t *vd,
             continue;
         }
         const renderLight_t &parms = ld->parms;
-        if (parms.lightId == 0)
-        {
-            continue;
-        }
         const idMaterial *lightShader = ld->lightShader;
         if (!lightShader || lightShader->IsFogLight() || lightShader->IsBlendLight())
         {
@@ -269,8 +344,24 @@ void CollectLightSources(const viewDef_t *vd,
         {
             continue;
         }
+        if (viewId != 0 &&
+            ((parms.suppressLightInViewID != 0 && parms.suppressLightInViewID == viewId) ||
+             (parms.allowLightInViewID != 0 && parms.allowLightInViewID != viewId)))
+        {
+            continue;
+        }
+        const viewLight_t *vLight =
+            (ld->viewCount == tr.viewCount && ld->viewLight && ld->viewLight->lightDef == ld)
+                ? ld->viewLight
+                : nullptr;
+        if (!vLight &&
+            ((ld->references == nullptr && ld->areaNum < 0) ||
+             !LightTouchesConnectedArea(vd, ld)))
+        {
+            continue;
+        }
 
-        const idVec3 &origin = ld->globalLightOrigin;
+        const idVec3 &origin = vLight ? vLight->globalLightOrigin : ld->globalLightOrigin;
         const float avgRadiusUnits =
             (std::fabs(parms.lightRadius.x) + std::fabs(parms.lightRadius.y) +
              std::fabs(parms.lightRadius.z)) / 3.0f;
@@ -278,9 +369,17 @@ void CollectLightSources(const viewDef_t *vd,
                                               0.20f, 0.80f);
         const float heightMeters = std::clamp(radiusMeters * 1.5f, 0.30f, 1.20f);
         const float timeOffset = parms.shaderParms[SHADERPARM_TIMEOFFSET];
+        const float ageSeconds = ComputeAgeSeconds(viewTimeSeconds, timeOffset);
+        if (ageSeconds < 0.0f)
+        {
+            continue;
+        }
 
         LightCandidate cand;
         cand.lightId = parms.lightId;
+        cand.sourceId = parms.lightId != 0
+                            ? static_cast<uint32_t>(parms.lightId)
+                            : (0x10000u + static_cast<uint32_t>(ld->index >= 0 ? ld->index : 0));
         cand.spawnMs = SpawnMsFromTimeOffset(timeOffset);
         cand.source.category = cat;
         cand.source.positionMeters[0] = EditorMetersLength(origin.x);
@@ -288,12 +387,11 @@ void CollectLightSources(const viewDef_t *vd,
         cand.source.positionMeters[2] = EditorMetersLength(origin.z);
         cand.source.radiusMeters = radiusMeters;
         cand.source.heightMeters = heightMeters;
-        cand.source.ageSeconds = ComputeAgeSeconds(viewTimeSeconds, timeOffset);
+        cand.source.ageSeconds = ageSeconds;
         cand.source.seed = 0.0f;
         lightCandidates.push_back(cand);
     }
 
-    std::vector<LightCandidate> kept;
     for (const LightCandidate &cand : lightCandidates)
     {
         bool merged = false;
@@ -325,8 +423,30 @@ void CollectLightSources(const viewDef_t *vd,
 
     for (LightCandidate &cand : kept)
     {
-        cand.source.key = MakeSourceKey(kLightKeyTag, static_cast<uint32_t>(cand.lightId),
-                                        cand.spawnMs, static_cast<int>(cand.source.category));
+        bool nearExplosion = false;
+        if (cand.lightId == 0)
+        {
+            for (const QrayGameplayDistortionSource &src : entitySources)
+            {
+                if (src.category != QrayGameplayDistortionCategory::Explosion)
+                {
+                    continue;
+                }
+                const float dx = src.positionMeters[0] - cand.source.positionMeters[0];
+                const float dy = src.positionMeters[1] - cand.source.positionMeters[1];
+                const float dz = src.positionMeters[2] - cand.source.positionMeters[2];
+                if (dx * dx + dy * dy + dz * dz <= 6.25f)
+                {
+                    nearExplosion = true;
+                    break;
+                }
+            }
+        }
+        if (nearExplosion)
+        {
+            continue;
+        }
+        cand.source.key = MakeSourceKey(kLightKeyTag, cand.sourceId, cand.spawnMs);
         outSources.push_back(cand.source);
     }
 }
@@ -337,6 +457,7 @@ void QrayGameplayDistortions_Reset()
 {
     g_state.Reset();
     g_lastWorld = nullptr;
+    g_lastFrameTimeSeconds = -1.0f;
 }
 
 void QrayGameplayDistortions_AppendForView(const viewDef_s *vd,
@@ -349,30 +470,38 @@ void QrayGameplayDistortions_AppendForView(const viewDef_s *vd,
         return;
     }
     const float scale = std::clamp(r_qrayGameplayDistortionScale.GetFloat(), 0.0f, 4.0f);
-    if (scale <= 0.0f || maxAdditionalPrimitives == 0 || !vd || !vd->renderWorld)
+    if (scale <= 0.0f)
     {
+        QrayGameplayDistortions_Reset();
         return;
     }
-    if (vd->renderWorld != g_lastWorld)
+    if (!vd || !vd->renderWorld)
     {
-        g_state.Reset();
-        g_lastWorld = vd->renderWorld;
+        return;
     }
 
-    std::vector<QrayGameplayDistortionSource> sources;
-    CollectEntitySources(vd, sources);
-    CollectLightSources(vd, sources);
-    if (sources.empty() && g_state.activeShockwaves.empty())
+    const float frameTimeSeconds = static_cast<float>(vd->renderView.time) * 0.001f;
+    if (vd->renderWorld != g_lastWorld ||
+        (g_lastFrameTimeSeconds >= 0.0f && frameTimeSeconds < g_lastFrameTimeSeconds - 0.05f))
     {
-        return;
+        g_state.Reset();
     }
+    g_lastWorld = vd->renderWorld;
+    g_lastFrameTimeSeconds = frameTimeSeconds;
+
+    static std::vector<QrayGameplayDistortionSource> entitySources;
+    static std::vector<QrayGameplayDistortionSource> sources;
+    entitySources.clear();
+    sources.clear();
+    CollectEntitySources(vd, entitySources);
+    sources.insert(sources.end(), entitySources.begin(), entitySources.end());
+    CollectLightSources(vd, entitySources, sources);
 
     const float cameraMeters[3] = {
         EditorMetersLength(vd->renderView.vieworg.x),
         EditorMetersLength(vd->renderView.vieworg.y),
         EditorMetersLength(vd->renderView.vieworg.z),
     };
-    const float frameTimeSeconds = static_cast<float>(vd->renderView.time) * 0.001f;
     const size_t before = primitives.size();
     QrayGameplayDistortions_Build(sources, frameTimeSeconds, cameraMeters, g_state, primitives,
                                   maxAdditionalPrimitives);

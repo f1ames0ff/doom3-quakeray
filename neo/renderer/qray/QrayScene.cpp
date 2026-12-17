@@ -12,6 +12,7 @@
 #include "renderer/qray/QrayConsole.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayGameplayDistortions.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
 
@@ -675,6 +676,7 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
     }
 
     const std::string normPath = NormalizeEditorAssetPath(procFilename);
+    QrayGameplayDistortions_Reset();
     QrInstance activeInst = QrayBackend_GetInstance();
     if (g_hasStaticScene && g_loadedWorld == world && g_loadedProcPath == normPath &&
         g_uploadedInstance != nullptr && g_uploadedInstance == activeInst &&

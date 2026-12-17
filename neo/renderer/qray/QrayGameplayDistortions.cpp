@@ -63,6 +63,17 @@ bool IsDecalLikeName(const char *name)
     return ContainsNoCase(name, "decal") || ContainsNoCase(name, "stain");
 }
 
+bool IsEffectModelName(const char *name)
+{
+    if (!name || !name[0])
+    {
+        return false;
+    }
+    return ContainsNoCase(name, ".prt") || ContainsNoCase(name, ".particle") ||
+           ContainsNoCase(name, "/particles/") || ContainsNoCase(name, "/sfx/") ||
+           ContainsNoCase(name, "plasma_impact");
+}
+
 int CategoryPriority(QrayGameplayDistortionCategory category)
 {
     switch (category)
@@ -180,6 +191,7 @@ struct DistortionCandidate
 {
     QrDistortionPrimitive primitive{};
     float distanceSq = 0.0f;
+    int priority = 0;
 };
 
 QrayGameplayActiveShockwave *FindActiveShockwave(QrayGameplayDistortionState &state, uint64_t key)
@@ -248,14 +260,17 @@ void AddHeatSourceCandidate(const QrayGameplayDistortionSource &source,
 {
     (void)frameTimeSeconds;
     const bool hasAge = source.ageSeconds >= 0.0f;
-    if (source.category == QrayGameplayDistortionCategory::WeaponFire && hasAge &&
-        source.ageSeconds >= kWeaponFireLifetimeSeconds)
+    if (source.category == QrayGameplayDistortionCategory::WeaponFire)
     {
-        return;
+        if (!hasAge || source.ageSeconds >= kWeaponFireLifetimeSeconds)
+        {
+            return;
+        }
     }
     DistortionCandidate cand;
     cand.primitive = BuildHeatPrimitive(source, hasAge ? source.ageSeconds : 0.0f, hasAge);
     cand.distanceSq = DistanceSquaredToCamera(cand.primitive.position.data, cameraPositionMeters);
+    cand.priority = CategoryPriority(source.category);
     candidates.push_back(cand);
 }
 
@@ -270,9 +285,9 @@ void StepActiveShockwaves(float frameTimeSeconds,
     {
         QrayGameplayActiveShockwave active = state.activeShockwaves[i];
         const float age = frameTimeSeconds - active.startTimeSeconds;
-        if (!std::isfinite(age) || age < 0.0f)
+        if (!std::isfinite(age) || age < -0.05f)
         {
-            active.startTimeSeconds = frameTimeSeconds;
+            continue;
         }
         const float clampedAge = std::max(0.0f, age);
         if (clampedAge >= kExplosionLifetimeSeconds)
@@ -286,6 +301,7 @@ void StepActiveShockwaves(float frameTimeSeconds,
         DistortionCandidate cand;
         cand.primitive = BuildShockwavePrimitive(active, clampedAge / kExplosionLifetimeSeconds);
         cand.distanceSq = DistanceSquaredToCamera(cand.primitive.position.data, cameraPositionMeters);
+        cand.priority = CategoryPriority(QrayGameplayDistortionCategory::Explosion);
         candidates.push_back(cand);
         state.activeShockwaves[write++] = active;
     }
@@ -309,13 +325,21 @@ QrayGameplayDistortionCategory QrayGameplayDistortions_Combine(
 QrayGameplayDistortionCategory QrayGameplayDistortions_Classify(
     const char *modelOrDeclName, const char *materialName, bool isLight, int lightId)
 {
+    const char *model = modelOrDeclName ? modelOrDeclName : "";
     if (isLight)
     {
-        return lightId != 0 ? QrayGameplayDistortionCategory::WeaponFire
-                            : QrayGameplayDistortionCategory::None;
+        if (ContainsNoCase(model, "muzzle") ||
+            (lightId != 0 && ContainsNoCase(model, "flash")))
+        {
+            return QrayGameplayDistortionCategory::WeaponFire;
+        }
+        return QrayGameplayDistortionCategory::None;
+    }
+    if (!IsEffectModelName(model))
+    {
+        return QrayGameplayDistortionCategory::None;
     }
 
-    const char *model = modelOrDeclName ? modelOrDeclName : "";
     const char *rawMaterial = materialName ? materialName : "";
     const bool isEffectMaterialPath = ContainsNoCase(rawMaterial, "/particles/") ||
                                       ContainsNoCase(rawMaterial, "/sfx/") ||
@@ -327,7 +351,7 @@ QrayGameplayDistortionCategory QrayGameplayDistortions_Classify(
     };
 
     if (ContainsAny(model, { "explosion", "explode", "detonate", "rocketblast",
-                             "cyberrocketblast" }) ||
+                             "cyberrocketblast", "plasmaimpact", "plasma_impact" }) ||
         ContainsAny(material, { "explosion", "explode", "detonate" }))
     {
         return QrayGameplayDistortionCategory::Explosion;
@@ -378,7 +402,9 @@ void QrayGameplayDistortions_Build(
         }
         if (!std::isfinite(source.positionMeters[0]) ||
             !std::isfinite(source.positionMeters[1]) ||
-            !std::isfinite(source.positionMeters[2]))
+            !std::isfinite(source.positionMeters[2]) ||
+            !std::isfinite(source.radiusMeters) || !std::isfinite(source.heightMeters) ||
+            !std::isfinite(source.ageSeconds) || !std::isfinite(source.seed))
         {
             continue;
         }
@@ -411,6 +437,10 @@ void QrayGameplayDistortions_Build(
 
     std::sort(candidates.begin(), candidates.end(),
               [](const DistortionCandidate &a, const DistortionCandidate &b) {
+                  if (a.priority != b.priority)
+                  {
+                      return a.priority > b.priority;
+                  }
                   return a.distanceSq < b.distanceSq;
               });
     const size_t limit = std::min(candidates.size(), maxAdditionalPrimitives);

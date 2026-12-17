@@ -4939,8 +4939,11 @@ void RunGameplayDistortionTests()
     Expect(QrayGameplayDistortions_Classify("rocketExplosion.prt", "textures/particles/barrelpoof",
                                             false, 0) == Cat::Explosion,
            "gameplay distortion: rocket explosion particle classifies as shockwave");
-    Expect(QrayGameplayDistortions_Classify("plasmaexplosion.prt", "", false, 0) == Cat::Explosion,
-           "gameplay distortion: plasma explosion classifies as shockwave");
+    Expect(QrayGameplayDistortions_Classify("plasmaimpact.prt", "", false, 0) == Cat::Explosion,
+           "gameplay distortion: plasma impact explosion classifies as shockwave");
+    Expect(QrayGameplayDistortions_Classify("models/particles/plasma_bolt/plasma_impact.lwo", "",
+                                            false, 0) == Cat::Explosion,
+           "gameplay distortion: plasma impact model path classifies as shockwave");
     Expect(QrayGameplayDistortions_Classify("barrelfire.prt", "textures/particles/firestrip", false,
                                             0) == Cat::Fire,
            "gameplay distortion: barrel fire classifies as heat haze");
@@ -4952,15 +4955,35 @@ void RunGameplayDistortionTests()
                                             false, 0) == Cat::WeaponFire,
            "gameplay distortion: plasma muzzle effect classifies as weapon fire");
     Expect(QrayGameplayDistortions_Classify("muzzleflash", "", true, 101) == Cat::WeaponFire,
-           "gameplay distortion: light with muzzle lightId classifies as weapon fire");
+           "gameplay distortion: weapon muzzle light classifies as weapon fire");
+    Expect(QrayGameplayDistortions_Classify("muzzleflash", "", true, 0) == Cat::WeaponFire,
+           "gameplay distortion: AI muzzle light without lightId classifies as weapon fire");
     Expect(QrayGameplayDistortions_Classify("lights/spot01", "", true, 0) == Cat::None,
            "gameplay distortion: ordinary world light produces no distortion");
+    Expect(QrayGameplayDistortions_Classify("lights/spot01", "", true, 5) == Cat::None,
+           "gameplay distortion: non-muzzle light with nonzero lightId produces no distortion");
     Expect(QrayGameplayDistortions_Classify("steamline.prt", "textures/particles/smokepuff", false,
                                             0) == Cat::None,
            "gameplay distortion: steam/smoke produces no distortion");
     Expect(QrayGameplayDistortions_Classify("unknown", "textures/decals/ballburn01", false,
                                             0) == Cat::None,
            "gameplay distortion: burn decal material produces no distortion");
+    Expect(QrayGameplayDistortions_Classify("viewplasmagun.md5mesh", "", false, 0) == Cat::None,
+           "gameplay distortion: viewmodel mesh produces no distortion");
+    Expect(QrayGameplayDistortions_Classify(
+               "models/md5/monsters/zombies/zsec_pistol/zsecpistol.md5mesh", "", false,
+               0) == Cat::None,
+           "gameplay distortion: armed monster mesh produces no distortion");
+    Expect(QrayGameplayDistortions_Classify("models/weapons/plasmagun/plasmagun_world.lwo", "",
+                                            false, 0) == Cat::None,
+           "gameplay distortion: weapon pickup model produces no distortion");
+    Expect(QrayGameplayDistortions_Classify("models/mapobjects/base/misc/fireext.ase", "", false,
+                                            0) == Cat::None,
+           "gameplay distortion: fire extinguisher prop produces no distortion");
+    Expect(QrayGameplayDistortions_Classify("_SmokeParticle_Snapshot_",
+                                            "textures/particles/rocketbacklit", false,
+                                            0) == Cat::None,
+           "gameplay distortion: shared smoke snapshot produces no distortion");
     Expect(QrayGameplayDistortions_Combine(Cat::Fire, Cat::Explosion) == Cat::Explosion,
            "gameplay distortion: explosion outranks fire when combining stages");
     Expect(QrayGameplayDistortions_Combine(Cat::WeaponFire, Cat::Plasma) == Cat::Plasma,
@@ -5024,6 +5047,37 @@ void RunGameplayDistortionTests()
                std::fabs(prims[0].position.data[0] - 1.0f) < 0.01f,
            "gameplay distortion: per-frame cap keeps the nearest source");
 
+    QrayGameplayDistortionSource farExplosion = explosion;
+    farExplosion.key = 23;
+    farExplosion.positionMeters[0] = 20.0f;
+    farExplosion.ageSeconds = 0.0f;
+    state.Reset();
+    prims.clear();
+    QrayGameplayDistortions_Build({ fireNear, farExplosion }, 35.0f, camera, state, prims, 1);
+    Expect(prims.size() == 1 && prims[0].type == QR_DISTORTION_TYPE_SHOCKWAVE,
+           "gameplay distortion: shockwave outranks closer heat source under tight cap");
+
+    state.Reset();
+    prims.clear();
+    farExplosion.ageSeconds = 0.0f;
+    QrayGameplayDistortions_Build({ farExplosion }, 50.0f, camera, state, prims, 0);
+    const bool emptyWithZeroBudget = prims.empty();
+    farExplosion.ageSeconds = 0.4f;
+    QrayGameplayDistortions_Build({ farExplosion }, 50.4f, camera, state, prims, 64);
+    Expect(emptyWithZeroBudget && prims.size() == 1 && prims[0].type == QR_DISTORTION_TYPE_SHOCKWAVE,
+           "gameplay distortion: zero budget still advances shockwave lifetime");
+    prims.clear();
+    QrayGameplayDistortions_Build({}, 0.0f, camera, state, prims, 64);
+    Expect(prims.empty(), "gameplay distortion: backward time jump expires active shockwave");
+
+    QrayGameplayDistortionSource badFire = fireNear;
+    badFire.key = 24;
+    badFire.radiusMeters = std::numeric_limits<float>::quiet_NaN();
+    prims.clear();
+    state.Reset();
+    QrayGameplayDistortions_Build({ badFire }, 60.0f, camera, state, prims, 64);
+    Expect(prims.empty(), "gameplay distortion: non-finite source fields are rejected");
+
     QrayGameplayDistortionSource muzzle;
     muzzle.category = Cat::WeaponFire;
     muzzle.key = 31;
@@ -5035,6 +5089,10 @@ void RunGameplayDistortionTests()
     prims.clear();
     QrayGameplayDistortions_Build({ muzzle }, 31.0f, camera, state, prims, 64);
     Expect(prims.empty(), "gameplay distortion: expired muzzle flash produces no heat");
+    muzzle.ageSeconds = -1.0f;
+    prims.clear();
+    QrayGameplayDistortions_Build({ muzzle }, 31.0f, camera, state, prims, 64);
+    Expect(prims.empty(), "gameplay distortion: muzzle flash without age produces no permanent heat");
     muzzle.ageSeconds = 0.0f;
     prims.clear();
     QrayGameplayDistortions_Build({ muzzle }, 31.0f, camera, state, prims, 64);
