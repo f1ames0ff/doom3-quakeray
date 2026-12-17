@@ -7,12 +7,14 @@
   // Extra-Hack for ancient GCC 4.2-based Apple compilers that don't support __thread
   #define STBI_NO_THREAD_LOCALS
 #endif
+#if !defined(D3_QUAKERAY) || defined(ID_DEDICATED)
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
 #define STBI_NO_LINEAR
 #define STBI_ONLY_JPEG // at least for now, only use it for JPEG
 #define STBI_NO_STDIO  // images are passed as buffers
 #include "stb_image.h"
+#endif
 
 
 #include "framework/miniz/miniz.h"

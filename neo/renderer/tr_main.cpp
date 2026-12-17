@@ -38,6 +38,8 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
+#include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayDynamics.h"
 
 //====================================================================
 
@@ -1134,6 +1136,10 @@ void R_RenderView( viewDef_t *parms ) {
 	// adds ambient surfaces and create any necessary interaction surfaces to add to the light
 	// lists
 	R_AddModelSurfaces();
+
+	if ( R_UseQuakeRay() ) {
+		QrayDynamics_PrepareOffscreenDynamicModels( tr.viewDef );
+	}
 
 	// any viewLight that didn't have visible surfaces can have it's shadows removed
 	R_RemoveUnecessaryViewLights();

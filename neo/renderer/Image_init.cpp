@@ -30,6 +30,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/async/AsyncNetwork.h"
 #include "framework/Session.h"
 #include "renderer/tr_local.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayBackend.h"
+#endif
 
 #include "renderer/Image.h"
 
@@ -372,6 +375,11 @@ static void R_BorderClampImage( idImage *image ) {
 		// can't call qglTexParameterfv yet
 		return;
 	}
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 	// explicit zero border
 	float	color[4];
 	color[0] = color[1] = color[2] = color[3] = 0;
@@ -998,6 +1006,11 @@ static const filterName_t textureFilters[] = {
 
 	// change all the existing mipmap texture objects with default filtering
 
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 	for ( i = 0 ; i < images.Num() ; i++ ) {
 		unsigned int	texEnum = GL_TEXTURE_2D;
 
@@ -1417,6 +1430,11 @@ void idImageManager::SetNormalPalette( void ) {
 	if ( !glConfig.sharedTexturePaletteAvailable ) {
 		return;
 	}
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 
 	qglColorTableEXT( GL_SHARED_TEXTURE_PALETTE_EXT,
 					   GL_RGB,
@@ -1951,6 +1969,11 @@ BindNull
 ===============
 */
 void idImageManager::BindNull() {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 	tmu_t			*tmu;
 
 	tmu = &backEnd.glState.tmu[backEnd.glState.currenttmu];

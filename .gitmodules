@@ -1,0 +1,3 @@
+[submodule "neo/third_party/QuakeRaySDK"]
+	path = neo/third_party/QuakeRaySDK
+	url = https://github.com/f1ames0ff/QuakeRaySDK.git

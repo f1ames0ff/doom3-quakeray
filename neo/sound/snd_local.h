@@ -745,6 +745,9 @@ public:
 
 	ALuint					AllocOpenALSource( idSoundChannel *chan, bool looping, bool stereo );
 	void					FreeOpenALSource( ALuint handle );
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	int						FindOpenALSourceSlot( ALuint handle ) const;
+#endif
 
 	// returns true if openalDevice is still available,
 	// otherwise it will try to recover the device and return false while it's gone

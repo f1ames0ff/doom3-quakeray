@@ -41,6 +41,10 @@
 #include "ui/DeviceContext.h"
 #include "ui/UserInterface.h"
 
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayBackend.h"
+#endif
+
 extern void Com_DrawDhewm3SettingsMenu(); // in framework/dhewm3SettingsMenu.cpp
 extern void Com_OpenCloseDhewm3SettingsMenu( bool open ); // ditto
 
@@ -255,19 +259,47 @@ bool Init(void* _sdlWindow, void* sdlGlContext)
 #endif
 
 	// Setup Platform/Renderer backends
-	if ( ! ImGui_ImplSDLx_InitForOpenGL( sdlWindow, sdlGlContext ) ) {
-		ImGui::DestroyContext( imguiCtx );
-		imguiCtx = NULL;
-		common->Warning( "Failed to initialize ImGui SDL platform backend!\n" );
-		return false;
-	}
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+#if !SDL_VERSION_ATLEAST(3, 0, 0)
+		if ( ! ImGui_ImplSDL2_InitForVulkan( sdlWindow ) ) {
+			ImGui::DestroyContext( imguiCtx );
+			imguiCtx = NULL;
+			common->Warning( "Failed to initialize ImGui SDL2 Vulkan backend!\n" );
+			return false;
+		}
+#else
+		if ( ! ImGui_ImplSDL3_InitForVulkan( sdlWindow ) ) {
+			ImGui::DestroyContext( imguiCtx );
+			imguiCtx = NULL;
+			common->Warning( "Failed to initialize ImGui SDL3 Vulkan backend!\n" );
+			return false;
+		}
+#endif
+		if ( ! QrayUi_ImGuiInit() ) {
+			ImGui_ImplSDLx_Shutdown();
+			ImGui::DestroyContext( imguiCtx );
+			imguiCtx = NULL;
+			common->Warning( "Failed to initialize ImGui QuakeRay renderer backend!\n" );
+			return false;
+		}
+	} else
+#endif
+	{
+		if ( ! ImGui_ImplSDLx_InitForOpenGL( sdlWindow, sdlGlContext ) ) {
+			ImGui::DestroyContext( imguiCtx );
+			imguiCtx = NULL;
+			common->Warning( "Failed to initialize ImGui SDL platform backend!\n" );
+			return false;
+		}
 
-	if ( ! ImGui_ImplOpenGL2_Init() ) {
-		ImGui_ImplSDLx_Shutdown();
-		ImGui::DestroyContext( imguiCtx );
-		imguiCtx = NULL;
-		common->Warning( "Failed to initialize ImGui OpenGL renderer backend!\n" );
-		return false;
+		if ( ! ImGui_ImplOpenGL2_Init() ) {
+			ImGui_ImplSDLx_Shutdown();
+			ImGui::DestroyContext( imguiCtx );
+			imguiCtx = NULL;
+			common->Warning( "Failed to initialize ImGui OpenGL renderer backend!\n" );
+			return false;
+		}
 	}
 
 	// Load Fonts
@@ -305,8 +337,14 @@ void Shutdown()
 	if ( imgui_initialized ) {
 		common->Printf( "Shutting down ImGui\n" );
 
-		// TODO: only if init was successful!
-		ImGui_ImplOpenGL2_Shutdown();
+#ifdef D3_QUAKERAY
+		if ( R_UseQuakeRay() ) {
+			QrayUi_ImGuiShutdown();
+		} else
+#endif
+		{
+			ImGui_ImplOpenGL2_Shutdown();
+		}
 		ImGui_ImplSDLx_Shutdown();
 		ImGui::DestroyContext( imguiCtx );
 		imgui_initialized = false;
@@ -351,7 +389,12 @@ void NewFrame()
 	}
 
 	// Start the Dear ImGui frame
-	ImGui_ImplOpenGL2_NewFrame();
+#ifdef D3_QUAKERAY
+	if ( !R_UseQuakeRay() )
+#endif
+	{
+		ImGui_ImplOpenGL2_NewFrame();
+	}
 
 	if ( ShouldShowCursor() )
 		ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
@@ -530,6 +573,16 @@ void EndFrame()
 	}
 	haveNewFrame = false;
 	ImGui::Render();
+
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayUi_RenderImGui( ImGui::GetDrawData() );
+		if ( hadKeyDownEvent ) {
+			hadKeyDownEvent = false;
+		}
+		return;
+	}
+#endif
 
 	// Doom3 uses the OpenGL ARB shader extensions, for most things it renders.
 	// disable those shaders, the OpenGL classic integration of ImGui doesn't use shaders

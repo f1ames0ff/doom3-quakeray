@@ -1,0 +1,1114 @@
+#include "sys/platform.h"
+#include "sys/sys_public.h"
+#include "framework/Common.h"
+#include "framework/CVarSystem.h"
+#include "framework/FileSystem.h"
+#include "renderer/tr_local.h"
+#include "renderer/RenderWorld_local.h"
+#include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3Proc.h"
+#include "renderer/qray/D3QrayParamRegistry.h"
+#include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayConsole.h"
+#include "renderer/qray/QrayDynamics.h"
+#include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayPhysics.h"
+#include "renderer/qray/QrayScene.h"
+
+#include <EditorDecorations.h>
+#include <EditorOverlayPipeline.h>
+#include <EditorSceneRuntime.h>
+#include <EditorSession.h>
+#include <qray/effects_policy.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+idCVar r_qrayUpscaler("r_qrayUpscaler", "native", CVAR_RENDERER | CVAR_ARCHIVE,
+                      "QuakeRay upscaler: native, fsr3, fsr4, auto");
+idCVar r_qrayExposureBias("r_qrayExposureBias", "0", CVAR_RENDERER | CVAR_ARCHIVE,
+                          "QuakeRay Doom 3 fallback exposure bias in EV stops (used when no authored config.cfg is loaded or modified live)");
+idCVar r_qrayTonemap("r_qrayTonemap", "q2rtx", CVAR_RENDERER | CVAR_ARCHIVE,
+                     "QuakeRay tonemapper: q2rtx, agx, aces, reinhard, sdr, off");
+idCVar r_qrayMinLuminance("r_qrayMinLuminance", "-1", CVAR_RENDERER | CVAR_ARCHIVE,
+                          "QuakeRay minimum adapted luminance override (-1=use SDK/editor default 0.0035)");
+idCVar r_qrayEmissionBoost("r_qrayEmissionBoost", "2.5", CVAR_RENDERER | CVAR_ARCHIVE,
+                           "QuakeRay emissive map boost");
+idCVar r_qrayTruelight("r_qrayTruelight", "0", CVAR_RENDERER | CVAR_ARCHIVE,
+                       "QuakeRay truelight emissive DTAL mode (0=Doom3 lights, 1=truelight)");
+idCVar r_qrayMaterialsPath("r_qrayMaterialsPath", "", CVAR_RENDERER,
+                           "Optional override path to qray.materials.yaml");
+idCVar r_qrayLightsPath("r_qrayLightsPath", "", CVAR_RENDERER,
+                        "Optional override path to qray.lights.yaml");
+idCVar r_qrayModelsPath("r_qrayModelsPath", "", CVAR_RENDERER,
+                        "Optional override path to qray.models.yaml");
+idCVar r_qrayConfigPath("r_qrayConfigPath", "", CVAR_RENDERER,
+                        "Optional override path to qray config file");
+
+namespace
+{
+
+EditorAssetSource g_assets;
+EditorSceneRuntime g_runtime;
+EditorMaterialsDocument g_activeMaterialsDoc;
+bool g_vfsConfigured = false;
+bool g_hasStaticScene = false;
+bool g_uploadingStaticScene = false;
+bool g_hasAuthoredSky = false;
+bool g_hasAuthoredConfig = false;
+bool g_minLuminanceLiveOverride = false;
+bool g_replacedStandardLights = false;
+size_t g_populatedNormalMaps = 0;
+size_t g_remappedSurfaceOverrides = 0;
+std::vector<std::array<float, 3>> g_staticMapLightOrigins;
+std::vector<D3BakedStaticEntity> g_bakedStaticEntities;
+std::unordered_map<std::string, std::vector<D3BakedStaticEntity>> g_bakedByModel;
+D3SurfaceOverrideIndex g_surfaceOverrideIndex;
+std::unordered_map<std::string, bool> g_authoredDtalCache;
+bool g_authoredDtalCacheTruelightActive = false;
+const idRenderWorldLocal *g_loadedWorld = nullptr;
+std::string g_loadedProcPath;
+QrInstance g_uploadedInstance = nullptr;
+
+QrTonemapMode ResolveTonemapMode()
+{
+    const idStr raw = r_qrayTonemap.GetString();
+    if (idStr::Icmp(raw.c_str(), "agx") == 0)
+    {
+        return QR_TONEMAP_MODE_AGX;
+    }
+    if (idStr::Icmp(raw.c_str(), "aces") == 0)
+    {
+        return QR_TONEMAP_MODE_ACES;
+    }
+    if (idStr::Icmp(raw.c_str(), "reinhard") == 0)
+    {
+        return QR_TONEMAP_MODE_REINHARD;
+    }
+    if (idStr::Icmp(raw.c_str(), "sdr") == 0)
+    {
+        return QR_TONEMAP_MODE_SDR;
+    }
+    if (idStr::Icmp(raw.c_str(), "off") == 0 || idStr::Icmp(raw.c_str(), "none") == 0)
+    {
+        return QR_TONEMAP_MODE_OFF;
+    }
+    return QR_TONEMAP_MODE_Q2RTX;
+}
+
+bool SceneHasAnySkySurface()
+{
+    if (g_runtime.hasSkybox || !g_runtime.scene.skyboxName.empty())
+    {
+        return true;
+    }
+    for (const EditorSurface &surf : g_runtime.scene.surfaces)
+    {
+        if (surf.kind == EditorSurfaceKind::Sky)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string DeriveLevelKeyFromProcPath(const std::string &procPath)
+{
+    std::string key = NormalizeEditorAssetPath(procPath);
+    if (key.rfind("maps/", 0) == 0)
+    {
+        key.erase(0, 5);
+    }
+    for (const char *ext : { ".proc", ".bsp" })
+    {
+        const size_t extLen = std::strlen(ext);
+        if (key.size() > extLen && key.compare(key.size() - extLen, extLen, ext) == 0)
+        {
+            key.resize(key.size() - extLen);
+            break;
+        }
+    }
+    return key;
+}
+
+std::string DeriveBaseLevelKey(const std::string &levelKey)
+{
+    const size_t slash = levelKey.find_last_of('/');
+    return (slash != std::string::npos) ? levelKey.substr(slash + 1) : levelKey;
+}
+
+template <typename DocT>
+std::string ResolveMatchingLevelKey(const DocT &doc, const std::string &fullKey,
+                                    const std::string &baseKey)
+{
+    if (!fullKey.empty() && doc.ReadLevel(fullKey).present)
+    {
+        return fullKey;
+    }
+    if (!baseKey.empty() && baseKey != fullKey && doc.ReadLevel(baseKey).present)
+    {
+        return baseKey;
+    }
+    return fullKey;
+}
+
+bool ReadTextDocumentOverrideOrVfs(const char *overridePath, const char *vfsDefault,
+                                   std::string &outText)
+{
+    outText.clear();
+    if (overridePath && overridePath[0] != '\0')
+    {
+        std::ifstream f(overridePath, std::ios::binary | std::ios::ate);
+        if (f)
+        {
+            const std::streamsize sz = f.tellg();
+            if (sz > 0)
+            {
+                outText.resize(static_cast<size_t>(sz));
+                f.seekg(0, std::ios::beg);
+                if (f.read(outText.data(), sz))
+                {
+                    return true;
+                }
+                outText.clear();
+            }
+        }
+    }
+    if (vfsDefault && vfsDefault[0] != '\0')
+    {
+        std::vector<uint8_t> bytes;
+        if (g_assets.ReadFile(vfsDefault, bytes) && !bytes.empty())
+        {
+            outText.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ScopedBoolGuard
+{
+    explicit ScopedBoolGuard(bool &flag) : m_flag(flag) { m_flag = true; }
+    ~ScopedBoolGuard() { m_flag = false; }
+    bool &m_flag;
+};
+
+void QraySceneLog(const char *msg)
+{
+    if (msg && msg[0] != '\0')
+    {
+        // Use Sys_Printf directly so SDK upload logs never trigger PacifierUpdate/UpdateScreen re-entrancy.
+        Sys_Printf("[QuakeRayScene] %s\n", msg);
+    }
+}
+
+std::string StripSlashes(std::string s)
+{
+    for (char &ch : s)
+    {
+        if (ch == '\\')
+        {
+            ch = '/';
+        }
+    }
+    while (!s.empty() && s.front() == '/')
+    {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && s.back() == '/')
+    {
+        s.pop_back();
+    }
+    return s;
+}
+
+void EnsureVfsConfigured()
+{
+    if (g_vfsConfigured)
+    {
+        return;
+    }
+
+    EditorAssetVfsCallbacks cbs;
+    cbs.exists = [](const std::string &path) -> bool
+    {
+        if (!fileSystem || path.empty())
+        {
+            return false;
+        }
+        return fileSystem->ReadFile(path.c_str(), nullptr, nullptr) >= 0;
+    };
+    cbs.readFile = [](const std::string &path, std::vector<uint8_t> &out) -> bool
+    {
+        out.clear();
+        if (!fileSystem || path.empty())
+        {
+            return false;
+        }
+        void *buf = nullptr;
+        const int len = fileSystem->ReadFile(path.c_str(), &buf, nullptr);
+        if (len < 0 || !buf)
+        {
+            if (buf)
+            {
+                fileSystem->FreeFile(buf);
+            }
+            return false;
+        }
+        const uint8_t *bytes = static_cast<const uint8_t *>(buf);
+        out.assign(bytes, bytes + static_cast<size_t>(len));
+        fileSystem->FreeFile(buf);
+        return true;
+    };
+    cbs.listFiles = [](const std::string &prefix, const std::string &extension,
+                       std::vector<EditorAssetCatalogEntry> &out)
+    {
+        if (!fileSystem)
+        {
+            return;
+        }
+        const std::string dir = StripSlashes(prefix);
+        idFileList *list = fileSystem->ListFilesTree(dir.c_str(), extension.c_str(), true);
+        if (!list)
+        {
+            return;
+        }
+        const int n = list->GetNumFiles();
+        for (int i = 0; i < n; ++i)
+        {
+            const char *f = list->GetFile(i);
+            if (!f || f[0] == '\0')
+            {
+                continue;
+            }
+            EditorAssetCatalogEntry entry;
+            entry.path = NormalizeEditorAssetPath(f);
+            entry.source = "vfs";
+            out.push_back(std::move(entry));
+        }
+        fileSystem->FreeFileList(list);
+    };
+
+    g_assets.Clear();
+    g_assets.SetVfsCallbacks(std::move(cbs));
+    g_vfsConfigured = true;
+}
+
+void ClearLiveSettingCvarModifiedFlags()
+{
+    r_qrayUpscaler.ClearModified();
+    r_qrayExposureBias.ClearModified();
+    r_qrayTonemap.ClearModified();
+    r_qrayMinLuminance.ClearModified();
+    r_qrayEmissionBoost.ClearModified();
+    r_qrayTruelight.ClearModified();
+}
+
+void ApplyUpscalerCvarToSettings(QrInstance inst, EditorRenderSettings &s)
+{
+    const idStr mode = r_qrayUpscaler.GetString();
+    s.upscaleFsr4 = 0;
+    s.upscaleFsr31 = 0;
+    s.renderScale = 100.0f;
+
+    if (!inst)
+    {
+        return;
+    }
+
+    const bool availFsr4 =
+        qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
+    const bool availFsr3 =
+        qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3) == QR_TRUE;
+
+    if (idStr::Icmp(mode.c_str(), "fsr4") == 0)
+    {
+        if (availFsr4)
+        {
+            s.upscaleFsr4 = 2; // Quality
+        }
+        else if (availFsr3)
+        {
+            s.upscaleFsr31 = 2;
+        }
+    }
+    else if (idStr::Icmp(mode.c_str(), "fsr3") == 0)
+    {
+        if (availFsr3)
+        {
+            s.upscaleFsr31 = 2; // Quality
+        }
+    }
+    else if (idStr::Icmp(mode.c_str(), "auto") == 0)
+    {
+        if (availFsr4)
+        {
+            s.upscaleFsr4 = 2; // Quality FSR4 ML
+        }
+        else if (availFsr3)
+        {
+            s.upscaleFsr31 = 2; // Quality FSR3 fallback
+        }
+    }
+}
+
+void ApplySkyFallbackIfNeeded(EditorRenderSettings &s)
+{
+    if (g_hasAuthoredSky || g_hasAuthoredConfig)
+    {
+        return;
+    }
+
+    if (!SceneHasAnySkySurface())
+    {
+        s.skyType = QR_SKY_TYPE_COLOR;
+        s.skyColor[0] = 0.0f;
+        s.skyColor[1] = 0.0f;
+        s.skyColor[2] = 0.0f;
+        s.skyBrightness = 0.0f;
+        s.skyLightMultiplier = 0.0f;
+        s.skyNee = false;
+        s.clouds = false;
+        s.godRays = false;
+        g_runtime.sun.enabled = false;
+        g_runtime.sun.radiance = 0.0f;
+    }
+    else
+    {
+        s.skyType = QR_SKY_TYPE_CUBEMAP;
+        s.skyBrightness = 1.0f;
+        s.skyLightMultiplier = 1.0f;
+        s.skyNee = true;
+    }
+}
+
+void ConfigureFallbackDoom3Settings(QrInstance inst)
+{
+    EditorRenderSettings &s = g_runtime.settings;
+    s.tonemapType = static_cast<int32_t>(ResolveTonemapMode());
+    s.tonemapWhite = 20.0f;
+    s.tonemapChroma = 0.8f;
+    s.tonemapMinLog = -8.0f;
+    s.tonemapMaxLog = 0.0f;
+    s.autoExposure = true;
+    s.exposureBias = std::clamp(r_qrayExposureBias.GetFloat(), -8.0f, 8.0f);
+    s.localExposure = 0.0f;
+    s.vignetteIntensity = 0.0f;
+    s.filmGrainIntensity = 0.0f;
+    s.bloomEnabled = true;
+    s.bloomIntensity = 0.0f; // Keep post halo disabled unless explicitly enabled; preserve bright range
+    s.emissionMapBoost = std::clamp(r_qrayEmissionBoost.GetFloat(), 0.0f, 60.0f);
+    s.emissionMaxScreenColor = 2.0f;
+    s.truelight = std::clamp(r_qrayTruelight.GetFloat(), 0.0f, 2.0f);
+    s.restir = 1.0f;
+    s.restirCandidates = 8.0f;
+    s.causticsEnabled = true;
+    s.gradientCellMeters = 2.0f;
+
+    ApplySkyFallbackIfNeeded(s);
+    ApplyUpscalerCvarToSettings(inst, s);
+}
+
+bool LoadStaticSceneIntoRuntimeFromVfs()
+{
+    if (!fileSystem || g_loadedProcPath.empty())
+    {
+        return false;
+    }
+
+    EnsureVfsConfigured();
+
+    void *buf = nullptr;
+    const int len = fileSystem->ReadFile(g_loadedProcPath.c_str(), &buf, nullptr);
+    if (len <= 0 || !buf)
+    {
+        if (buf)
+        {
+            fileSystem->FreeFile(buf);
+        }
+        Sys_Printf("QuakeRay WARNING: unable to read static .proc '%s'\n", g_loadedProcPath.c_str());
+        return false;
+    }
+
+    std::vector<uint8_t> bytes(static_cast<const uint8_t *>(buf),
+                               static_cast<const uint8_t *>(buf) + static_cast<size_t>(len));
+    fileSystem->FreeFile(buf);
+
+    EditorSceneLoadOptions opts;
+    opts.assets = &g_assets;
+    opts.includeInlineSubmodels = false; // Live entities/doors/movers upload dynamically per frame
+    opts.parseBspLights = false;         // Live Doom 3 viewLights upload dynamically per frame
+
+    std::string err;
+    if (!g_runtime.LoadBspSceneMemory(bytes, g_loadedProcPath, nullptr, opts, err))
+    {
+        Sys_Printf("QuakeRay WARNING: LoadBspSceneMemory('%s') failed: %s\n",
+                   g_loadedProcPath.c_str(), err.c_str());
+        return false;
+    }
+
+    g_hasAuthoredSky = false;
+    g_hasAuthoredConfig = false;
+    g_minLuminanceLiveOverride = false;
+    g_replacedStandardLights = false;
+    g_populatedNormalMaps = 0;
+    g_remappedSurfaceOverrides = 0;
+    g_staticMapLightOrigins.clear();
+    g_bakedStaticEntities.clear();
+    g_bakedByModel.clear();
+    g_surfaceOverrideIndex.clear();
+    g_authoredDtalCache.clear();
+    g_authoredDtalCacheTruelightActive = false;
+    ExtractD3ProcStaticMapLightOriginsMemory(bytes, g_loadedProcPath, opts, g_staticMapLightOrigins);
+    ExtractD3ImmutableStaticEntitiesMemory(bytes, g_loadedProcPath, opts, g_bakedStaticEntities);
+    for (const D3BakedStaticEntity &b : g_bakedStaticEntities)
+    {
+        g_bakedByModel[b.normalizedModel].push_back(b);
+    }
+
+    g_runtime.materials.Rebuild(g_runtime.scene);
+    g_runtime.settings = EditorRenderSettings{};
+    g_runtime.sun = EditorSunState{};
+    g_runtime.ApplySceneRenderDefaults();
+
+    const std::string levelKey = DeriveLevelKeyFromProcPath(g_loadedProcPath);
+    const std::string baseLevelKey = DeriveBaseLevelKey(levelKey);
+
+    std::string matsText;
+    g_activeMaterialsDoc = EditorMaterialsDocument{};
+    if (ReadTextDocumentOverrideOrVfs(r_qrayMaterialsPath.GetString(), "qray.materials.yaml", matsText))
+    {
+        g_activeMaterialsDoc.LoadFromText(std::move(matsText));
+    }
+    g_runtime.ApplyMaterialsDocuments(g_activeMaterialsDoc, nullptr);
+
+    std::string modelsText;
+    if (ReadTextDocumentOverrideOrVfs(r_qrayModelsPath.GetString(), "qray.models.yaml", modelsText))
+    {
+        EditorDecorationsDocument decDoc;
+        if (decDoc.LoadFromText(std::move(modelsText)))
+        {
+            EditorDecorationBuildContext decCtx;
+            decCtx.instance = QrayBackend_GetInstance();
+            decCtx.activeMaterialsDoc = g_activeMaterialsDoc.Exists() ? &g_activeMaterialsDoc : nullptr;
+            decCtx.log = QraySceneLog;
+            const std::string effectiveModelsKey =
+                ResolveMatchingLevelKey(decDoc, levelKey, baseLevelKey);
+            g_runtime.ApplyDecorationsDocument(decDoc, effectiveModelsKey, g_assets, decCtx);
+        }
+    }
+
+    std::string cfgText;
+    if ((ReadTextDocumentOverrideOrVfs(r_qrayConfigPath.GetString(), "config.cfg", cfgText) ||
+         ReadTextDocumentOverrideOrVfs(nullptr, "qray.cfg", cfgText)) &&
+        g_runtime.ApplyConfigText(cfgText) > 0)
+    {
+        g_hasAuthoredConfig = true;
+    }
+
+    std::string lightsText;
+    g_surfaceOverrideIndex.clear();
+    if (ReadTextDocumentOverrideOrVfs(r_qrayLightsPath.GetString(), "qray.lights.yaml", lightsText))
+    {
+        EditorLevelDocument levelDoc;
+        if (levelDoc.LoadFromText(std::move(lightsText)))
+        {
+            const std::string effectiveLightsKey =
+                ResolveMatchingLevelKey(levelDoc, levelKey, baseLevelKey);
+            const EditorLevelApplyResult res =
+                g_runtime.ApplyLevelDocument(levelDoc, effectiveLightsKey);
+            g_hasAuthoredSky = res.hasSky;
+            g_replacedStandardLights = res.replacedStandardLights;
+            g_remappedSurfaceOverrides =
+                RemapD3SurfaceOverridesByCoordinate(g_runtime.scene, g_runtime.surfaceState);
+            if (g_remappedSurfaceOverrides > 0u)
+            {
+                g_runtime.RebuildSurfaceMask();
+            }
+            BuildD3SurfaceOverrideIndex(g_runtime.surfaceState, g_surfaceOverrideIndex);
+        }
+    }
+
+    if (!g_hasAuthoredConfig)
+    {
+        ConfigureFallbackDoom3Settings(QrayBackend_GetInstance());
+    }
+    // Clear archived cvar dirty flags after loading scene/config so per-frame sync only applies
+    // explicit live user changes (SDK Pitfall 29).
+    ClearLiveSettingCvarModifiedFlags();
+    QrayConsole_Init();
+    QrayConsole_SyncCvarsFromRuntime(g_runtime, true);
+
+    // Automatically wire Doom 3 material normal maps, glass, and noShadows light fixtures
+    // for materials not already explicitly customized in YAML.
+    // Mirror defaults are applied earlier by EditorSceneRuntime::DefaultMaterialParamsFor via
+    // EditorTexture::isMirrorShader so explicit `mirror: false` overrides in qray.materials.yaml win.
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&g_assets);
+    if (matLib)
+    {
+        for (size_t i = 0; i < g_runtime.materials.Count(); ++i)
+        {
+            const std::string &matName = g_runtime.materials.NameAt(i);
+            const D3MaterialDef *def = matLib->Find(matName);
+            if (!def || def->IsOverlayOnly())
+            {
+                continue;
+            }
+            EditorMaterialParams &params = g_runtime.materials.At(i);
+            if (params.normalTexture.empty() && !def->bumpMap.empty() && def->bumpMap != "_flat")
+            {
+                params.normalTexture = def->bumpMap;
+                params.bumpScale = 1.0f;
+                ++g_populatedNormalMaps;
+            }
+            if (def->isGlass && params.type == EditorMaterialType::None)
+            {
+                params.type = EditorMaterialType::Glass;
+                params.glassIor = 1.50f;
+                params.glassThickness = 0.02f * kEditorUnitsPerMeter;
+                params.transparency = 0.85f;
+                params.glassColor[0] = 1.0f;
+                params.glassColor[1] = 1.0f;
+                params.glassColor[2] = 1.0f;
+            }
+            if (def->isLightFixtureNoShadow &&
+                !(EditorSurfaceUsesDtalLighting(g_runtime.settings.truelight, params) &&
+                  params.lightBrightness > 0.0f))
+            {
+                params.forceRasterize = true;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool UploadStaticSceneToGpu(QrInstance inst)
+{
+    if (!inst || !g_hasStaticScene || g_uploadingStaticScene)
+    {
+        return false;
+    }
+
+    ScopedBoolGuard uploadGuard(g_uploadingStaticScene);
+    EnsureVfsConfigured();
+
+    // Recover CPU scene data when GPU resources were destroyed separately (e.g. across vid_restart).
+    if (g_runtime.scene.surfaces.empty())
+    {
+        if (!LoadStaticSceneIntoRuntimeFromVfs())
+        {
+            return false;
+        }
+    }
+    else if (!g_hasAuthoredConfig && inst &&
+             g_runtime.settings.upscaleFsr4 == 0 && g_runtime.settings.upscaleFsr31 == 0)
+    {
+        ApplyUpscalerCvarToSettings(inst, g_runtime.settings);
+    }
+
+    const QrMaterial fallbackMat = QrayBackend_GetWhiteMaterial();
+    if (!g_runtime.CreateTextureMaterials(inst, g_assets, QraySceneLog))
+    {
+        Sys_Printf("QuakeRay WARNING: CreateTextureMaterials failed for %s\n", g_loadedProcPath.c_str());
+        return false;
+    }
+    QrayDynamics_ResetInstancedMeshes();
+    if (!g_runtime.UploadStaticGeometry(inst, g_assets, fallbackMat, QraySceneLog))
+    {
+        Sys_Printf("QuakeRay WARNING: UploadStaticGeometry failed for %s\n", g_loadedProcPath.c_str());
+        return false;
+    }
+    if (!g_runtime.UploadWorldClusters(inst, QraySceneLog))
+    {
+        Sys_Printf("QuakeRay WARNING: UploadWorldClusters failed for %s\n", g_loadedProcPath.c_str());
+    }
+
+    if (g_runtime.localLightVolumes.empty())
+    {
+        g_runtime.localLightVolumes = GenerateEditorLocalLightVolumes(g_runtime.scene);
+    }
+    g_runtime.hasSavedLocalVolumes = !g_runtime.localLightVolumes.empty();
+
+    if (!g_runtime.levelEffects.empty())
+    {
+        g_runtime.SyncLevelEffectsRuntime();
+    }
+
+    QrayPhysics_OnWorldLoaded(g_runtime.scene);
+
+    // Re-apply fallback sky settings after CreateTextureMaterials (which updates hasSkybox)
+    // when neither qray.lights.yaml nor config.cfg authored sky/atmosphere settings.
+    if (!g_hasAuthoredConfig && !g_hasAuthoredSky)
+    {
+        ApplySkyFallbackIfNeeded(g_runtime.settings);
+    }
+
+    g_uploadedInstance = inst;
+    Sys_Printf("QuakeRay: static world uploaded '%s' (%zu surfs, %zu overlays, %zu texs, bakedStatic=%zu, remappedOv=%zu, %zu normalMaps, %zu localVols, areaLights=%zu, authoredLights=%zu, replacedStd=%d, cfg=%d, truelight=%.2f, emisBoost=%.1f, emisLight=%.2f, expBias=%.2f, fsr4=%d, tonemap=%s)\n",
+               g_loadedProcPath.c_str(), g_runtime.scene.surfaces.size(),
+               g_runtime.scene.overlaySurfaces.size(), g_runtime.scene.textures.size(),
+               g_bakedStaticEntities.size(), g_remappedSurfaceOverrides,
+               g_populatedNormalMaps, g_runtime.localLightVolumes.size(),
+               g_runtime.emissiveLights.size(),
+               g_runtime.scene.lights.size() + g_runtime.customLights.size(),
+               g_replacedStandardLights ? 1 : 0, g_hasAuthoredConfig ? 1 : 0,
+               g_runtime.settings.truelight, g_runtime.settings.emissionMapBoost,
+               g_runtime.settings.emissionLightIntensity, g_runtime.settings.exposureBias,
+               g_runtime.settings.upscaleFsr4, QrayScene_GetTonemapName());
+    return true;
+}
+
+} // namespace
+
+void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFilename)
+{
+    if (!R_UseQuakeRay() || !world || !procFilename || procFilename[0] == '\0')
+    {
+        return;
+    }
+
+    const std::string normPath = NormalizeEditorAssetPath(procFilename);
+    QrInstance activeInst = QrayBackend_GetInstance();
+    if (g_hasStaticScene && g_loadedWorld == world && g_loadedProcPath == normPath &&
+        g_uploadedInstance != nullptr && g_uploadedInstance == activeInst &&
+        !g_runtime.scene.surfaces.empty())
+    {
+        return;
+    }
+
+    EnsureVfsConfigured();
+    QrayConsole_Init();
+    QrayConsole_CapturePreLoadOverrides();
+
+    QrayDynamics_DestroyGpuResources();
+    QrayEffects_DestroyGpuResources();
+    QrayPhysics_OnWorldFreed();
+
+    if (activeInst)
+    {
+        g_runtime.DestroyGpuResources(activeInst);
+    }
+    else
+    {
+        g_runtime.ResetGpuHandlesOnly();
+    }
+    g_uploadedInstance = nullptr;
+    g_hasStaticScene = false;
+    g_activeMaterialsDoc = EditorMaterialsDocument{};
+    g_surfaceOverrideIndex.clear();
+    g_authoredDtalCache.clear();
+    g_authoredDtalCacheTruelightActive = false;
+    g_loadedWorld = world;
+    g_loadedProcPath = normPath;
+
+    if (!LoadStaticSceneIntoRuntimeFromVfs())
+    {
+        return;
+    }
+
+    g_hasStaticScene = true;
+
+    if (QrInstance inst = QrayBackend_GetInstance())
+    {
+        UploadStaticSceneToGpu(inst);
+    }
+}
+
+void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
+{
+    if (world && g_loadedWorld && world != g_loadedWorld)
+    {
+        return;
+    }
+
+    QrayDynamics_DestroyGpuResources();
+    QrayEffects_DestroyGpuResources();
+    QrayPhysics_OnWorldFreed();
+
+    if (QrInstance inst = QrayBackend_GetInstance())
+    {
+        g_runtime.DestroyGpuResources(inst);
+    }
+    else
+    {
+        g_runtime.ResetGpuHandlesOnly();
+    }
+
+    QrayBackend_ClearViewPose();
+
+    g_runtime.scene = EditorScene{};
+    g_runtime.localLightVolumes.clear();
+    g_staticMapLightOrigins.clear();
+    g_bakedStaticEntities.clear();
+    g_bakedByModel.clear();
+    g_surfaceOverrideIndex.clear();
+    g_authoredDtalCache.clear();
+    g_authoredDtalCacheTruelightActive = false;
+    g_activeMaterialsDoc = EditorMaterialsDocument{};
+    g_hasStaticScene = false;
+    g_hasAuthoredSky = false;
+    g_hasAuthoredConfig = false;
+    g_minLuminanceLiveOverride = false;
+    g_replacedStandardLights = false;
+    g_populatedNormalMaps = 0;
+    g_remappedSurfaceOverrides = 0;
+    g_uploadedInstance = nullptr;
+    g_loadedWorld = nullptr;
+    g_loadedProcPath.clear();
+}
+
+bool QrayScene_HasCustomMinLuminance(float *outValue)
+{
+    const float val = r_qrayMinLuminance.GetFloat();
+    if ((!g_hasAuthoredConfig || g_minLuminanceLiveOverride) && val > 0.0f)
+    {
+        if (outValue)
+        {
+            *outValue = std::clamp(val, 0.0035f, 4.0f);
+        }
+        return true;
+    }
+    return false;
+}
+
+float QrayScene_GetMinLuminance(void)
+{
+    float customVal = 0.0f;
+    if (QrayScene_HasCustomMinLuminance(&customVal))
+    {
+        return customVal;
+    }
+    return QR_DEFAULT_EXPOSURE_MIN_LUMINANCE;
+}
+
+const char *QrayScene_GetTonemapName(void)
+{
+    const QrTonemapMode mode = g_hasStaticScene
+        ? static_cast<QrTonemapMode>(g_runtime.settings.tonemapType)
+        : ResolveTonemapMode();
+    switch (mode)
+    {
+    case QR_TONEMAP_MODE_AGX:
+        return "agx";
+    case QR_TONEMAP_MODE_ACES:
+        return "aces";
+    case QR_TONEMAP_MODE_REINHARD:
+        return "reinhard";
+    case QR_TONEMAP_MODE_SDR:
+        return "sdr";
+    case QR_TONEMAP_MODE_OFF:
+        return "off";
+    case QR_TONEMAP_MODE_Q2RTX:
+    default:
+        return "q2rtx";
+    }
+}
+
+void QrayScene_EnsureGpuUploaded(void)
+{
+    if (!g_hasStaticScene)
+    {
+        return;
+    }
+    QrInstance inst = QrayBackend_GetInstance();
+    if (inst && g_uploadedInstance != inst)
+    {
+        UploadStaticSceneToGpu(inst);
+    }
+}
+
+void QrayScene_DestroyGpuResources(void)
+{
+    QrayDynamics_DestroyGpuResources();
+    QrayEffects_DestroyGpuResources();
+
+    if (QrInstance inst = QrayBackend_GetInstance())
+    {
+        g_runtime.DestroyGpuResources(inst);
+    }
+    else
+    {
+        g_runtime.ResetGpuHandlesOnly();
+    }
+    g_uploadedInstance = nullptr;
+}
+
+void QrayScene_SyncSettings(void)
+{
+    QrInstance inst = QrayBackend_GetInstance();
+    QrayConsole_Init();
+    QrayConsole_SyncModifiedCvarsToRuntime(g_runtime, inst);
+
+    if (!g_hasStaticScene && inst &&
+        g_runtime.settings.upscaleFsr4 == 0 && g_runtime.settings.upscaleFsr31 == 0 &&
+        idStr::Icmp(r_qrayUpscaler.GetString(), "native") != 0)
+    {
+        ApplyUpscalerCvarToSettings(inst, g_runtime.settings);
+    }
+}
+
+bool QrayScene_IsUploading(void)
+{
+    return g_uploadingStaticScene;
+}
+
+bool QrayScene_IsWorldReady(const idRenderWorldLocal *world)
+{
+    return g_hasStaticScene && g_uploadedInstance != nullptr &&
+           g_uploadedInstance == QrayBackend_GetInstance() &&
+           (!world || !g_loadedWorld || world == g_loadedWorld);
+}
+
+bool QrayScene_HasLoadedWorld(void)
+{
+    return g_hasStaticScene;
+}
+
+bool QrayScene_HasAuthoredStandardLights(void)
+{
+    return g_hasStaticScene && g_replacedStandardLights;
+}
+
+bool QrayScene_HasAuthoredSky(void)
+{
+    return g_hasStaticScene && g_hasAuthoredSky;
+}
+
+bool QrayScene_HasActiveSun(void)
+{
+    return g_hasStaticScene &&
+           (g_hasAuthoredSky || g_runtime.sun.enabled ||
+            (g_runtime.settings.skyType == QR_SKY_TYPE_PROCEDURAL &&
+             g_runtime.settings.timeOfDayEnable));
+}
+
+bool QrayScene_MatchesStaticMapLightOrigin(const float pos[3], float toleranceUnits)
+{
+    if (!pos || g_staticMapLightOrigins.empty() || toleranceUnits < 0.0f)
+    {
+        return false;
+    }
+    const float tolSq = toleranceUnits * toleranceUnits;
+    for (const std::array<float, 3> &orig : g_staticMapLightOrigins)
+    {
+        const float dx = pos[0] - orig[0];
+        const float dy = pos[1] - orig[1];
+        const float dz = pos[2] - orig[2];
+        if (dx * dx + dy * dy + dz * dz <= tolSq)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QrayScene_MaterialUsesAuthoredDtal(const std::string &normName)
+{
+    if (normName.empty() || !g_hasStaticScene || !(g_runtime.settings.truelight > 0.0f))
+    {
+        return false;
+    }
+    const bool truelightActive = (g_runtime.settings.truelight > 0.0f);
+    if (!g_authoredDtalCacheTruelightActive || g_authoredDtalCacheTruelightActive != truelightActive)
+    {
+        g_authoredDtalCache.clear();
+        g_authoredDtalCacheTruelightActive = truelightActive;
+    }
+    if (const auto it = g_authoredDtalCache.find(normName); it != g_authoredDtalCache.end())
+    {
+        return it->second;
+    }
+
+    bool usesDtal = false;
+    const int32_t tableIdx = g_runtime.materials.IndexOf(normName);
+    if (tableIdx >= 0)
+    {
+        const EditorMaterialParams &params = g_runtime.materials.At(static_cast<size_t>(tableIdx));
+        usesDtal = EditorSurfaceUsesDtalLighting(g_runtime.settings.truelight, params) &&
+                   params.lightBrightness > 0.0f;
+    }
+    else if (g_activeMaterialsDoc.Exists())
+    {
+        EditorMaterialParams params;
+        if (g_activeMaterialsDoc.ReadMaterial(normName, params))
+        {
+            usesDtal = EditorSurfaceUsesDtalLighting(g_runtime.settings.truelight, params) &&
+                       params.lightBrightness > 0.0f;
+        }
+    }
+    g_authoredDtalCache.emplace(normName, usesDtal);
+    return usesDtal;
+}
+
+bool QrayScene_IsBakedStaticEntity(const idRenderEntityLocal *entDef)
+{
+    if (!entDef || !entDef->parms.hModel || !g_hasStaticScene || g_bakedByModel.empty() ||
+        entDef->parms.customSkin != nullptr || entDef->parms.customShader != nullptr)
+    {
+        return false;
+    }
+    const char *mName = entDef->parms.hModel->Name();
+    if (!mName || mName[0] == '\0')
+    {
+        return false;
+    }
+    const std::string normModel = NormalizeEditorAssetPath(mName);
+    const auto it = g_bakedByModel.find(normModel);
+    if (it == g_bakedByModel.end())
+    {
+        return false;
+    }
+    const float origin[3] = {
+        entDef->parms.origin.x,
+        entDef->parms.origin.y,
+        entDef->parms.origin.z,
+    };
+    const float rot[3][3] = {
+        { entDef->parms.axis[0][0], entDef->parms.axis[0][1], entDef->parms.axis[0][2] },
+        { entDef->parms.axis[1][0], entDef->parms.axis[1][1], entDef->parms.axis[1][2] },
+        { entDef->parms.axis[2][0], entDef->parms.axis[2][1], entDef->parms.axis[2][2] },
+    };
+    return IsBakedD3EntityMatch(it->second, origin, rot);
+}
+
+bool QrayScene_ResolveDynamicSurfaceOverride(const std::string &normName,
+                                            const float worldCentroid[3],
+                                            bool &outRenderEnabled,
+                                            bool &outDtalEnabled)
+{
+    outRenderEnabled = true;
+    outDtalEnabled = true;
+    if (!g_hasStaticScene || !worldCentroid || normName.empty())
+    {
+        return false;
+    }
+    return ResolveD3SurfaceOverrideIndexed(g_surfaceOverrideIndex, normName, worldCentroid, 8.0f,
+                                           outRenderEnabled, outDtalEnabled);
+}
+
+void QrayScene_RebuildDtalAndLights(bool rebuildStaticGeometry)
+{
+    if (!g_hasStaticScene)
+    {
+        return;
+    }
+    QrInstance inst = QrayBackend_GetInstance();
+    if (!inst)
+    {
+        return;
+    }
+    EnsureVfsConfigured();
+    const QrMaterial fallbackMat = QrayBackend_GetWhiteMaterial();
+    g_authoredDtalCache.clear();
+    QrayDynamics_InvalidateDtalCache();
+    QrayDynamics_InvalidateMaterialCache();
+    if (rebuildStaticGeometry || g_runtime.HasForceRasterizedSetChanged())
+    {
+        QrayDynamics_ResetInstancedMeshes();
+        g_runtime.UploadStaticGeometry(inst, g_assets, fallbackMat, QraySceneLog);
+        g_runtime.UploadWorldClusters(inst, QraySceneLog);
+    }
+    g_runtime.BuildEmissiveLights(inst, g_assets, fallbackMat, QraySceneLog);
+    g_runtime.ReapplyGeneratedLights();
+}
+
+void QrayScene_ReloadConfigAndSkyFromDisk(void)
+{
+    if (!g_hasStaticScene || g_loadedProcPath.empty())
+    {
+        return;
+    }
+    EnsureVfsConfigured();
+    g_runtime.settings = EditorRenderSettings{};
+    g_runtime.sun = EditorSunState{};
+    g_runtime.ApplySceneRenderDefaults();
+
+    g_hasAuthoredConfig = false;
+    g_hasAuthoredSky = false;
+    g_minLuminanceLiveOverride = false;
+
+    const std::string levelKey = DeriveLevelKeyFromProcPath(g_loadedProcPath);
+    const std::string baseLevelKey = DeriveBaseLevelKey(levelKey);
+
+    std::string cfgText;
+    if ((ReadTextDocumentOverrideOrVfs(r_qrayConfigPath.GetString(), "config.cfg", cfgText) ||
+         ReadTextDocumentOverrideOrVfs(nullptr, "qray.cfg", cfgText)) &&
+        g_runtime.ApplyConfigText(cfgText) > 0)
+    {
+        g_hasAuthoredConfig = true;
+    }
+
+    std::string lightsText;
+    g_surfaceOverrideIndex.clear();
+    if (ReadTextDocumentOverrideOrVfs(r_qrayLightsPath.GetString(), "qray.lights.yaml", lightsText))
+    {
+        EditorLevelDocument levelDoc;
+        if (levelDoc.LoadFromText(std::move(lightsText)))
+        {
+            const std::string effectiveLightsKey =
+                ResolveMatchingLevelKey(levelDoc, levelKey, baseLevelKey);
+            const EditorLevelApplyResult res =
+                g_runtime.ApplyLevelDocument(levelDoc, effectiveLightsKey);
+            g_hasAuthoredSky = res.hasSky;
+            g_replacedStandardLights = res.replacedStandardLights;
+            if (RemapD3SurfaceOverridesByCoordinate(g_runtime.scene, g_runtime.surfaceState) > 0u)
+            {
+                g_runtime.RebuildSurfaceMask();
+            }
+            BuildD3SurfaceOverrideIndex(g_runtime.surfaceState, g_surfaceOverrideIndex);
+        }
+    }
+
+    g_authoredDtalCache.clear();
+    QrayDynamics_InvalidateMaterialCache();
+    if (!g_hasAuthoredConfig)
+    {
+        ConfigureFallbackDoom3Settings(QrayBackend_GetInstance());
+    }
+    ClearLiveSettingCvarModifiedFlags();
+    QrayConsole_SyncCvarsFromRuntime(g_runtime, false);
+    QrayScene_RebuildDtalAndLights(true);
+}
+
+size_t QrayScene_GetBakedStaticEntityCount(void)
+{
+    return g_bakedStaticEntities.size();
+}
+
+void QrayScene_SetMinLuminanceLiveOverride(bool active)
+{
+    g_minLuminanceLiveOverride = active;
+}
+
+const char *QrayScene_GetLoadedProcPath(void)
+{
+    return g_loadedProcPath.c_str();
+}
+
+bool QrayScene_HasAuthoredConfig(void)
+{
+    return g_hasAuthoredConfig;
+}
+
+EditorSceneRuntime &QrayScene_GetRuntime(void)
+{
+    return g_runtime;
+}
+
+EditorAssetSource &QrayScene_GetAssets(void)
+{
+    EnsureVfsConfigured();
+    return g_assets;
+}
+
+const EditorMaterialsDocument *QrayScene_GetActiveMaterialsDoc(void)
+{
+    return g_activeMaterialsDoc.Exists() ? &g_activeMaterialsDoc : nullptr;
+}

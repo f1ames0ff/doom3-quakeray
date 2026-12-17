@@ -32,6 +32,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld.h"
 
 #include "sound/snd_local.h"
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+#include "renderer/qray/QrayAudio.h"
+#endif
 
 /*
 ==================
@@ -553,6 +556,10 @@ void idSoundWorldLocal::MixLoop( int current44kHz, int numSpeakers, float *final
 			soundSystemLocal.alAuxiliaryEffectSloti(listenerSlot, AL_EFFECTSLOT_EFFECT, effect);
 		}
 	}
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_TickEfxAudioThread( 1.0f / 60.0f );
+#endif
 
 	// debugging option to mute all but a single soundEmitter
 	if ( idSoundSystemLocal::s_singleEmitter.GetInteger() > 0 && idSoundSystemLocal::s_singleEmitter.GetInteger() < emitters.Num() ) {
@@ -1866,6 +1873,23 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 #endif
 			alSourcef( chan->openalSource, AL_PITCH, ( slowmoActive && !chan->disallowSlow ) ? ( slowmoSpeed ) : ( 1.0f ) );
 
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+			const int voiceSlot = soundSystemLocal.FindOpenALSourceSlot( chan->openalSource );
+			const float voiceDistM = ( !global ) ? ( spatializedOriginInMeters - listenerPos ).Length() : 0.0f;
+			const bool voiceStereo = ( chan->leadinSample && chan->leadinSample->objectInfo.nChannels == 2 );
+			const bool qrayEfxApplied = QrayAudio_ApplyVoiceAcoustic(
+				chan->openalSource, voiceSlot, ( global || omni ), voiceStereo,
+				soundSystemLocal.efxloaded, voiceDistM, maxd, enviroSuitActive );
+			if ( !qrayEfxApplied && idSoundSystemLocal::useEFXReverb ) {
+				if (enviroSuitActive) {
+					alSourcei(chan->openalSource, AL_DIRECT_FILTER, listenerFilters[0]);
+					alSource3i(chan->openalSource, AL_AUXILIARY_SEND_FILTER, listenerSlot, 0, listenerFilters[1]);
+				} else {
+					alSourcei(chan->openalSource, AL_DIRECT_FILTER, AL_FILTER_NULL);
+					alSource3i(chan->openalSource, AL_AUXILIARY_SEND_FILTER, listenerSlot, 0, AL_FILTER_NULL);
+				}
+			}
+#else
 			if (idSoundSystemLocal::useEFXReverb) {
 				if (enviroSuitActive) {
 					alSourcei(chan->openalSource, AL_DIRECT_FILTER, listenerFilters[0]);
@@ -1875,6 +1899,7 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 					alSource3i(chan->openalSource, AL_AUXILIARY_SEND_FILTER, listenerSlot, 0, AL_FILTER_NULL);
 				}
 			}
+#endif
 
 
 			if ( ( !looping && chan->leadinSample->hardwareBuffer )
