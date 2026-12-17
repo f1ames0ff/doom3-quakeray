@@ -2893,6 +2893,11 @@ void idWeapon::Event_LaunchProjectiles( int num_projectiles, float spread, float
 		muzzleAxis = playerViewAxis;
 	}
 
+	if ( gameRenderWorld ) {
+		gameRenderWorld->QrayGameplayFx_SpawnBurst( "gameplay/muzzleflash", muzzleOrigin,
+													playerViewAxis, 1.0f );
+	}
+
 	// add some to the kick time, incrementally moving repeat firing weapons back
 	if ( kick_endtime < gameLocal.realClientTime ) {
 		kick_endtime = gameLocal.realClientTime;

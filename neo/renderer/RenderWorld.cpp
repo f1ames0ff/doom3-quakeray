@@ -33,6 +33,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayGameplayFx.h"
+#endif
 
 /*
 ===================
@@ -2169,4 +2173,45 @@ const idMaterial *R_RemapShaderBySkin( const idMaterial *shader, const idDeclSki
 	}
 
 	return skin->RemapShaderBySkin( shader );
+}
+
+/*
+====================
+idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl
+====================
+*/
+void idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl( const char *declName, int startTime,
+														  const idVec3 &origin, const idMat3 &axis,
+														  bool oneShot, float scale ) {
+#ifdef D3_QUAKERAY
+	if ( !R_UseQuakeRay() ) {
+		return;
+	}
+	const idVec3 &forward = axis[0];
+	const idVec3 &up = axis[2];
+	const float org[3] = { origin.x, origin.y, origin.z };
+	const float fwd[3] = { forward.x, forward.y, forward.z };
+	const float upv[3] = { up.x, up.y, up.z };
+	::QrayGameplayFx_EmitParticleDecl( declName, startTime, org, fwd, upv, oneShot, scale );
+#endif
+}
+
+/*
+====================
+idRenderWorldLocal::QrayGameplayFx_SpawnBurst
+====================
+*/
+void idRenderWorldLocal::QrayGameplayFx_SpawnBurst( const char *assetName, const idVec3 &origin,
+													const idMat3 &axis, float scale ) {
+#ifdef D3_QUAKERAY
+	if ( !R_UseQuakeRay() ) {
+		return;
+	}
+	const idVec3 &forward = axis[0];
+	const idVec3 &up = axis[2];
+	const float org[3] = { origin.x, origin.y, origin.z };
+	const float fwd[3] = { forward.x, forward.y, forward.z };
+	const float upv[3] = { up.x, up.y, up.z };
+	::QrayGameplayFx_SpawnBurst( assetName, org, fwd, upv, scale );
+#endif
 }
