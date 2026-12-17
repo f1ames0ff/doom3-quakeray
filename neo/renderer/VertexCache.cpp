@@ -31,6 +31,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/tr_local.h"
 
 #include "renderer/VertexCache.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayBackend.h"
+#endif
 
 static const int	FRAME_MEMORY_BYTES = 0x200000;
 static const int	EXPAND_HEADERS = 1024;
@@ -139,7 +142,9 @@ void *idVertexCache::Position( vertCache_t *buffer ) {
 }
 
 void idVertexCache::UnbindIndex() {
-	qglBindBufferARB( GL_ELEMENT_ARRAY_BUFFER_ARB, 0 );
+	if ( !virtualMemory ) {
+		qglBindBufferARB( GL_ELEMENT_ARRAY_BUFFER_ARB, 0 );
+	}
 }
 
 
@@ -160,6 +165,13 @@ void idVertexCache::Init() {
 	virtualMemory = false;
 
 	// use ARB_vertex_buffer_object unless explicitly disabled
+#ifdef D3_QUAKERAY
+	if( R_UseQuakeRay() ) {
+		virtualMemory = true;
+		r_useIndexBuffers.SetBool( false );
+		common->Printf( "using virtual memory vertex cache for QuakeRay\n" );
+	} else
+#endif
 	if( r_useVertexBuffers.GetInteger() && glConfig.ARBVertexBufferObjectAvailable ) {
 		common->Printf( "using ARB_vertex_buffer_object memory\n" );
 	} else {
@@ -239,6 +251,7 @@ void idVertexCache::Alloc( void *data, int size, vertCache_t **buffer, bool inde
 
 		for ( int i = 0; i < EXPAND_HEADERS; i++ ) {
 			block = headerAllocator.Alloc();
+			memset( block, 0, sizeof( *block ) );
 			block->next = freeStaticHeaders.next;
 			block->prev = &freeStaticHeaders;
 			block->next->prev = block;

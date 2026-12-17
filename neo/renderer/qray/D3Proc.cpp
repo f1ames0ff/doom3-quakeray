@@ -1,0 +1,2503 @@
+#include "D3Proc.h"
+
+#include "Assets.h"
+#include "D3ImageDecoder.h"
+#include "D3Material.h"
+#include "D3Model.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace
+{
+
+constexpr uint32_t kMaxWorldClusters = 8192u;
+
+std::string ToLowerAscii(std::string s)
+{
+    for (char &ch : s)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+bool StartsWithInsensitive(std::string_view s, std::string_view prefix)
+{
+    if (s.size() < prefix.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i < prefix.size(); ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool EndsWithInsensitive(std::string_view s, std::string_view suffix)
+{
+    if (s.size() < suffix.size())
+    {
+        return false;
+    }
+    return StartsWithInsensitive(s.substr(s.size() - suffix.size()), suffix);
+}
+
+class TextCursor
+{
+public:
+    TextCursor(const char *data, size_t size) : m_data(data), m_size(size) {}
+
+    bool NextToken(std::string_view &out, bool &outQuoted)
+    {
+        outQuoted = false;
+        while (m_pos < m_size)
+        {
+            const char c = m_data[m_pos];
+            if (std::isspace(static_cast<unsigned char>(c)))
+            {
+                ++m_pos;
+                continue;
+            }
+            if (c == '/' && m_pos + 1 < m_size && m_data[m_pos + 1] == '/')
+            {
+                m_pos += 2;
+                while (m_pos < m_size && m_data[m_pos] != '\n')
+                {
+                    ++m_pos;
+                }
+                continue;
+            }
+            if (c == '/' && m_pos + 1 < m_size && m_data[m_pos + 1] == '*')
+            {
+                m_pos += 2;
+                while (m_pos + 1 < m_size && !(m_data[m_pos] == '*' && m_data[m_pos + 1] == '/'))
+                {
+                    ++m_pos;
+                }
+                m_pos = std::min(m_size, m_pos + 2);
+                continue;
+            }
+            break;
+        }
+
+        if (m_pos >= m_size)
+        {
+            out = {};
+            return false;
+        }
+
+        const char c = m_data[m_pos];
+        if (c == '"')
+        {
+            ++m_pos;
+            const size_t start = m_pos;
+            while (m_pos < m_size && m_data[m_pos] != '"')
+            {
+                if (m_data[m_pos] == '\\' && m_pos + 1 < m_size && m_data[m_pos + 1] == '"')
+                {
+                    m_pos += 2;
+                }
+                else
+                {
+                    ++m_pos;
+                }
+            }
+            out = std::string_view(m_data + start, m_pos - start);
+            if (m_pos < m_size && m_data[m_pos] == '"')
+            {
+                ++m_pos;
+            }
+            outQuoted = true;
+            return true;
+        }
+
+        if (c == '{' || c == '}' || c == '(' || c == ')')
+        {
+            out = std::string_view(m_data + m_pos, 1);
+            ++m_pos;
+            return true;
+        }
+
+        const size_t start = m_pos;
+        while (m_pos < m_size)
+        {
+            const char ch = m_data[m_pos];
+            if (std::isspace(static_cast<unsigned char>(ch)) || ch == '{' || ch == '}' ||
+                ch == '(' || ch == ')' || ch == '"')
+            {
+                break;
+            }
+            if (ch == '/' && m_pos + 1 < m_size && (m_data[m_pos + 1] == '/' || m_data[m_pos + 1] == '*'))
+            {
+                break;
+            }
+            ++m_pos;
+        }
+        out = std::string_view(m_data + start, m_pos - start);
+        return true;
+    }
+
+    bool NextToken(std::string_view &out)
+    {
+        bool q = false;
+        return NextToken(out, q);
+    }
+
+    bool Expect(std::string_view expected)
+    {
+        std::string_view tok;
+        return NextToken(tok) && tok == expected;
+    }
+
+    bool NextFloat(float &outVal)
+    {
+        std::string_view tok;
+        if (!NextToken(tok))
+        {
+            return false;
+        }
+        std::string buf(tok);
+        outVal = std::strtof(buf.c_str(), nullptr);
+        return true;
+    }
+
+    bool NextInt(int32_t &outVal)
+    {
+        std::string_view tok;
+        if (!NextToken(tok))
+        {
+            return false;
+        }
+        std::string buf(tok);
+        outVal = static_cast<int32_t>(std::strtol(buf.c_str(), nullptr, 10));
+        return true;
+    }
+
+    void SkipBracedBlock()
+    {
+        std::string_view tok;
+        bool q = false;
+        if (!NextToken(tok, q) || q || tok != "{")
+        {
+            return;
+        }
+        int depth = 1;
+        while (depth > 0 && NextToken(tok, q))
+        {
+            if (q)
+            {
+                continue;
+            }
+            if (tok == "{")
+            {
+                ++depth;
+            }
+            else if (tok == "}")
+            {
+                --depth;
+            }
+        }
+    }
+
+private:
+    const char *m_data = nullptr;
+    size_t m_size = 0;
+    size_t m_pos = 0;
+};
+
+struct ProcVertex
+{
+    float pos[3];
+    float uv[2];
+    float normal[3];
+};
+
+struct ProcSurface
+{
+    std::string materialName;
+    std::vector<ProcVertex> verts;
+    std::vector<uint32_t> indices;
+};
+
+struct ProcModel
+{
+    std::string name;
+    int32_t areaIndex = -1; // >= 0 for _areaN
+    std::vector<ProcSurface> surfaces;
+};
+
+struct ProcParsedData
+{
+    std::vector<ProcModel> models;
+    std::vector<std::vector<int32_t>> areaAdjacency;
+    std::vector<EditorBspNode> nodes;
+    int32_t numAreas = 0;
+};
+
+bool ParseProcSurface(TextCursor &cur, ProcSurface &outSurf)
+{
+    if (!cur.Expect("{"))
+    {
+        return false;
+    }
+    std::string_view matTok;
+    if (!cur.NextToken(matTok))
+    {
+        return false;
+    }
+    outSurf.materialName = NormalizeD3MaterialName(std::string(matTok));
+
+    int32_t numVerts = 0, numIndices = 0;
+    if (!cur.NextInt(numVerts) || !cur.NextInt(numIndices) || numVerts < 0 || numIndices < 0)
+    {
+        return false;
+    }
+
+    outSurf.verts.resize(static_cast<size_t>(numVerts));
+    for (int32_t v = 0; v < numVerts; ++v)
+    {
+        if (!cur.Expect("("))
+        {
+            return false;
+        }
+        ProcVertex &pv = outSurf.verts[static_cast<size_t>(v)];
+        if (!cur.NextFloat(pv.pos[0]) || !cur.NextFloat(pv.pos[1]) || !cur.NextFloat(pv.pos[2]) ||
+            !cur.NextFloat(pv.uv[0]) || !cur.NextFloat(pv.uv[1]) ||
+            !cur.NextFloat(pv.normal[0]) || !cur.NextFloat(pv.normal[1]) || !cur.NextFloat(pv.normal[2]) ||
+            !cur.Expect(")"))
+        {
+            return false;
+        }
+    }
+
+    outSurf.indices.resize(static_cast<size_t>(numIndices));
+    for (int32_t i = 0; i < numIndices; ++i)
+    {
+        int32_t idx = 0;
+        if (!cur.NextInt(idx))
+        {
+            return false;
+        }
+        outSurf.indices[static_cast<size_t>(i)] = static_cast<uint32_t>(std::max(0, idx));
+    }
+
+    return cur.Expect("}");
+}
+
+bool ParseProcModel(TextCursor &cur, ProcModel &outModel)
+{
+    if (!cur.Expect("{"))
+    {
+        return false;
+    }
+    std::string_view nameTok;
+    if (!cur.NextToken(nameTok))
+    {
+        return false;
+    }
+    outModel.name = std::string(nameTok);
+    if (StartsWithInsensitive(outModel.name, "_area") && outModel.name.size() > 5)
+    {
+        outModel.areaIndex = std::atoi(outModel.name.c_str() + 5);
+    }
+
+    int32_t numSurfs = 0;
+    if (!cur.NextInt(numSurfs) || numSurfs < 0)
+    {
+        return false;
+    }
+
+    outModel.surfaces.reserve(static_cast<size_t>(numSurfs));
+    for (int32_t s = 0; s < numSurfs; ++s)
+    {
+        ProcSurface surf;
+        if (!ParseProcSurface(cur, surf))
+        {
+            return false;
+        }
+        outModel.surfaces.push_back(std::move(surf));
+    }
+    return cur.Expect("}");
+}
+
+bool ParseProcPortals(TextCursor &cur, ProcParsedData &out)
+{
+    if (!cur.Expect("{"))
+    {
+        return false;
+    }
+    int32_t numAreas = 0, numIap = 0;
+    if (!cur.NextInt(numAreas) || !cur.NextInt(numIap) || numAreas < 0 || numIap < 0)
+    {
+        return false;
+    }
+    out.numAreas = std::max(out.numAreas, numAreas);
+    if (static_cast<size_t>(out.numAreas) > out.areaAdjacency.size())
+    {
+        out.areaAdjacency.resize(static_cast<size_t>(out.numAreas));
+    }
+    for (int32_t p = 0; p < numIap; ++p)
+    {
+        int32_t numPts = 0, a0 = 0, a1 = 0;
+        if (!cur.NextInt(numPts) || !cur.NextInt(a0) || !cur.NextInt(a1))
+        {
+            return false;
+        }
+        if (a0 >= 0 && a1 >= 0 && static_cast<size_t>(a0) < out.areaAdjacency.size() &&
+            static_cast<size_t>(a1) < out.areaAdjacency.size())
+        {
+            out.areaAdjacency[static_cast<size_t>(a0)].push_back(a1);
+            out.areaAdjacency[static_cast<size_t>(a1)].push_back(a0);
+        }
+        for (int32_t k = 0; k < numPts; ++k)
+        {
+            float dummy = 0.0f;
+            if (!cur.Expect("(") || !cur.NextFloat(dummy) || !cur.NextFloat(dummy) ||
+                !cur.NextFloat(dummy) || !cur.Expect(")"))
+            {
+                return false;
+            }
+        }
+    }
+    return cur.Expect("}");
+}
+
+bool ParseProcNodes(TextCursor &cur, ProcParsedData &out)
+{
+    if (!cur.Expect("{"))
+    {
+        return false;
+    }
+    int32_t numNodes = 0;
+    if (!cur.NextInt(numNodes) || numNodes < 0)
+    {
+        return false;
+    }
+    out.nodes.resize(static_cast<size_t>(numNodes));
+    for (int32_t i = 0; i < numNodes; ++i)
+    {
+        float a = 0.0f, b = 0.0f, c = 0.0f, d = 0.0f;
+        int32_t posChild = 0, negChild = 0;
+        if (!cur.Expect("(") || !cur.NextFloat(a) || !cur.NextFloat(b) || !cur.NextFloat(c) ||
+            !cur.NextFloat(d) || !cur.Expect(")") || !cur.NextInt(posChild) || !cur.NextInt(negChild))
+        {
+            return false;
+        }
+        EditorBspNode &node = out.nodes[static_cast<size_t>(i)];
+        node.normal[0] = a;
+        node.normal[1] = b;
+        node.normal[2] = c;
+        node.distance = -d;
+
+        auto mapChild = [&](int32_t raw) -> int32_t
+        {
+            if (raw > 0)
+            {
+                return raw;
+            }
+            if (raw == 0)
+            {
+                return -1; // solid leaf 0 -> -( -1 + 1 ) == 0
+            }
+            const int32_t area = -1 - raw;
+            out.numAreas = std::max(out.numAreas, area + 1);
+            const int32_t leaf = area + 1;
+            return -(leaf + 1);
+        };
+        node.children[0] = mapChild(posChild);
+        node.children[1] = mapChild(negChild);
+    }
+    return cur.Expect("}");
+}
+
+bool ParseProcBuffer(const uint8_t *data, size_t size, ProcParsedData &out, std::string &error)
+{
+    TextCursor cur(reinterpret_cast<const char *>(data), size);
+    std::string_view header;
+    if (!cur.NextToken(header) || !StartsWithInsensitive(header, "mapProcFile"))
+    {
+        error = "Missing mapProcFile header";
+        return false;
+    }
+
+    std::string_view tok;
+    bool quoted = false;
+    while (cur.NextToken(tok, quoted))
+    {
+        if (quoted)
+        {
+            continue;
+        }
+        if (tok == "model")
+        {
+            ProcModel m;
+            if (!ParseProcModel(cur, m))
+            {
+                error = "Malformed model block in .proc";
+                return false;
+            }
+            if (m.areaIndex >= 0)
+            {
+                out.numAreas = std::max(out.numAreas, m.areaIndex + 1);
+            }
+            out.models.push_back(std::move(m));
+        }
+        else if (tok == "shadowModel")
+        {
+            cur.SkipBracedBlock();
+        }
+        else if (tok == "interAreaPortals")
+        {
+            if (!ParseProcPortals(cur, out))
+            {
+                error = "Malformed interAreaPortals block in .proc";
+                return false;
+            }
+        }
+        else if (tok == "nodes")
+        {
+            if (!ParseProcNodes(cur, out))
+            {
+                error = "Malformed nodes block in .proc";
+                return false;
+            }
+        }
+    }
+    return !out.models.empty();
+}
+
+struct MapEntity
+{
+    std::unordered_map<std::string, std::string> kv;
+
+    std::string Get(const char *key) const
+    {
+        auto it = kv.find(key);
+        return (it != kv.end()) ? it->second : std::string();
+    }
+
+    bool Has(const char *key) const { return kv.find(key) != kv.end(); }
+};
+
+void ParseVec3String(const std::string &s, float out[3], float def0 = 0.0f, float def1 = 0.0f,
+                     float def2 = 0.0f)
+{
+    out[0] = def0;
+    out[1] = def1;
+    out[2] = def2;
+    if (s.empty())
+    {
+        return;
+    }
+    std::sscanf(s.c_str(), "%f %f %f", &out[0], &out[1], &out[2]);
+}
+
+bool ParseDoom3RotationOrAngle(const MapEntity &ent, float outMat[3][3],
+                               bool preferLightRotation = false)
+{
+    // Doom 3 idMat3: rows are local X, Y, Z basis axes in world space.
+    outMat[0][0] = 1.0f; outMat[0][1] = 0.0f; outMat[0][2] = 0.0f;
+    outMat[1][0] = 0.0f; outMat[1][1] = 1.0f; outMat[1][2] = 0.0f;
+    outMat[2][0] = 0.0f; outMat[2][1] = 0.0f; outMat[2][2] = 1.0f;
+
+    std::string rotStr;
+    if (preferLightRotation)
+    {
+        rotStr = ent.Get("light_rotation");
+    }
+    if (rotStr.empty())
+    {
+        rotStr = ent.Get("rotation");
+    }
+    if (!rotStr.empty())
+    {
+        float m[9]{};
+        if (std::sscanf(rotStr.c_str(), "%f %f %f %f %f %f %f %f %f", &m[0], &m[1], &m[2], &m[3],
+                        &m[4], &m[5], &m[6], &m[7], &m[8]) == 9)
+        {
+            outMat[0][0] = m[0]; outMat[0][1] = m[1]; outMat[0][2] = m[2];
+            outMat[1][0] = m[3]; outMat[1][1] = m[4]; outMat[1][2] = m[5];
+            outMat[2][0] = m[6]; outMat[2][1] = m[7]; outMat[2][2] = m[8];
+            return true;
+        }
+    }
+
+    const std::string angleStr = ent.Get("angle");
+    if (!angleStr.empty())
+    {
+        const float deg = std::strtof(angleStr.c_str(), nullptr);
+        const float rad = deg * (3.14159265358979323846f / 180.0f);
+        const float c = std::cos(rad);
+        const float s = std::sin(rad);
+        outMat[0][0] = c;  outMat[0][1] = s;  outMat[0][2] = 0.0f;
+        outMat[1][0] = -s; outMat[1][1] = c;  outMat[1][2] = 0.0f;
+        outMat[2][0] = 0.0f; outMat[2][1] = 0.0f; outMat[2][2] = 1.0f;
+        return true;
+    }
+
+    const std::string anglesStr = ent.Get("angles");
+    if (!anglesStr.empty())
+    {
+        float pitch = 0.0f, yaw = 0.0f, roll = 0.0f;
+        if (std::sscanf(anglesStr.c_str(), "%f %f %f", &pitch, &yaw, &roll) >= 2)
+        {
+            constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+            const float sp = std::sin(pitch * kDegToRad);
+            const float cp = std::cos(pitch * kDegToRad);
+            const float sy = std::sin(yaw * kDegToRad);
+            const float cy = std::cos(yaw * kDegToRad);
+            const float sr = std::sin(roll * kDegToRad);
+            const float cr = std::cos(roll * kDegToRad);
+            outMat[0][0] = cp * cy;
+            outMat[0][1] = cp * sy;
+            outMat[0][2] = -sp;
+            outMat[1][0] = sr * sp * cy + cr * -sy;
+            outMat[1][1] = sr * sp * sy + cr * cy;
+            outMat[1][2] = sr * cp;
+            outMat[2][0] = cr * sp * cy + -sr * -sy;
+            outMat[2][1] = cr * sp * sy + -sr * cy;
+            outMat[2][2] = cr * cp;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string ReplaceProcOrBspWithMap(const std::string &path)
+{
+    const std::string lower = ToLowerAscii(path);
+    for (const char *ext : { ".proc", ".bsp" })
+    {
+        const size_t extLen = std::strlen(ext);
+        const size_t dot = lower.rfind(ext);
+        if (dot != std::string::npos && dot + extLen == lower.size())
+        {
+            std::string out = path;
+            out.replace(dot, extLen, ".map");
+            return out;
+        }
+    }
+    return {};
+}
+
+std::string DeriveCompanionMapPath(const std::string &sourceName)
+{
+    return ReplaceProcOrBspWithMap(NormalizeEditorAssetPath(sourceName));
+}
+
+bool LoadCompanionMapBytes(const std::string &sourceName, const EditorSceneLoadOptions &options,
+                           std::vector<uint8_t> &outBytes)
+{
+    outBytes.clear();
+    const std::string mapPath = DeriveCompanionMapPath(sourceName);
+    if (mapPath.empty())
+    {
+        return false;
+    }
+
+    if (options.assets && options.assets->ReadFile(mapPath, outBytes) && !outBytes.empty())
+    {
+        return true;
+    }
+
+    // Try maps/... suffix if sourceName was an absolute disk path inside a mod/base directory
+    const std::string lower = ToLowerAscii(mapPath);
+    const size_t mapsPos = lower.rfind("maps/");
+    if (options.assets && mapsPos != std::string::npos)
+    {
+        if (options.assets->ReadFile(mapPath.substr(mapsPos), outBytes) && !outBytes.empty())
+        {
+            return true;
+        }
+    }
+
+    const std::string diskPath = ReplaceProcOrBspWithMap(sourceName);
+    std::error_code ec;
+    if (!diskPath.empty() && std::filesystem::is_regular_file(diskPath, ec))
+    {
+        std::ifstream f(diskPath, std::ios::binary);
+        if (f)
+        {
+            f.seekg(0, std::ios::end);
+            const std::streamoff sz = f.tellg();
+            if (sz > 0)
+            {
+                outBytes.resize(static_cast<size_t>(sz));
+                f.seekg(0, std::ios::beg);
+                f.read(reinterpret_cast<char *>(outBytes.data()), sz);
+                return !outBytes.empty();
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<MapEntity> ParseCompanionMapEntities(const std::vector<uint8_t> &bytes)
+{
+    std::vector<MapEntity> entities;
+    if (bytes.empty())
+    {
+        return entities;
+    }
+
+    TextCursor cur(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    std::string_view tok;
+    bool quoted = false;
+    while (cur.NextToken(tok, quoted))
+    {
+        if (quoted || tok != "{")
+        {
+            continue;
+        }
+        MapEntity ent;
+        while (cur.NextToken(tok, quoted))
+        {
+            if (!quoted && tok == "}")
+            {
+                break;
+            }
+            if (!quoted && tok == "{")
+            {
+                // Primitive (brushDef3 / patchDef2 / patchDef3 / plain brush)
+                int depth = 1;
+                while (depth > 0 && cur.NextToken(tok, quoted))
+                {
+                    if (!quoted && tok == "{")
+                    {
+                        ++depth;
+                    }
+                    else if (!quoted && tok == "}")
+                    {
+                        --depth;
+                    }
+                }
+                continue;
+            }
+            if (quoted)
+            {
+                const std::string key = ToLowerAscii(std::string(tok));
+                std::string_view valTok;
+                bool valQuoted = false;
+                if (cur.NextToken(valTok, valQuoted))
+                {
+                    ent.kv[key] = std::string(valTok);
+                }
+            }
+        }
+        if (!ent.kv.empty())
+        {
+            entities.push_back(std::move(ent));
+        }
+    }
+    return entities;
+}
+
+void Cross3(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+float Dot3(const float a[3], const float b[3])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+void Normalize3(float v[3])
+{
+    const float lenSq = Dot3(v, v);
+    if (lenSq > 1e-12f && std::isfinite(lenSq))
+    {
+        const float inv = 1.0f / std::sqrt(lenSq);
+        v[0] *= inv;
+        v[1] *= inv;
+        v[2] *= inv;
+    }
+    else
+    {
+        v[0] = 0.0f;
+        v[1] = 0.0f;
+        v[2] = 1.0f;
+    }
+}
+
+uint32_t LeafToCluster(const EditorWorldClusters &wc, int32_t leaf)
+{
+    if (leaf <= 0 || static_cast<size_t>(leaf) >= wc.leafCluster.size())
+    {
+        return 0u;
+    }
+    return wc.leafCluster[static_cast<size_t>(leaf)];
+}
+
+uint32_t ResolvePointClusterFromScene(const EditorScene &scene, const float pos[3],
+                                      const float normal[3])
+{
+    if (scene.nodes.empty() || scene.worldClusters.numLeafs == 0u)
+    {
+        return 0u;
+    }
+    for (float ofs : { 0.01f, 1.0f, 8.0f })
+    {
+        const float probe[3] = {
+            pos[0] + ofs * normal[0],
+            pos[1] + ofs * normal[1],
+            pos[2] + ofs * normal[2],
+        };
+        const int32_t leaf = FindEditorSceneLeafAtPoint(scene, probe);
+        if (leaf > 0)
+        {
+            const uint32_t c = LeafToCluster(scene.worldClusters, leaf);
+            if (c != 0u)
+            {
+                return c;
+            }
+        }
+    }
+    const int32_t directLeaf = FindEditorSceneLeafAtPoint(scene, pos);
+    return LeafToCluster(scene.worldClusters, directLeaf);
+}
+
+struct SkyboxFaceFamily
+{
+    const char *suffixes[6];
+    bool isNativeCubeMap;
+};
+
+bool TryLoadSkyboxFamily(const EditorAssetSource *assets, const std::string &cubeMapBase,
+                         const SkyboxFaceFamily &family,
+                         std::array<std::vector<uint8_t>, 6> &outFaces, uint32_t outW[6],
+                         uint32_t outH[6], uint32_t &outTargetSize)
+{
+    outTargetSize = 0u;
+    for (int f = 0; f < 6; ++f)
+    {
+        auto &faceRgba = outFaces[static_cast<size_t>(f)];
+        faceRgba.clear();
+        outW[f] = 0u;
+        outH[f] = 0u;
+        std::string resolved;
+        const std::string candidate = cubeMapBase + family.suffixes[f];
+        if (!LoadD3ImageFromAssets(assets, candidate, faceRgba, outW[f], outH[f], resolved) ||
+            outW[f] == 0u || outH[f] == 0u ||
+            faceRgba.size() < static_cast<size_t>(outW[f]) * outH[f] * 4u)
+        {
+            return false;
+        }
+        outTargetSize = std::max(outTargetSize, std::max(outW[f], outH[f]));
+    }
+    return outTargetSize > 0u;
+}
+
+void TransformNativeCubeFaceToSkyboxSlot(int slot, std::vector<uint8_t> &rgba, uint32_t size)
+{
+    const size_t n = static_cast<size_t>(size);
+    if (n == 0u || rgba.size() < n * n * 4u)
+    {
+        return;
+    }
+    std::vector<uint8_t> dst(n * n * 4u);
+    for (size_t y = 0; y < n; ++y)
+    {
+        for (size_t x = 0; x < n; ++x)
+        {
+            size_t sx = x;
+            size_t sy = y;
+            switch (slot)
+            {
+            case 0: // +X (_px -> _forward): transpose
+            case 4: // +Z (_pz -> _up): transpose
+            case 5: // -Z (_nz -> _down): transpose
+                sx = y;
+                sy = x;
+                break;
+            case 1: // +Y (_py -> _left): vertical flip
+                sx = x;
+                sy = n - 1u - y;
+                break;
+            case 2: // -X (_nx -> _back): flipH + flipV + transpose
+                sx = n - 1u - y;
+                sy = n - 1u - x;
+                break;
+            case 3: // -Y (_ny -> _right): horizontal flip
+                sx = n - 1u - x;
+                sy = y;
+                break;
+            default:
+                break;
+            }
+            std::memcpy(&dst[(y * n + x) * 4u], &rgba[(sy * n + sx) * 4u], 4u);
+        }
+    }
+    rgba = std::move(dst);
+}
+
+void PopulateSkyboxFromMaterial(const EditorAssetSource *assets, const D3MaterialDef &matDef,
+                                EditorScene &scene)
+{
+    if (scene.generatedSkyboxSize > 0u || !assets)
+    {
+        return;
+    }
+    if (!matDef.skyCubeMap.empty() && scene.skyboxName.empty())
+    {
+        scene.skyboxName = matDef.skyCubeMap;
+    }
+    if (matDef.skyCubeMap.empty())
+    {
+        return;
+    }
+
+    // QuakeRaySDK maps generatedSkyboxFaces[0..5] (Quake [rt, bk, lf, ft, up, dn]) to
+    // world axes [+X, +Y, -X, -Y, +Z, -Z]. Try coherent 6-face suffix families in order:
+    //   1. Doom 3 CF_CAMERA (cameraCubeMap: _forward/_left/_back/_right/_up/_down)
+    //   2. Quake skybox (_rt/_bk/_lf/_ft/_up/_dn)
+    //   3. Doom 3 CF_NATIVE (cubeMap: _px/_py/_nx/_ny/_pz/_nz, inverted to CF_CAMERA space)
+    static constexpr SkyboxFaceFamily kFamilies[3] = {
+        { { "_forward", "_left", "_back", "_right", "_up", "_down" }, false },
+        { { "_rt", "_bk", "_lf", "_ft", "_up", "_dn" }, false },
+        { { "_px", "_py", "_nx", "_ny", "_pz", "_nz" }, true },
+    };
+
+    std::array<std::vector<uint8_t>, 6> rawFaces;
+    uint32_t faceW[6]{};
+    uint32_t faceH[6]{};
+    uint32_t targetSize = 0u;
+    bool loadedFamily = false;
+    bool isNativeCubeMap = false;
+
+    for (const SkyboxFaceFamily &family : kFamilies)
+    {
+        if (TryLoadSkyboxFamily(assets, matDef.skyCubeMap, family, rawFaces, faceW, faceH,
+                                targetSize))
+        {
+            loadedFamily = true;
+            isNativeCubeMap = family.isNativeCubeMap;
+            break;
+        }
+    }
+
+    if (!loadedFamily || targetSize == 0u)
+    {
+        return;
+    }
+
+    double sumR = 0.0;
+    double sumG = 0.0;
+    double sumB = 0.0;
+    uint64_t pxTotal = 0;
+    for (int f = 0; f < 6; ++f)
+    {
+        auto &dstFace = scene.generatedSkyboxFaces[static_cast<size_t>(f)];
+        if (faceW[f] != targetSize || faceH[f] != targetSize)
+        {
+            ResampleD3Rgba8(rawFaces[static_cast<size_t>(f)], static_cast<int>(faceW[f]),
+                            static_cast<int>(faceH[f]), static_cast<int>(targetSize),
+                            static_cast<int>(targetSize), dstFace);
+        }
+        else
+        {
+            dstFace = std::move(rawFaces[static_cast<size_t>(f)]);
+        }
+        if (isNativeCubeMap)
+        {
+            TransformNativeCubeFaceToSkyboxSlot(f, dstFace, targetSize);
+        }
+        const size_t pxCount = static_cast<size_t>(targetSize) * targetSize;
+        for (size_t i = 0; i < pxCount; ++i)
+        {
+            sumR += dstFace[i * 4 + 0];
+            sumG += dstFace[i * 4 + 1];
+            sumB += dstFace[i * 4 + 2];
+        }
+        pxTotal += pxCount;
+    }
+    scene.generatedSkyboxSize = targetSize;
+    if (pxTotal > 0u)
+    {
+        const double inv = 1.0 / (static_cast<double>(pxTotal) * 255.0);
+        scene.skyFlatColor[0] = static_cast<float>(sumR * inv);
+        scene.skyFlatColor[1] = static_cast<float>(sumG * inv);
+        scene.skyFlatColor[2] = static_cast<float>(sumB * inv);
+        scene.hasSkyFlatColor = true;
+    }
+}
+
+void AppendCheckedFaceToSurface(EditorSurface &dst, const QrVertex (&triVerts)[3],
+                                const float avgNormal[3], uint32_t cluster)
+{
+    EditorSurfaceFace face;
+    std::memcpy(face.normal, avgNormal, sizeof(float) * 3u);
+    face.cluster = cluster;
+    face.firstIndex = static_cast<uint32_t>(dst.indices.size());
+    face.indexCount = 3u;
+    face.positions.resize(3u);
+    face.texCoords.resize(3u);
+
+    const uint32_t surfBase = static_cast<uint32_t>(dst.vertices.size());
+    for (int k = 0; k < 3; ++k)
+    {
+        QrVertex v = triVerts[k];
+        v.cluster = cluster;
+        dst.vertices.push_back(v);
+        dst.indices.push_back(surfBase + static_cast<uint32_t>(k));
+
+        face.positions[static_cast<size_t>(k)] = {
+            v.position[0],
+            v.position[1],
+            v.position[2],
+        };
+        face.texCoords[static_cast<size_t>(k)] = {
+            v.texCoord[0],
+            v.texCoord[1],
+        };
+    }
+    dst.faces.push_back(std::move(face));
+}
+
+class SceneBuilder
+{
+public:
+    SceneBuilder(EditorScene &scene, const EditorAssetSource *assets,
+                 std::shared_ptr<const D3MaterialLibrary> matLib)
+        : m_scene(scene), m_assets(assets), m_matLib(std::move(matLib))
+    {
+    }
+
+    int32_t EnsureMaterialTexture(const D3MaterialDef &matDef)
+    {
+        const auto it = m_texIndexByMat.find(matDef.name);
+        if (it != m_texIndexByMat.end())
+        {
+            return it->second;
+        }
+
+        EditorTexture tex;
+        BuildD3EditorTexture(m_assets, matDef, tex);
+        const int32_t idx = static_cast<int32_t>(m_scene.textures.size());
+        m_scene.textures.push_back(std::move(tex));
+        m_texIndexByMat[matDef.name] = idx;
+        return idx;
+    }
+
+    D3MaterialDef ResolveMaterial(const std::string &rawName)
+    {
+        if (m_matLib)
+        {
+            return m_matLib->ResolveOrImplicit(rawName);
+        }
+        D3MaterialDef def;
+        def.name = NormalizeD3MaterialName(rawName);
+        def.diffuseMap = def.name;
+        return def;
+    }
+
+    void AppendTriangles(const std::string &materialName, const QrVertex *verts, size_t vertCount,
+                         const uint32_t *indices, size_t indexCount, const float offset[3],
+                         const float rot[3][3], bool hasTransform, bool reverseCwToCcw,
+                         int32_t knownAreaIndex)
+    {
+        if (vertCount == 0 || indexCount < 3)
+        {
+            return;
+        }
+        const D3MaterialDef matDef = ResolveMaterial(materialName);
+        if (matDef.IsHelperNoDraw() || matDef.IsFakeLightFlare() || matDef.spectrum != 0)
+        {
+            return;
+        }
+
+        EnsureMaterialTexture(matDef);
+
+        if (matDef.isSky)
+        {
+            PopulateSkyboxFromMaterial(m_assets, matDef, m_scene);
+            if (knownAreaIndex >= 0 && static_cast<size_t>(knownAreaIndex + 1) < m_areaHasSky.size())
+            {
+                m_areaHasSky[static_cast<size_t>(knownAreaIndex + 1)] = 1u;
+            }
+        }
+
+        float det = 1.0f;
+        if (hasTransform)
+        {
+            det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1]) -
+                  rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0]) +
+                  rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
+        }
+        const bool flipWindingForNegDet = (det < 0.0f);
+        const bool baseSwap = reverseCwToCcw ^ flipWindingForNegDet;
+
+        auto xformVert = [&](const QrVertex &src) -> QrVertex
+        {
+            QrVertex dst = src;
+            if (hasTransform)
+            {
+                dst.position[0] = rot[0][0] * src.position[0] + rot[1][0] * src.position[1] +
+                                  rot[2][0] * src.position[2] + offset[0];
+                dst.position[1] = rot[0][1] * src.position[0] + rot[1][1] * src.position[1] +
+                                  rot[2][1] * src.position[2] + offset[1];
+                dst.position[2] = rot[0][2] * src.position[0] + rot[1][2] * src.position[1] +
+                                  rot[2][2] * src.position[2] + offset[2];
+                dst.normal[0] = rot[0][0] * src.normal[0] + rot[1][0] * src.normal[1] +
+                                rot[2][0] * src.normal[2];
+                dst.normal[1] = rot[0][1] * src.normal[0] + rot[1][1] * src.normal[1] +
+                                rot[2][1] * src.normal[2];
+                dst.normal[2] = rot[0][2] * src.normal[0] + rot[1][2] * src.normal[1] +
+                                rot[2][2] * src.normal[2];
+                Normalize3(dst.normal);
+            }
+            if (!std::isfinite(dst.position[0]) || !std::isfinite(dst.position[1]) ||
+                !std::isfinite(dst.position[2]))
+            {
+                dst.position[0] = dst.position[1] = dst.position[2] = 0.0f;
+            }
+            return dst;
+        };
+
+        if (matDef.IsOverlayOnly())
+        {
+            EditorOverlaySurface &ov = AcquireOverlaySurface(matDef);
+            EditorSurface &proxy = AcquireSceneSurface(matDef, true);
+            const size_t copies = matDef.twoSided ? 2u : 1u;
+            for (size_t pass = 0; pass < copies; ++pass)
+            {
+                const bool negate = (pass == 1u);
+                const bool swapTri = baseSwap ^ negate;
+                for (size_t t = 0; t + 2 < indexCount; t += 3)
+                {
+                    const uint32_t rawIdx[3] = {
+                        indices[t + 0],
+                        indices[t + (swapTri ? 2 : 1)],
+                        indices[t + (swapTri ? 1 : 2)],
+                    };
+                    if (rawIdx[0] >= vertCount || rawIdx[1] >= vertCount || rawIdx[2] >= vertCount)
+                    {
+                        continue;
+                    }
+                    const uint32_t outBase = static_cast<uint32_t>(ov.vertices.size());
+                    QrVertex triVerts[3];
+                    float centroid[3] = { 0.0f, 0.0f, 0.0f };
+                    float avgNormal[3] = { 0.0f, 0.0f, 0.0f };
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        QrVertex v = xformVert(verts[rawIdx[k]]);
+                        if (negate)
+                        {
+                            v.normal[0] = -v.normal[0];
+                            v.normal[1] = -v.normal[1];
+                            v.normal[2] = -v.normal[2];
+                        }
+                        if (knownAreaIndex >= 0)
+                        {
+                            v.cluster = LeafToCluster(m_scene.worldClusters, knownAreaIndex + 1);
+                        }
+                        ov.vertices.push_back(v);
+                        ov.indices.push_back(outBase + static_cast<uint32_t>(k));
+
+                        triVerts[k] = v;
+                        centroid[0] += v.position[0] * (1.0f / 3.0f);
+                        centroid[1] += v.position[1] * (1.0f / 3.0f);
+                        centroid[2] += v.position[2] * (1.0f / 3.0f);
+                        avgNormal[0] += v.normal[0];
+                        avgNormal[1] += v.normal[1];
+                        avgNormal[2] += v.normal[2];
+                    }
+
+                    const float e1[3] = {
+                        triVerts[1].position[0] - triVerts[0].position[0],
+                        triVerts[1].position[1] - triVerts[0].position[1],
+                        triVerts[1].position[2] - triVerts[0].position[2],
+                    };
+                    const float e2[3] = {
+                        triVerts[2].position[0] - triVerts[0].position[0],
+                        triVerts[2].position[1] - triVerts[0].position[1],
+                        triVerts[2].position[2] - triVerts[0].position[2],
+                    };
+                    float geoN[3]{};
+                    Cross3(e1, e2, geoN);
+                    const bool validGeoN = (Dot3(geoN, geoN) >= 1e-8f);
+                    if (Dot3(avgNormal, avgNormal) < 1e-8f)
+                    {
+                        if (!validGeoN)
+                        {
+                            continue;
+                        }
+                        avgNormal[0] = geoN[0];
+                        avgNormal[1] = geoN[1];
+                        avgNormal[2] = geoN[2];
+                    }
+                    Normalize3(avgNormal);
+                    if (Dot3(geoN, avgNormal) < -1e-4f)
+                    {
+                        std::swap(triVerts[1], triVerts[2]);
+                    }
+
+                    // Offset only the editor pick proxy slightly outward along its normal so
+                    // coplanar decals win 3D viewport LMB picking before enabled == false.
+                    constexpr float kOverlayPickBiasUnits = 0.05f;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        triVerts[k].position[0] += avgNormal[0] * kOverlayPickBiasUnits;
+                        triVerts[k].position[1] += avgNormal[1] * kOverlayPickBiasUnits;
+                        triVerts[k].position[2] += avgNormal[2] * kOverlayPickBiasUnits;
+                    }
+
+                    const uint32_t cluster =
+                        (knownAreaIndex >= 0)
+                            ? LeafToCluster(m_scene.worldClusters, knownAreaIndex + 1)
+                            : ResolvePointClusterFromScene(m_scene, centroid, avgNormal);
+                    AppendCheckedFaceToSurface(proxy, triVerts, avgNormal, cluster);
+                }
+            }
+            return;
+        }
+
+        EditorSurface &surf = AcquireSceneSurface(matDef, false);
+        const size_t copies = matDef.twoSided ? 2u : 1u;
+
+        for (size_t pass = 0; pass < copies; ++pass)
+        {
+            const bool negate = (pass == 1u);
+            const bool swapTri = baseSwap ^ negate;
+            for (size_t t = 0; t + 2 < indexCount; t += 3)
+            {
+                const uint32_t rawIdx[3] = {
+                    indices[t + 0],
+                    indices[t + (swapTri ? 2 : 1)],
+                    indices[t + (swapTri ? 1 : 2)],
+                };
+                if (rawIdx[0] >= vertCount || rawIdx[1] >= vertCount || rawIdx[2] >= vertCount)
+                {
+                    continue;
+                }
+
+                QrVertex triVerts[3];
+                float centroid[3] = { 0.0f, 0.0f, 0.0f };
+                float avgNormal[3] = { 0.0f, 0.0f, 0.0f };
+                for (int k = 0; k < 3; ++k)
+                {
+                    triVerts[k] = xformVert(verts[rawIdx[k]]);
+                    if (negate)
+                    {
+                        triVerts[k].normal[0] = -triVerts[k].normal[0];
+                        triVerts[k].normal[1] = -triVerts[k].normal[1];
+                        triVerts[k].normal[2] = -triVerts[k].normal[2];
+                    }
+                    centroid[0] += triVerts[k].position[0] * (1.0f / 3.0f);
+                    centroid[1] += triVerts[k].position[1] * (1.0f / 3.0f);
+                    centroid[2] += triVerts[k].position[2] * (1.0f / 3.0f);
+                    avgNormal[0] += triVerts[k].normal[0];
+                    avgNormal[1] += triVerts[k].normal[1];
+                    avgNormal[2] += triVerts[k].normal[2];
+                }
+                Normalize3(avgNormal);
+
+                if (matDef.IsLitDiffuseCutoutDecal())
+                {
+                    constexpr float kCutoutDecalBiasUnits = 0.04f;
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        triVerts[k].position[0] += avgNormal[0] * kCutoutDecalBiasUnits;
+                        triVerts[k].position[1] += avgNormal[1] * kCutoutDecalBiasUnits;
+                        triVerts[k].position[2] += avgNormal[2] * kCutoutDecalBiasUnits;
+                    }
+                }
+
+                // Ensure CCW geometric winding matches vertex normals
+                const float e1[3] = {
+                    triVerts[1].position[0] - triVerts[0].position[0],
+                    triVerts[1].position[1] - triVerts[0].position[1],
+                    triVerts[1].position[2] - triVerts[0].position[2],
+                };
+                const float e2[3] = {
+                    triVerts[2].position[0] - triVerts[0].position[0],
+                    triVerts[2].position[1] - triVerts[0].position[1],
+                    triVerts[2].position[2] - triVerts[0].position[2],
+                };
+                float geoN[3]{};
+                Cross3(e1, e2, geoN);
+                if (Dot3(geoN, avgNormal) < -1e-4f)
+                {
+                    std::swap(triVerts[1], triVerts[2]);
+                }
+
+                const uint32_t cluster =
+                    (knownAreaIndex >= 0)
+                        ? LeafToCluster(m_scene.worldClusters, knownAreaIndex + 1)
+                        : ResolvePointClusterFromScene(m_scene, centroid, avgNormal);
+
+                AppendCheckedFaceToSurface(surf, triVerts, avgNormal, cluster);
+
+                const uint32_t sceneBase = static_cast<uint32_t>(m_scene.vertices.size());
+                for (int k = 0; k < 3; ++k)
+                {
+                    triVerts[k].cluster = cluster;
+                    m_scene.vertices.push_back(triVerts[k]);
+                    m_scene.indices.push_back(sceneBase + static_cast<uint32_t>(k));
+                    ExpandSceneBounds(triVerts[k].position);
+                }
+            }
+        }
+    }
+
+    void AllocateSkyFlags(size_t clusterCount) { m_areaHasSky.assign(clusterCount, 0u); }
+    const std::vector<uint8_t> &SkyClusters() const { return m_areaHasSky; }
+
+private:
+    static EditorSurfaceKind ClassifySurfaceKind(const D3MaterialDef &matDef)
+    {
+        if (matDef.isSky)
+        {
+            return EditorSurfaceKind::Sky;
+        }
+        if (matDef.isWater)
+        {
+            return EditorSurfaceKind::Water;
+        }
+        if (matDef.hasAlphaTest || matDef.IsLitDiffuseCutoutDecal())
+        {
+            return EditorSurfaceKind::Fence;
+        }
+        return EditorSurfaceKind::Opaque;
+    }
+
+    EditorSurface &AcquireSceneSurface(const D3MaterialDef &matDef, bool isOverlayProxy)
+    {
+        const auto it = m_surfIndexByMat.find(matDef.name);
+        if (it != m_surfIndexByMat.end())
+        {
+            return m_scene.surfaces[it->second];
+        }
+        EditorSurface surf;
+        surf.textureName = matDef.name;
+        surf.texture = EnsureMaterialTexture(matDef);
+        surf.kind = ClassifySurfaceKind(matDef);
+        surf.hasAuthoredNormals = true;
+        surf.isCutoutUnderlay = !isOverlayProxy && matDef.hasAlphaTest;
+        surf.isOverlayOnly = isOverlayProxy;
+        const size_t idx = m_scene.surfaces.size();
+        m_scene.surfaces.push_back(std::move(surf));
+        m_surfIndexByMat[matDef.name] = idx;
+        return m_scene.surfaces[idx];
+    }
+
+    EditorOverlaySurface &AcquireOverlaySurface(const D3MaterialDef &matDef)
+    {
+        const auto it = m_overlayIndexByMat.find(matDef.name);
+        if (it != m_overlayIndexByMat.end())
+        {
+            return m_scene.overlaySurfaces[it->second];
+        }
+        const EditorTexture *cachedTex = nullptr;
+        const auto texIt = m_texIndexByMat.find(matDef.name);
+        if (texIt != m_texIndexByMat.end() && texIt->second >= 0 &&
+            static_cast<size_t>(texIt->second) < m_scene.textures.size())
+        {
+            cachedTex = &m_scene.textures[static_cast<size_t>(texIt->second)];
+        }
+        EditorOverlaySurface ov;
+        ov.shaderName = matDef.name;
+        ov.twoSided = matDef.twoSided;
+        if (cachedTex != nullptr && !cachedTex->shaderStages.empty())
+        {
+            ov.stages = cachedTex->shaderStages;
+        }
+        else
+        {
+            ov.stages.push_back(BuildD3OverlayStage(m_assets, matDef, cachedTex));
+        }
+        ov.baseStageIndex = 0u;
+        ov.firstOverlayStage = 0u;
+        ov.endOverlayStage = ov.stages.size();
+        const size_t idx = m_scene.overlaySurfaces.size();
+        m_scene.overlaySurfaces.push_back(std::move(ov));
+        m_overlayIndexByMat[matDef.name] = idx;
+        return m_scene.overlaySurfaces[idx];
+    }
+
+    void ExpandSceneBounds(const float p[3])
+    {
+        if (!m_scene.hasBounds)
+        {
+            m_scene.hasBounds = true;
+            std::memcpy(m_scene.boundsMin, p, sizeof(float) * 3);
+            std::memcpy(m_scene.boundsMax, p, sizeof(float) * 3);
+            return;
+        }
+        for (int a = 0; a < 3; ++a)
+        {
+            m_scene.boundsMin[a] = std::min(m_scene.boundsMin[a], p[a]);
+            m_scene.boundsMax[a] = std::max(m_scene.boundsMax[a], p[a]);
+        }
+    }
+
+    EditorScene &m_scene;
+    const EditorAssetSource *m_assets = nullptr;
+    std::shared_ptr<const D3MaterialLibrary> m_matLib;
+    std::unordered_map<std::string, int32_t> m_texIndexByMat;
+    std::unordered_map<std::string, size_t> m_surfIndexByMat;
+    std::unordered_map<std::string, size_t> m_overlayIndexByMat;
+    std::vector<uint8_t> m_areaHasSky;
+};
+
+void BuildWorldClustersFromProc(const ProcParsedData &proc, EditorScene &scene)
+{
+    int32_t totalAreas = proc.numAreas;
+    if (!proc.nodes.empty() && totalAreas == 0)
+    {
+        totalAreas = 1;
+    }
+    if (totalAreas <= 0)
+    {
+        return;
+    }
+
+    const uint32_t rawLeafCount = static_cast<uint32_t>(totalAreas + 1);
+    const uint32_t cappedClusterCount =
+        std::min<uint32_t>(kMaxWorldClusters, rawLeafCount + 1u);
+
+    EditorWorldClusters &wc = scene.worldClusters;
+    wc.numLeafs = rawLeafCount;
+    wc.mins.assign(cappedClusterCount, QrFloat3D{ { 1e30f, 1e30f, 1e30f } });
+    wc.maxs.assign(cappedClusterCount, QrFloat3D{ { -1e30f, -1e30f, -1e30f } });
+    wc.flags.assign(cappedClusterCount, 0u);
+    wc.contents.assign(rawLeafCount, -1); // CONTENTS_EMPTY
+    wc.leafCluster.resize(rawLeafCount);
+    wc.skyVis.assign(cappedClusterCount, 0u);
+
+    wc.contents[0] = -2; // CONTENTS_SOLID
+    wc.leafCluster[0] = 0u;
+    wc.flags[0] = QR_WORLD_CLUSTER_SOLID_BIT;
+    wc.flags[cappedClusterCount - 1u] = QR_WORLD_CLUSTER_SOLID_BIT;
+
+    const uint32_t usableNonSolidMax = cappedClusterCount - 2u;
+    for (uint32_t leaf = 1u; leaf < rawLeafCount; ++leaf)
+    {
+        if (leaf <= usableNonSolidMax)
+        {
+            wc.leafCluster[leaf] = leaf;
+        }
+        else
+        {
+            wc.leafCluster[leaf] = 1u + ((leaf - 1u) % std::max(1u, usableNonSolidMax));
+        }
+    }
+
+    float allMin[3] = { 1e30f, 1e30f, 1e30f };
+    float allMax[3] = { -1e30f, -1e30f, -1e30f };
+    bool anyAreaVert = false;
+    std::vector<bool> clusterHasVert(cappedClusterCount, false);
+
+    for (const ProcModel &m : proc.models)
+    {
+        if (m.areaIndex < 0)
+        {
+            continue;
+        }
+        const uint32_t cluster = LeafToCluster(wc, m.areaIndex + 1);
+        for (const ProcSurface &surf : m.surfaces)
+        {
+            for (const ProcVertex &pv : surf.verts)
+            {
+                anyAreaVert = true;
+                clusterHasVert[cluster] = true;
+                for (int a = 0; a < 3; ++a)
+                {
+                    allMin[a] = std::min(allMin[a], pv.pos[a]);
+                    allMax[a] = std::max(allMax[a], pv.pos[a]);
+                    wc.mins[cluster].data[a] = std::min(wc.mins[cluster].data[a], pv.pos[a]);
+                    wc.maxs[cluster].data[a] = std::max(wc.maxs[cluster].data[a], pv.pos[a]);
+                }
+            }
+        }
+    }
+
+    if (!anyAreaVert)
+    {
+        allMin[0] = allMin[1] = allMin[2] = -64.0f;
+        allMax[0] = allMax[1] = allMax[2] = 64.0f;
+    }
+
+    for (uint32_t c = 0; c < cappedClusterCount; ++c)
+    {
+        if (!clusterHasVert[c] || c == 0u || c == cappedClusterCount - 1u)
+        {
+            std::memcpy(wc.mins[c].data, allMin, sizeof(allMin));
+            std::memcpy(wc.maxs[c].data, allMax, sizeof(allMax));
+        }
+    }
+}
+
+void FinalizeSkyClusterVisibility(const ProcParsedData &proc, const std::vector<uint8_t> &areaSkyFlags,
+                                  EditorWorldClusters &wc)
+{
+    if (wc.skyVis.empty())
+    {
+        return;
+    }
+    for (size_t i = 1; i < areaSkyFlags.size() && i < wc.leafCluster.size(); ++i)
+    {
+        if (areaSkyFlags[i])
+        {
+            const uint32_t c = wc.leafCluster[i];
+            wc.skyVis[c] = 1u;
+            const size_t areaIdx = i - 1u;
+            if (areaIdx < proc.areaAdjacency.size())
+            {
+                for (int32_t adjArea : proc.areaAdjacency[areaIdx])
+                {
+                    if (adjArea >= 0 && static_cast<size_t>(adjArea + 1) < wc.leafCluster.size())
+                    {
+                        wc.skyVis[wc.leafCluster[static_cast<size_t>(adjArea + 1)]] = 1u;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ResolveDoom3LightTransform(const MapEntity &ent, float outBasePos[3], float outRot[3][3],
+                                bool &outHasRot, float outOffset[3], bool &outHasOffset)
+{
+    const std::string originStr =
+        (ent.Has("light_origin") && !ent.Get("light_origin").empty()) ? ent.Get("light_origin")
+                                                                     : ent.Get("origin");
+    ParseVec3String(originStr, outBasePos, 0.0f, 0.0f, 0.0f);
+    outHasRot = ParseDoom3RotationOrAngle(ent, outRot, true);
+
+    outOffset[0] = outOffset[1] = outOffset[2] = 0.0f;
+    outHasOffset = false;
+    const std::string centerStr = ent.Get("light_center");
+    if (!centerStr.empty())
+    {
+        float localCenter[3]{};
+        ParseVec3String(centerStr, localCenter, 0.0f, 0.0f, 0.0f);
+        if (outHasRot)
+        {
+            for (int j = 0; j < 3; ++j)
+            {
+                outOffset[j] = outRot[0][j] * localCenter[0] + outRot[1][j] * localCenter[1] +
+                               outRot[2][j] * localCenter[2];
+            }
+        }
+        else
+        {
+            std::memcpy(outOffset, localCenter, sizeof(localCenter));
+        }
+        if (Dot3(outOffset, outOffset) > 1e-4f)
+        {
+            outHasOffset = true;
+        }
+    }
+}
+
+void AppendLightFromEntity(const MapEntity &ent, const EditorScene &scene,
+                           const std::shared_ptr<const D3MaterialLibrary> &matLib,
+                           std::vector<EditorLight> &outLights)
+{
+    if (ent.Get("start_off") == "1" || ent.Get("cinematic") == "1" || ent.Get("parallel") == "1")
+    {
+        return;
+    }
+
+    const std::string texNorm = NormalizeD3MaterialName(ent.Get("texture"));
+    const D3MaterialDef *matDef = (matLib && !texNorm.empty()) ? matLib->Find(texNorm) : nullptr;
+    if (texNorm.rfind("fogs/", 0) == 0 ||
+        (matDef && (matDef->isFogLight || matDef->isBlendLight || matDef->spectrum != 0)))
+    {
+        return;
+    }
+
+    const bool isAmbient =
+        (matDef && matDef->isAmbientLight) || texNorm.find("ambient") != std::string::npos;
+    const float ambientFactor = isAmbient ? 0.28f : 1.0f;
+
+    float tint[3] = { 1.0f, 1.0f, 1.0f };
+    if (ent.Has("_color"))
+    {
+        ParseVec3String(ent.Get("_color"), tint, 1.0f, 1.0f, 1.0f);
+    }
+    const float maxCh = std::max({ tint[0], tint[1], tint[2], 0.0f });
+    if (maxCh < 1e-4f)
+    {
+        return;
+    }
+    const float normTint[3] = {
+        std::max(0.0f, tint[0]) / maxCh,
+        std::max(0.0f, tint[1]) / maxCh,
+        std::max(0.0f, tint[2]) / maxCh,
+    };
+
+    const bool hasTarget = ent.Has("light_target") && !ent.Get("light_target").empty();
+    const bool hasRight = ent.Has("light_right") && !ent.Get("light_right").empty();
+    const bool hasUp = ent.Has("light_up") && !ent.Get("light_up").empty();
+    if ((hasTarget || hasRight || hasUp) != (hasTarget && hasRight && hasUp))
+    {
+        return;
+    }
+
+    EditorLight light;
+    light.className = "light";
+
+    float rot[3][3]{};
+    bool hasRot = false;
+    float centerOffset[3]{};
+    bool hasCenterOffset = false;
+    ResolveDoom3LightTransform(ent, light.position, rot, hasRot, centerOffset, hasCenterOffset);
+    SetEditorLightTint(light, normTint);
+
+    if (hasTarget && hasRight && hasUp)
+    {
+        float tgt[3]{};
+        float rightVec[3]{};
+        float upVec[3]{};
+        ParseVec3String(ent.Get("light_target"), tgt);
+        ParseVec3String(ent.Get("light_right"), rightVec);
+        ParseVec3String(ent.Get("light_up"), upVec);
+
+        float dir[3] = { tgt[0], tgt[1], tgt[2] };
+        if (hasRot)
+        {
+            for (int j = 0; j < 3; ++j)
+            {
+                dir[j] = rot[0][j] * tgt[0] + rot[1][j] * tgt[1] + rot[2][j] * tgt[2];
+            }
+        }
+        const float targetLen = std::sqrt(Dot3(dir, dir));
+        if (targetLen > 1e-6f && std::isfinite(targetLen))
+        {
+            const float inv = 1.0f / targetLen;
+            dir[0] *= inv;
+            dir[1] *= inv;
+            dir[2] *= inv;
+        }
+        else
+        {
+            dir[0] = 1.0f;
+            dir[1] = 0.0f;
+            dir[2] = 0.0f;
+        }
+
+        const float rightLen = std::sqrt(Dot3(rightVec, rightVec));
+        const float upLen = std::sqrt(Dot3(upVec, upVec));
+        const float coneExtent = std::max(rightLen, upLen);
+        constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+        const float outerDeg = std::clamp(
+            std::atan2(std::max(1.0f, coneExtent), std::max(1.0f, targetLen)) * kRadToDeg,
+            5.0f, 83.0f);
+        const float innerDeg = outerDeg * 0.65f;
+        const float reachM = std::max(64.0f, targetLen) / kEditorUnitsPerMeter;
+
+        light.spot = true;
+        std::memcpy(light.direction, dir, sizeof(dir));
+        light.angleInner = innerDeg;
+        light.angleOuter = outerDeg;
+        ClampEditorLightCone(light);
+        light.radius = std::clamp(targetLen * 0.015f, 1.2f, 5.6f);
+        SetEditorLightIntensity(light, 6.0f * reachM * reachM * maxCh * ambientFactor);
+    }
+    else
+    {
+        std::memcpy(light.offset, centerOffset, sizeof(centerOffset));
+        light.hasOffset = hasCenterOffset;
+
+        float lightRadiusVec[3]{};
+        const std::string radiusStr = ent.Get("light_radius");
+        if (!radiusStr.empty())
+        {
+            ParseVec3String(radiusStr, lightRadiusVec, 300.0f, 300.0f, 300.0f);
+        }
+        else
+        {
+            const float r = ent.Has("light") ? std::strtof(ent.Get("light").c_str(), nullptr) : 300.0f;
+            lightRadiusVec[0] = lightRadiusVec[1] = lightRadiusVec[2] = (r > 0.0f ? r : 300.0f);
+        }
+        const float avgRadius = std::max(
+            16.0f, (std::fabs(lightRadiusVec[0]) + std::fabs(lightRadiusVec[1]) +
+                    std::fabs(lightRadiusVec[2])) /
+                       3.0f);
+        const float avgRMeters = avgRadius / kEditorUnitsPerMeter;
+        light.radius = std::clamp(avgRadius * 0.03f, 1.6f, 7.2f);
+        SetEditorLightIntensity(light, 5.0f * avgRMeters * avgRMeters * maxCh * ambientFactor);
+    }
+
+    const float effPos[3] = {
+        light.position[0] + (light.hasOffset ? light.offset[0] : 0.0f),
+        light.position[1] + (light.hasOffset ? light.offset[1] : 0.0f),
+        light.position[2] + (light.hasOffset ? light.offset[2] : 0.0f),
+    };
+    light.cluster = ResolveEditorLightCluster(scene, effPos);
+    outLights.push_back(light);
+}
+
+void AppendLightsFromEntities(const std::vector<MapEntity> &entities, const EditorScene &scene,
+                              const std::shared_ptr<const D3MaterialLibrary> &matLib,
+                              std::vector<EditorLight> &outLights)
+{
+    for (const MapEntity &ent : entities)
+    {
+        if (ToLowerAscii(ent.Get("classname")) == "light")
+        {
+            AppendLightFromEntity(ent, scene, matLib, outLights);
+        }
+    }
+}
+
+void PopulateProcGeometryFromVerts(const ProcSurface &surf, std::vector<QrVertex> &outVerts)
+{
+    outVerts.resize(surf.verts.size());
+    for (size_t i = 0; i < surf.verts.size(); ++i)
+    {
+        const ProcVertex &pv = surf.verts[i];
+        QrVertex &v = outVerts[i];
+        v = QrVertex{};
+        v.position[0] = pv.pos[0];
+        v.position[1] = pv.pos[1];
+        v.position[2] = pv.pos[2];
+        v.normal[0] = pv.normal[0];
+        v.normal[1] = pv.normal[1];
+        v.normal[2] = pv.normal[2];
+        v.texCoord[0] = pv.uv[0];
+        v.texCoord[1] = pv.uv[1];
+        v.packedColor = 0xFFFFFFFFu;
+    }
+}
+
+void ScanScriptEntityTokens(const std::vector<uint8_t> &bytes,
+                            std::unordered_set<std::string> &outNames)
+{
+    const size_t n = bytes.size();
+    for (size_t i = 0; i + 1 < n; ++i)
+    {
+        if (bytes[i] != '$')
+        {
+            continue;
+        }
+        size_t j = i + 1;
+        while (j < n)
+        {
+            const unsigned char ch = bytes[j];
+            if (std::isalnum(ch) || ch == '_')
+            {
+                ++j;
+            }
+            else
+            {
+                break;
+            }
+        }
+        if (j > i + 1)
+        {
+            std::string ident(reinterpret_cast<const char *>(bytes.data() + i + 1), j - (i + 1));
+            std::string lower = ToLowerAscii(std::move(ident));
+            if (lower != "null" && lower != "player1")
+            {
+                outNames.insert(std::move(lower));
+            }
+        }
+        i = j;
+    }
+}
+
+bool IsTargetLinkKey(const std::string &key)
+{
+    if (key == "bind" || key == "killtarget" || key == "target")
+    {
+        return true;
+    }
+    if (key.rfind("target", 0) == 0 && key.size() > 6)
+    {
+        for (size_t i = 6; i < key.size(); ++i)
+        {
+            if (!std::isdigit(static_cast<unsigned char>(key[i])))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+std::unordered_set<std::string> CollectTargetedEntityNames(const std::vector<MapEntity> &entities)
+{
+    std::unordered_set<std::string> out;
+    for (const MapEntity &ent : entities)
+    {
+        for (const auto &kv : ent.kv)
+        {
+            if (!kv.second.empty() && IsTargetLinkKey(kv.first))
+            {
+                out.insert(ToLowerAscii(kv.second));
+            }
+        }
+    }
+    return out;
+}
+
+std::string ReplaceProcOrBspWithScript(const std::string &path)
+{
+    const std::string lower = ToLowerAscii(path);
+    for (const char *ext : { ".proc", ".bsp" })
+    {
+        const size_t extLen = std::strlen(ext);
+        const size_t dot = lower.rfind(ext);
+        if (dot != std::string::npos && dot + extLen == lower.size())
+        {
+            std::string out = path;
+            out.replace(dot, extLen, ".script");
+            return out;
+        }
+    }
+    return {};
+}
+
+std::unordered_set<std::string> CollectScriptReferencedEntityNames(
+    const std::string &sourceName, const EditorSceneLoadOptions &options)
+{
+    std::unordered_set<std::string> out;
+    std::vector<uint8_t> bytes;
+    const std::string companion = NormalizeEditorAssetPath(ReplaceProcOrBspWithScript(sourceName));
+    if (!companion.empty() && options.assets && options.assets->ReadFile(companion, bytes))
+    {
+        ScanScriptEntityTokens(bytes, out);
+    }
+    else
+    {
+        const std::string diskScript = ReplaceProcOrBspWithScript(sourceName);
+        std::error_code ec;
+        if (!diskScript.empty() && std::filesystem::is_regular_file(diskScript, ec))
+        {
+            std::ifstream f(diskScript, std::ios::binary | std::ios::ate);
+            if (f)
+            {
+                const std::streamoff sz = f.tellg();
+                if (sz > 0)
+                {
+                    bytes.resize(static_cast<size_t>(sz));
+                    f.seekg(0, std::ios::beg);
+                    if (f.read(reinterpret_cast<char *>(bytes.data()), sz))
+                    {
+                        ScanScriptEntityTokens(bytes, out);
+                    }
+                }
+            }
+        }
+    }
+
+    if (options.assets)
+    {
+        std::vector<EditorAssetCatalogEntry> scriptFiles;
+        options.assets->ListFilesWithPrefixAndExtension("script/", ".script", scriptFiles);
+        for (const EditorAssetCatalogEntry &entry : scriptFiles)
+        {
+            if (options.assets->ReadFile(entry.path, bytes) && !bytes.empty())
+            {
+                ScanScriptEntityTokens(bytes, out);
+            }
+        }
+    }
+    return out;
+}
+
+bool HasEntityShaderParmKey(const MapEntity &ent)
+{
+    for (const auto &kv : ent.kv)
+    {
+        if (kv.first.rfind("shaderparm", 0) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsImmutableD3FuncStatic(const MapEntity &ent,
+                             const std::unordered_set<std::string> &targetedNames,
+                             const std::unordered_set<std::string> &scriptNames)
+{
+    if (ToLowerAscii(ent.Get("classname")) != "func_static")
+    {
+        return false;
+    }
+    if (ent.Get("model").empty() || ent.Get("inline") == "1" ||
+        ent.Get("hide") == "1" || ent.Get("start_off") == "1")
+    {
+        return false;
+    }
+    if (!ent.Get("bind").empty() || !ent.Get("skin").empty() ||
+        !ent.Get("referenceshader").empty() || !ent.Get("gui").empty() ||
+        !ent.Get("gui2").empty() || !ent.Get("gui3").empty() ||
+        HasEntityShaderParmKey(ent))
+    {
+        return false;
+    }
+    if (ent.Has("_color"))
+    {
+        float tint[3] = { 1.0f, 1.0f, 1.0f };
+        ParseVec3String(ent.Get("_color"), tint, 1.0f, 1.0f, 1.0f);
+        if (std::max({ tint[0], tint[1], tint[2] }) < 0.02f)
+        {
+            return false;
+        }
+    }
+    const std::string nm = ToLowerAscii(ent.Get("name"));
+    if (!nm.empty() && (targetedNames.count(nm) != 0 || scriptNames.count(nm) != 0))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool ShouldBakeMapEntity(const MapEntity &ent, bool includeAllInlineSubmodels,
+                       const std::unordered_set<std::string> &targetedNames,
+                       const std::unordered_set<std::string> &scriptNames)
+{
+    if (!includeAllInlineSubmodels)
+    {
+        return IsImmutableD3FuncStatic(ent, targetedNames, scriptNames);
+    }
+    const std::string cls = ToLowerAscii(ent.Get("classname"));
+    if (cls == "worldspawn" || cls == "light" ||
+        StartsWithInsensitive(cls, "trigger_") || StartsWithInsensitive(cls, "info_"))
+    {
+        return false;
+    }
+    if (ent.Get("hide") == "1" || ent.Get("start_off") == "1" || ent.Get("model").empty())
+    {
+        return false;
+    }
+    return true;
+}
+
+const D3ParsedModel &GetCachedExternalD3Model(
+    const EditorAssetSource *assets, const std::string &normModel,
+    std::unordered_map<std::string, D3ParsedModel> &cachedModels)
+{
+    auto cacheIt = cachedModels.find(normModel);
+    if (cacheIt != cachedModels.end())
+    {
+        return cacheIt->second;
+    }
+    D3ParsedModel parsed;
+    std::string modelErr;
+    if (assets)
+    {
+        LoadD3ModelFromAssets(assets, normModel, parsed, modelErr);
+    }
+    return cachedModels.emplace(normModel, std::move(parsed)).first->second;
+}
+
+void BakeStaticMapEntities(
+    const std::vector<MapEntity> &entities,
+    const std::unordered_map<std::string, const ProcModel *> &namedSubmodels,
+    const EditorSceneLoadOptions &options, const std::string &sourceName,
+    bool includeAllInline, SceneBuilder *builder,
+    std::vector<D3BakedStaticEntity> *outBaked)
+{
+    std::unordered_set<std::string> targetedNames;
+    std::unordered_set<std::string> scriptNames;
+    if (!includeAllInline)
+    {
+        targetedNames = CollectTargetedEntityNames(entities);
+        scriptNames = CollectScriptReferencedEntityNames(sourceName, options);
+    }
+
+    std::unordered_map<std::string, D3ParsedModel> cachedModels;
+    std::vector<QrVertex> scratchVerts;
+    for (const MapEntity &ent : entities)
+    {
+        if (!ShouldBakeMapEntity(ent, includeAllInline, targetedNames, scriptNames))
+        {
+            continue;
+        }
+
+        const std::string modelKey = ent.Get("model");
+        float origin[3]{};
+        ParseVec3String(ent.Get("origin"), origin);
+        float rot[3][3]{};
+        ParseDoom3RotationOrAngle(ent, rot);
+
+        const auto subIt = namedSubmodels.find(ToLowerAscii(modelKey));
+        if (subIt != namedSubmodels.end())
+        {
+            if (builder)
+            {
+                for (const ProcSurface &surf : subIt->second->surfaces)
+                {
+                    PopulateProcGeometryFromVerts(surf, scratchVerts);
+                    builder->AppendTriangles(surf.materialName, scratchVerts.data(),
+                                             scratchVerts.size(), surf.indices.data(),
+                                             surf.indices.size(), origin, rot, true, true, -1);
+                }
+            }
+            if (outBaked && !subIt->second->surfaces.empty())
+            {
+                D3BakedStaticEntity baked;
+                baked.normalizedModel = NormalizeEditorAssetPath(modelKey);
+                std::memcpy(baked.origin, origin, sizeof(origin));
+                std::memcpy(baked.rot, rot, sizeof(rot));
+                outBaked->push_back(std::move(baked));
+            }
+            continue;
+        }
+
+        // External .lwo / .ase static prop (skip if "inline" == "1" because dmap merged it into _area*)
+        if (ent.Get("inline") == "1" || !options.assets)
+        {
+            continue;
+        }
+        const std::string normModel = NormalizeEditorAssetPath(modelKey);
+        if (!EndsWithInsensitive(normModel, ".lwo") && !EndsWithInsensitive(normModel, ".ase"))
+        {
+            continue;
+        }
+
+        const D3ParsedModel &placedModel =
+            GetCachedExternalD3Model(options.assets, normModel, cachedModels);
+        if (builder)
+        {
+            for (const D3ParsedModelSection &sec : placedModel.sections)
+            {
+                builder->AppendTriangles(sec.materialName, sec.vertices.data(), sec.vertices.size(),
+                                         sec.indices.data(), sec.indices.size(), origin, rot, true,
+                                         false, -1);
+            }
+        }
+        if (outBaked && !placedModel.sections.empty())
+        {
+            D3BakedStaticEntity baked;
+            baked.normalizedModel = normModel;
+            std::memcpy(baked.origin, origin, sizeof(origin));
+            std::memcpy(baked.rot, rot, sizeof(rot));
+            outBaked->push_back(std::move(baked));
+        }
+    }
+}
+
+} // namespace
+
+bool IsDoom3ProcMemory(const std::vector<uint8_t> &bytes)
+{
+    if (bytes.size() < 11)
+    {
+        return false;
+    }
+    size_t i = 0;
+    while (i < bytes.size() && std::isspace(static_cast<unsigned char>(bytes[i])))
+    {
+        ++i;
+    }
+    if (bytes.size() - i < 11)
+    {
+        return false;
+    }
+    const std::string_view prefix(reinterpret_cast<const char *>(bytes.data() + i),
+                                  std::min<size_t>(bytes.size() - i, 16));
+    return StartsWithInsensitive(prefix, "mapProcFile");
+}
+
+bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
+                           EditorScene &scene, std::string &error,
+                           const EditorSceneLoadOptions &options)
+{
+    scene = EditorScene{};
+    scene.usesExternalLightingModel = true;
+
+    if (!IsDoom3ProcMemory(bytes))
+    {
+        error = "Not a Doom 3 .proc file";
+        return false;
+    }
+
+    ProcParsedData proc;
+    if (!ParseProcBuffer(bytes.data(), bytes.size(), proc, error))
+    {
+        return false;
+    }
+
+    scene.nodes = proc.nodes;
+    BuildWorldClustersFromProc(proc, scene);
+
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(options.assets);
+    SceneBuilder builder(scene, options.assets, matLib);
+    builder.AllocateSkyFlags(scene.worldClusters.leafCluster.size());
+
+    std::unordered_map<std::string, const ProcModel *> namedSubmodels;
+    for (const ProcModel &m : proc.models)
+    {
+        if (m.areaIndex < 0)
+        {
+            namedSubmodels[ToLowerAscii(m.name)] = &m;
+        }
+    }
+
+    const float identOrigin[3] = { 0.0f, 0.0f, 0.0f };
+    const float identRot[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+
+    // 1. Append static _area* world geometry
+    std::vector<QrVertex> scratchVerts;
+    for (const ProcModel &m : proc.models)
+    {
+        if (m.areaIndex < 0)
+        {
+            continue;
+        }
+        for (const ProcSurface &surf : m.surfaces)
+        {
+            PopulateProcGeometryFromVerts(surf, scratchVerts);
+            builder.AppendTriangles(surf.materialName, scratchVerts.data(), scratchVerts.size(),
+                                    surf.indices.data(), surf.indices.size(), identOrigin, identRot,
+                                    false, true, m.areaIndex);
+        }
+    }
+
+    FinalizeSkyClusterVisibility(proc, builder.SkyClusters(), scene.worldClusters);
+
+    // 2. Parse companion .map (spawn camera, inline submodels / static props, optional lights)
+    std::vector<uint8_t> mapBytes;
+    if (LoadCompanionMapBytes(sourceName, options, mapBytes))
+    {
+        const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+
+        // Find player start camera
+        for (const MapEntity &ent : entities)
+        {
+            if (ToLowerAscii(ent.Get("classname")) == "info_player_start")
+            {
+                ParseVec3String(ent.Get("origin"), scene.cameraPosition);
+                scene.cameraPosition[2] += 64.0f;
+                const std::string ang = ent.Get("angle");
+                scene.cameraYawDegrees = ang.empty() ? 0.0f : std::strtof(ang.c_str(), nullptr);
+                scene.hasCamera = true;
+                break;
+            }
+        }
+
+        BakeStaticMapEntities(entities, namedSubmodels, options, sourceName,
+                              options.includeInlineSubmodels, &builder, nullptr);
+
+        // Strict Pitfall 3/4 compliance: populate scene.lights ONLY when parseBspLights == true
+        if (options.parseBspLights)
+        {
+            AppendLightsFromEntities(entities, scene, matLib, scene.lights);
+            scene.bspLights = scene.lights;
+            scene.bspLightsExtracted = true;
+            scene.bspLightsMultiplayer = options.multiplayer;
+        }
+    }
+
+    if (scene.surfaces.empty() && scene.overlaySurfaces.empty())
+    {
+        error = "Doom 3 .proc scene produced no visible geometry";
+        return false;
+    }
+
+    if (!scene.hasCamera && scene.hasBounds)
+    {
+        scene.cameraPosition[0] = 0.5f * (scene.boundsMin[0] + scene.boundsMax[0]);
+        scene.cameraPosition[1] = 0.5f * (scene.boundsMin[1] + scene.boundsMax[1]);
+        scene.cameraPosition[2] = 0.5f * (scene.boundsMin[2] + scene.boundsMax[2]);
+        scene.cameraYawDegrees = 0.0f;
+        scene.hasCamera = true;
+    }
+
+    return true;
+}
+
+bool ExtractD3ProcLightsMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
+                               const EditorScene &scene, std::vector<EditorLight> &outLights,
+                               std::string &error, const EditorSceneLoadOptions &options)
+{
+    outLights.clear();
+    if (!IsDoom3ProcMemory(bytes))
+    {
+        error = "Not a Doom 3 .proc file";
+        return false;
+    }
+
+    std::vector<uint8_t> mapBytes;
+    if (!LoadCompanionMapBytes(sourceName, options, mapBytes))
+    {
+        return true; // No companion .map -> 0 extracted lights, not a hard failure
+    }
+
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(options.assets);
+    const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+    AppendLightsFromEntities(entities, scene, matLib, outLights);
+    return true;
+}
+
+bool ExtractD3ProcStaticMapLightOriginsMemory(const std::vector<uint8_t> &bytes,
+                                             const std::string &sourceName,
+                                             const EditorSceneLoadOptions &options,
+                                             std::vector<std::array<float, 3>> &outOrigins)
+{
+    outOrigins.clear();
+    if (!IsDoom3ProcMemory(bytes))
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> mapBytes;
+    if (!LoadCompanionMapBytes(sourceName, options, mapBytes))
+    {
+        return true;
+    }
+
+    const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+    for (const MapEntity &ent : entities)
+    {
+        if (ToLowerAscii(ent.Get("classname")) != "light" || ent.Get("parallel") == "1")
+        {
+            continue;
+        }
+        std::array<float, 3> basePos{};
+        float rot[3][3]{};
+        bool hasRot = false;
+        float offset[3]{};
+        bool hasOffset = false;
+        ResolveDoom3LightTransform(ent, basePos.data(), rot, hasRot, offset, hasOffset);
+        outOrigins.push_back(basePos);
+        if (hasOffset)
+        {
+            outOrigins.push_back({ basePos[0] + offset[0], basePos[1] + offset[1], basePos[2] + offset[2] });
+        }
+    }
+    return true;
+}
+
+bool ExtractD3ImmutableStaticEntitiesMemory(const std::vector<uint8_t> &bytes,
+                                            const std::string &sourceName,
+                                            const EditorSceneLoadOptions &options,
+                                            std::vector<D3BakedStaticEntity> &outEntities)
+{
+    outEntities.clear();
+    if (!IsDoom3ProcMemory(bytes))
+    {
+        return false;
+    }
+
+    ProcParsedData proc;
+    std::string error;
+    if (!ParseProcBuffer(bytes.data(), bytes.size(), proc, error))
+    {
+        return false;
+    }
+
+    std::unordered_map<std::string, const ProcModel *> namedSubmodels;
+    for (const ProcModel &m : proc.models)
+    {
+        if (m.areaIndex < 0)
+        {
+            namedSubmodels[ToLowerAscii(m.name)] = &m;
+        }
+    }
+
+    std::vector<uint8_t> mapBytes;
+    if (!LoadCompanionMapBytes(sourceName, options, mapBytes))
+    {
+        return true;
+    }
+
+    const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+    BakeStaticMapEntities(entities, namedSubmodels, options, sourceName, false, nullptr,
+                          &outEntities);
+    return true;
+}
+
+bool IsBakedD3EntityMatch(const std::vector<D3BakedStaticEntity> &candidates,
+                          const float origin[3], const float rot[3][3])
+{
+    if (!origin || !rot)
+    {
+        return false;
+    }
+    constexpr float kOriginTol = 0.15f;
+    constexpr float kRotTol = 1.0e-3f;
+    for (const D3BakedStaticEntity &c : candidates)
+    {
+        if (std::fabs(c.origin[0] - origin[0]) > kOriginTol ||
+            std::fabs(c.origin[1] - origin[1]) > kOriginTol ||
+            std::fabs(c.origin[2] - origin[2]) > kOriginTol)
+        {
+            continue;
+        }
+        bool rotMatch = true;
+        for (int r = 0; r < 3 && rotMatch; ++r)
+        {
+            for (int col = 0; col < 3; ++col)
+            {
+                if (std::fabs(c.rot[r][col] - rot[r][col]) > kRotTol)
+                {
+                    rotMatch = false;
+                    break;
+                }
+            }
+        }
+        if (rotMatch)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace
+{
+
+bool RayIntersectsSurfaceAabb(const float origin[3], const float invDir[3],
+                              const D3SurfaceAabb &box, float maxT)
+{
+    if (!box.valid)
+    {
+        return false;
+    }
+    float tmin = 0.0f;
+    float tmax = maxT;
+    for (int a = 0; a < 3; ++a)
+    {
+        const float t1 = (box.bmin[a] - origin[a]) * invDir[a];
+        const float t2 = (box.bmax[a] - origin[a]) * invDir[a];
+        const float tLo = std::min(t1, t2);
+        const float tHi = std::max(t1, t2);
+        tmin = std::max(tmin, tLo);
+        tmax = std::min(tmax, tHi);
+        if (tmin > tmax)
+        {
+            return false;
+        }
+    }
+    return tmax >= 0.0f;
+}
+
+bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAccelerator *accel,
+                               const float originUnits[3], const float dir[3],
+                               float maxDistUnits, D3SceneProbeHit &outHit, bool skipLeafLookup)
+{
+    outHit = D3SceneProbeHit{};
+    if (!originUnits || !dir || maxDistUnits <= 0.0f)
+    {
+        return false;
+    }
+
+    const float dirLen = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    if (dirLen <= 1e-6f || !std::isfinite(dirLen))
+    {
+        return false;
+    }
+    const float invLen = 1.0f / dirLen;
+    const float rd[3] = { dir[0] * invLen, dir[1] * invLen, dir[2] * invLen };
+    const float invDir[3] = {
+        (std::fabs(rd[0]) > 1e-8f) ? (1.0f / rd[0]) : ((rd[0] < 0.0f) ? -1e8f : 1e8f),
+        (std::fabs(rd[1]) > 1e-8f) ? (1.0f / rd[1]) : ((rd[1] < 0.0f) ? -1e8f : 1e8f),
+        (std::fabs(rd[2]) > 1e-8f) ? (1.0f / rd[2]) : ((rd[2] < 0.0f) ? -1e8f : 1e8f),
+    };
+
+    auto leafClusterOrNeg = [&](int32_t leaf) -> int32_t {
+        if (leaf < 0 || static_cast<size_t>(leaf) >= scene.worldClusters.leafCluster.size())
+        {
+            return -1;
+        }
+        return static_cast<int32_t>(scene.worldClusters.leafCluster[static_cast<size_t>(leaf)]);
+    };
+
+    if (!skipLeafLookup)
+    {
+        outHit.camLeaf = FindEditorSceneLeafAtPoint(scene, originUnits);
+        outHit.camCluster = leafClusterOrNeg(outHit.camLeaf);
+    }
+
+    const bool useAccel =
+        accel && accel->surfacesPtr == scene.surfaces.data() &&
+        accel->surfaceCount == scene.surfaces.size() &&
+        accel->surfaceAabbs.size() == scene.surfaces.size();
+
+    float bestT = maxDistUnits;
+    for (size_t sIdx = 0; sIdx < scene.surfaces.size(); ++sIdx)
+    {
+        const EditorSurface &surf = scene.surfaces[sIdx];
+        if (surf.isOverlayOnly)
+        {
+            continue;
+        }
+        if (useAccel && !RayIntersectsSurfaceAabb(originUnits, invDir, accel->surfaceAabbs[sIdx], bestT))
+        {
+            continue;
+        }
+        const size_t nVerts = surf.vertices.size();
+        const size_t nIdx = surf.indices.size();
+        for (size_t k = 0; k + 2 < nIdx; k += 3)
+        {
+            const uint32_t i0 = surf.indices[k + 0];
+            const uint32_t i1 = surf.indices[k + 1];
+            const uint32_t i2 = surf.indices[k + 2];
+            if (i0 >= nVerts || i1 >= nVerts || i2 >= nVerts)
+            {
+                continue;
+            }
+            const float *v0 = surf.vertices[i0].position;
+            const float *v1 = surf.vertices[i1].position;
+            const float *v2 = surf.vertices[i2].position;
+
+            const float e1[3] = { v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2] };
+            const float e2[3] = { v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2] };
+
+            float h[3]{};
+            Cross3(rd, e2, h);
+            const float a = Dot3(e1, h);
+            if (std::fabs(a) < 1e-6f)
+            {
+                continue;
+            }
+            const float f = 1.0f / a;
+            const float s[3] = {
+                originUnits[0] - v0[0],
+                originUnits[1] - v0[1],
+                originUnits[2] - v0[2],
+            };
+            const float u = f * Dot3(s, h);
+            if (u < 0.0f || u > 1.0f)
+            {
+                continue;
+            }
+            float q[3]{};
+            Cross3(s, e1, q);
+            const float v = f * Dot3(rd, q);
+            if (v < 0.0f || (u + v) > 1.0f)
+            {
+                continue;
+            }
+            const float t = f * Dot3(e2, q);
+            if (t <= 0.01f || t >= bestT)
+            {
+                continue;
+            }
+
+            bestT = t;
+            outHit.hit = true;
+            outHit.distanceUnits = t;
+            outHit.hitPoint[0] = originUnits[0] + rd[0] * t;
+            outHit.hitPoint[1] = originUnits[1] + rd[1] * t;
+            outHit.hitPoint[2] = originUnits[2] + rd[2] * t;
+
+            float gn[3]{};
+            Cross3(e1, e2, gn);
+            Normalize3(gn);
+            if (Dot3(gn, rd) > 0.0f)
+            {
+                gn[0] = -gn[0];
+                gn[1] = -gn[1];
+                gn[2] = -gn[2];
+            }
+            outHit.hitNormal[0] = gn[0];
+            outHit.hitNormal[1] = gn[1];
+            outHit.hitNormal[2] = gn[2];
+            outHit.surfaceIndex = sIdx;
+            outHit.textureName = surf.textureName;
+            outHit.isSky = (surf.kind == EditorSurfaceKind::Sky);
+            outHit.isWater = (surf.kind == EditorSurfaceKind::Water ||
+                              surf.kind == EditorSurfaceKind::Slime ||
+                              surf.kind == EditorSurfaceKind::Lava);
+            outHit.isAlphaTested = (surf.kind == EditorSurfaceKind::Fence);
+            const std::string lowerTex = ToLowerAscii(surf.textureName);
+            outHit.isGlass = (surf.kind == EditorSurfaceKind::Teleport ||
+                              lowerTex.find("glass") != std::string::npos ||
+                              lowerTex.find("window") != std::string::npos);
+            outHit.isEmissive =
+                (surf.texture >= 0 && static_cast<size_t>(surf.texture) < scene.textures.size())
+                    ? scene.textures[static_cast<size_t>(surf.texture)].isEmissiveShader
+                    : false;
+        }
+    }
+
+    if (!outHit.hit)
+    {
+        return false;
+    }
+
+    if (!skipLeafLookup)
+    {
+        const float pushed[3] = {
+            outHit.hitPoint[0] + outHit.hitNormal[0] * 0.5f,
+            outHit.hitPoint[1] + outHit.hitNormal[1] * 0.5f,
+            outHit.hitPoint[2] + outHit.hitNormal[2] * 0.5f,
+        };
+        outHit.hitLeaf = FindEditorSceneLeafAtPoint(scene, pushed);
+        outHit.hitCluster = leafClusterOrNeg(outHit.hitLeaf);
+    }
+    return true;
+}
+
+} // namespace
+
+void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator &outAccel)
+{
+    outAccel.surfacesPtr = scene.surfaces.data();
+    outAccel.surfaceCount = scene.surfaces.size();
+    outAccel.surfaceAabbs.resize(scene.surfaces.size());
+
+    for (size_t i = 0; i < scene.surfaces.size(); ++i)
+    {
+        D3SurfaceAabb box;
+        box.bmin[0] = box.bmin[1] = box.bmin[2] = 1e30f;
+        box.bmax[0] = box.bmax[1] = box.bmax[2] = -1e30f;
+        const EditorSurface &surf = scene.surfaces[i];
+        if (surf.isOverlayOnly)
+        {
+            outAccel.surfaceAabbs[i] = box;
+            continue;
+        }
+        for (const QrVertex &v : surf.vertices)
+        {
+            if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
+                !std::isfinite(v.position[2]))
+            {
+                continue;
+            }
+            box.valid = true;
+            for (int a = 0; a < 3; ++a)
+            {
+                box.bmin[a] = std::min(box.bmin[a], v.position[a] - 0.1f);
+                box.bmax[a] = std::max(box.bmax[a], v.position[a] + 0.1f);
+            }
+        }
+        outAccel.surfaceAabbs[i] = box;
+    }
+}
+
+bool ProbeD3EditorSceneRay(const EditorScene &scene, const float originUnits[3],
+                           const float dir[3], float maxDistUnits, D3SceneProbeHit &outHit)
+{
+    return ProbeD3EditorSceneRayImpl(scene, nullptr, originUnits, dir, maxDistUnits, outHit, false);
+}
+
+bool ProbeD3EditorSceneRayFast(const EditorScene &scene, const D3SceneRayAccelerator &accel,
+                               const float originUnits[3], const float dir[3],
+                               float maxDistUnits, D3SceneProbeHit &outHit,
+                               bool skipLeafLookup)
+{
+    return ProbeD3EditorSceneRayImpl(scene, &accel, originUnits, dir, maxDistUnits, outHit, skipLeafLookup);
+}

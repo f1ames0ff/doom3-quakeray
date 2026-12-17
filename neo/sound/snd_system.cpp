@@ -29,6 +29,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "sys/platform.h"
 
 #include "sound/snd_local.h"
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+#include "renderer/qray/QrayAudio.h"
+#endif
 #include <limits.h>
 
 #ifdef ID_DEDICATED
@@ -97,7 +100,7 @@ bool idSoundSystemLocal::alOutputModeAvailable = false;
 idSoundSystemLocal	soundSystemLocal;
 idSoundSystem	*soundSystem  = &soundSystemLocal;
 
-enum { D3_ALC_ATTRLIST_LEN = 6 }; // currently we set at most two setting-pairs + terminating 0, 0
+enum { D3_ALC_ATTRLIST_LEN = 16 }; // ample space for QrayAudio/OpenAL context attributes + terminating 0, 0
 
 static ALCint cvarToAlcBoolish( const idCVar& cvar )
 {
@@ -107,8 +110,17 @@ static ALCint cvarToAlcBoolish( const idCVar& cvar )
 
 // initialize attrList for alcCreateContext() or alcResetDeviceSOFT(),
 // based on s_alHRTF and s_alOutputLimiter
-static void SetAlcAttrList( ALCint attrList[D3_ALC_ATTRLIST_LEN] )
+static void SetAlcAttrList( ALCdevice *device, ALCint attrList[D3_ALC_ATTRLIST_LEN] )
 {
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	if ( QrayAudio_IsEnabled() && device != NULL ) {
+		if ( QrayAudio_BuildContextAttrs( device, idSoundSystemLocal::s_alHRTF.GetInteger(),
+		                                  idSoundSystemLocal::s_alOutputLimiter.GetInteger(),
+		                                  attrList, D3_ALC_ATTRLIST_LEN ) >= 0 ) {
+			return;
+		}
+	}
+#endif
 	int idx = 0;
 	// ALC_HRTF_SOFT, ALC_TRUE            // or ALC_FALSE or ALC_DONT_CARE_SOFT
 	if ( idSoundSystemLocal::alHRTFavailable ) {
@@ -412,6 +424,9 @@ void idSoundSystemLocal::Init() {
 			}
 		}
 
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+		QrayAudio_ConfigureLocalHrtfPath();
+#endif
 		openalDevice = alcOpenDevice(device);
 		if ( !openalDevice && device ) {
 			common->Printf( "OpenAL: failed to open device '%s' (0x%x), trying default...\n", device, alGetError() );
@@ -443,7 +458,7 @@ void idSoundSystemLocal::Init() {
 			alOutputModeAvailable = alcIsExtensionPresent( openalDevice, "ALC_SOFT_output_mode" );
 
 			ALCint attrList[D3_ALC_ATTRLIST_LEN] = {};
-			SetAlcAttrList( attrList );
+			SetAlcAttrList( openalDevice, attrList );
 
 			s_alHRTF.ClearModified();
 			s_alOutputLimiter.ClearModified();
@@ -515,6 +530,12 @@ void idSoundSystemLocal::Init() {
 			alAuxiliaryEffectSlotf = NULL;
 		}
 
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+		if ( QrayAudio_IsEnabled() ) {
+			QrayAudio_InitContext( openalDevice, 256 );
+		}
+#endif
+
 		ALuint handle;
 		openalSourceCount = 0;
 
@@ -533,6 +554,11 @@ void idSoundSystemLocal::Init() {
 
 				// initialise sources
 				alSourcef( handle, AL_ROLLOFF_FACTOR, 0.0f );
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+				if ( QrayAudio_IsEnabled() ) {
+					QrayAudio_ConfigureSource( handle );
+				}
+#endif
 
 				// found one source
 				openalSourceCount++;
@@ -591,6 +617,10 @@ void idSoundSystemLocal::Shutdown() {
 	// destroy all the sounds (hardware buffers as well)
 	delete soundCache;
 	soundCache = NULL;
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_Shutdown();
+#endif
 
 	// destroy openal device and context
 	alcMakeContextCurrent( NULL );
@@ -670,6 +700,9 @@ bool idSoundSystemLocal::ResetALDevice()
 {
 	s_alHRTF.ClearModified();
 	s_alOutputLimiter.ClearModified();
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_ClearResetModified();
+#endif
 
 	if ( alcResetDeviceSOFT == NULL ) {
 		common->Warning( "Can't reset OpenAL device, because OpenAL Extension (ALC_SOFT_HRTF) is missing!\nConsider using (a recent-ish version of) OpenAL-Soft!" );
@@ -677,7 +710,7 @@ bool idSoundSystemLocal::ResetALDevice()
 	}
 
 	ALCint attrList[D3_ALC_ATTRLIST_LEN] = {};
-	SetAlcAttrList( attrList );
+	SetAlcAttrList( openalDevice, attrList );
 
 	if ( alcResetDeviceSOFT( openalDevice, attrList ) ) {
 		common->Printf( "OpenAL: resetting device succeeded!\n" );
@@ -709,9 +742,13 @@ bool idSoundSystemLocal::CheckDeviceAndRecoverIfNeeded()
 		return true; // we can't check or reset, just pretend everything is fine..
 	}
 
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	if ( s_alOutputLimiter.IsModified() || s_alHRTF.IsModified() || QrayAudio_ShouldResetDevice() ) {
+#else
 	if ( s_alOutputLimiter.IsModified() || s_alHRTF.IsModified() ) {
+#endif
 		common->Printf( "%s is modified, trying to reset OpenAL device to apply that change\n",
-		                s_alOutputLimiter.IsModified() ? "s_alOutputLimiter" : "s_alHRTF" );
+		                s_alOutputLimiter.IsModified() ? "s_alOutputLimiter" : "s_alHRTF/qrayAudio" );
 		return ResetALDevice();
 	}
 
@@ -1223,6 +1260,9 @@ void idSoundSystemLocal::BeginLevelLoad() {
 	if ( !isInitialized ) {
 		return;
 	}
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_OnMapUnload();
+#endif
 	soundCache->BeginLevelLoad();
 
 	if ( efxloaded ) {
@@ -1350,6 +1390,9 @@ idSoundSystemLocal::FreeOpenALSource
 ===================
 */
 void idSoundSystemLocal::FreeOpenALSource( ALuint handle ) {
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_DetachSource( handle );
+#endif
 	ALsizei i;
 	for ( i = 0; i < openalSourceCount; i++ ) {
 		if ( openalSources[i].handle == handle ) {
@@ -1366,6 +1409,17 @@ void idSoundSystemLocal::FreeOpenALSource( ALuint handle ) {
 		}
 	}
 }
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+int idSoundSystemLocal::FindOpenALSourceSlot( ALuint handle ) const {
+	for ( ALsizei i = 0; i < openalSourceCount; i++ ) {
+		if ( openalSources[i].handle == handle ) {
+			return static_cast<int>( i );
+		}
+	}
+	return -1;
+}
+#endif
 
 /*
 ============================================================

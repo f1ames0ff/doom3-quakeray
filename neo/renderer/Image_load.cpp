@@ -31,6 +31,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/tr_local.h"
 
 #include "renderer/Image.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/D3ImageDecoder.h"
+#include "renderer/qray/QrayBackend.h"
+#endif
 
 /*
 PROBLEM: compressed textures may break the zero clamp rule!
@@ -374,6 +378,11 @@ SetImageFilterAndRepeat
 ==================
 */
 void idImage::SetImageFilterAndRepeat() const {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 	// set the minimize / maximize filtering
 	switch( filter ) {
 	case TF_DEFAULT:
@@ -556,10 +565,17 @@ void idImage::GenerateImage( const byte *pic, int width, int height,
 	scaledBuffer = NULL;
 
 	// generate the texture number
-	qglGenTextures( 1, &texnum );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		internalFormat = GL_RGBA8;
+	} else
+#endif
+	{
+		qglGenTextures( 1, &texnum );
 
-	// select proper internal format before we resample
-	internalFormat = SelectInternalFormat( &pic, 1, width, height, depth );
+		// select proper internal format before we resample
+		internalFormat = SelectInternalFormat( &pic, 1, width, height, depth );
+	}
 
 	// copy or resample data as appropriate for first MIP level
 	if ( ( scaled_width == width ) && ( scaled_height == height ) ) {
@@ -652,6 +668,15 @@ void idImage::GenerateImage( const byte *pic, int width, int height,
 	}
 
 	// swap the red and alpha for rxgb support
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayBackend_CreateOrUpdateImage( this, scaledBuffer, scaled_width, scaled_height, false );
+		if ( scaledBuffer != 0 ) {
+			R_StaticFree( scaledBuffer );
+		}
+		return;
+	}
+#endif
 	// do this even on tga normal maps so we only have to use
 	// one fragment program
 	// if the image is precompressed ( either in palletized mode or true rxgb mode )
@@ -752,6 +777,17 @@ void idImage::Generate3DImage( const byte *pic, int width, int height, int picDe
 	if ( !glConfig.isInitialized ) {
 		return;
 	}
+
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		uploadWidth = width;
+		uploadHeight = height;
+		uploadDepth = picDepth;
+		type = TT_3D;
+		texnum = 1;
+		return;
+	}
+#endif
 
 	// make sure it is a power of 2
 	scaled_width = MakePowerOfTwo( width );
@@ -891,6 +927,15 @@ void idImage::GenerateCubeImage( const byte *pic[6], int size,
 	if ( !glConfig.isInitialized ) {
 		return;
 	}
+
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		uploadWidth = size;
+		uploadHeight = size;
+		texnum = 1;
+		return;
+	}
+#endif
 
 	if ( ! glConfig.cubeMapAvailable ) {
 		return;
@@ -1479,6 +1524,25 @@ has completed
 ===================
 */
 void idImage::UploadPrecompressedImage( byte *data, int len ) {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		int w = 0, h = 0;
+		std::vector<uint8_t> rgba;
+		bool isRxgb = false;
+		if ( DecodeD3DdsToRgba8( data, static_cast<size_t>( len ), w, h, rgba, &isRxgb ) && w > 0 && h > 0 ) {
+			precompressedFile = true;
+			type = TT_2D;
+			uploadWidth = w;
+			uploadHeight = h;
+			internalFormat = GL_RGBA8;
+			QrayBackend_CreateOrUpdateImage( this, rgba.data(), w, h, false );
+		} else {
+			common->Warning( "QuakeRay: failed to decode DDS image '%s'\n", imgName.c_str() );
+			MakeDefault();
+		}
+		return;
+	}
+#endif
 	ddsFileHeader_t	*header = (ddsFileHeader_t *)(data + 4);
 
 	// ( not byte swapping dwReserved1 dwReserved2 )
@@ -1738,6 +1802,12 @@ PurgeImage
 ===============
 */
 void idImage::PurgeImage() {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayBackend_DestroyImage( this );
+		return;
+	}
+#endif
 	if ( texnum != TEXTURE_NOT_LOADED ) {
 		qglDeleteTextures( 1, &texnum );	// this should be the ONLY place it is ever called!
 		texnum = TEXTURE_NOT_LOADED;
@@ -1795,6 +1865,13 @@ void idImage::Bind() {
 	// bump our statistic counters
 	frameUsed = backEnd.frameCount;
 	bindCount++;
+
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayBackend_EnsureImageMaterial( this );
+		return;
+	}
+#endif
 
 	tmu_t			*tmu = &backEnd.glState.tmu[backEnd.glState.currenttmu];
 
@@ -1888,6 +1965,13 @@ void idImage::BindFragment() {
 	frameUsed = backEnd.frameCount;
 	bindCount++;
 
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayBackend_EnsureImageMaterial( this );
+		return;
+	}
+#endif
+
 	// bind the texture
 	if ( type == TT_2D ) {
 		qglBindTexture( GL_TEXTURE_2D, texnum );
@@ -1907,6 +1991,11 @@ CopyFramebuffer
 ====================
 */
 void idImage::CopyFramebuffer( int x, int y, int imageWidth, int imageHeight, bool useOversizedBuffer ) {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 	Bind();
 
 	if ( cvarSystem->GetCVarBool( "g_lowresFullscreenFX" ) ) {
@@ -1982,6 +2071,11 @@ This should just be part of copyFramebuffer once we have a proper image type fie
 */
 void idImage::CopyDepthbuffer( int x, int y, int imageWidth, int imageHeight, bool useOversizedBuffer )
 {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 	this->Bind();
 	// if the size isn't a power of 2, the image must be increased in size
 	int	potWidth, potHeight;
@@ -2026,6 +2120,23 @@ if rows = cols * 6, assume it is a cube map animation
 */
 void idImage::UploadScratch( const byte *data, int cols, int rows ) {
 	int			i;
+
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		if ( rows != cols * 6 ) {
+			type = TT_2D;
+			filter = TF_LINEAR;
+			repeat = TR_REPEAT;
+			QrayBackend_CreateOrUpdateImage( this, data, cols, rows, true );
+		} else {
+			type = TT_CUBIC;
+			uploadWidth = cols;
+			uploadHeight = rows / 6;
+			texnum = 1;
+		}
+		return;
+	}
+#endif
 
 	// if rows = cols * 6, assume it is a cube map animation
 	if ( rows == cols * 6 ) {

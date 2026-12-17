@@ -1486,6 +1486,12 @@ bool OSX_GetCPUIdentification( int& cpuId, bool& oldArchitecture );
 void Com_ExecMachineSpec_f( const idCmdArgs &args ) {
 	// DG: add an optional "nores" argument for "don't change the resolution" (r_mode)
 	bool nores = args.Argc() > 1 && idStr::Icmp( args.Argv(1), "nores" ) == 0;
+#ifdef D3_QUAKERAY
+	if ( cvarSystem->GetCVarInteger( "r_mode" ) == -1 ||
+		 idStr::Icmp( cvarSystem->GetCVarString( "r_backend" ), "qray" ) == 0 ) {
+		nores = true;
+	}
+#endif
 	cvarSystem->SetCVarInteger( "r_useSoftParticles", 0, CVAR_ARCHIVE ); // DG: disable soft particles for all but ultra
 	if ( com_machineSpec.GetInteger() == 3 ) { // ultra
 		//cvarSystem->SetCVarInteger( "image_anisotropy", 1, CVAR_ARCHIVE ); DG: redundant, set again below
@@ -3016,6 +3022,21 @@ void idCommonLocal::Init( int argc, char **argv ) {
 	char dummy[] = "SDL_VIDEODRIVER=dummy\0";
 	SDL_putenv(dummy);
 #endif
+#elif defined(D3_QUAKERAY) && defined(__linux__)
+	// QuakeRay uses Vulkan Xlib surface presentation (QR_USE_SURFACE_XLIB), so ensure SDL uses
+	// X11/XWayland unless the user explicitly selects the OpenGL fallback via +set r_backend opengl.
+	bool qrayWantOpenGL = false;
+	for (int i = 0; i + 2 < argc; ++i) {
+		if ((idStr::Icmp(argv[i], "+set") == 0 || idStr::Icmp(argv[i], "set") == 0) &&
+			idStr::Icmp(argv[i + 1], "r_backend") == 0 &&
+			idStr::Icmp(argv[i + 2], "opengl") == 0) {
+			qrayWantOpenGL = true;
+			break;
+		}
+	}
+	if (!qrayWantOpenGL) {
+		SDL_setenv("SDL_VIDEODRIVER", "x11", 1);
+	}
 #endif
 
 #if SDL_VERSION_ATLEAST(3, 0, 0)
@@ -3360,6 +3381,9 @@ void idCommonLocal::InitGame( void ) {
 	if ( sysDetect ) {
 		SetMachineSpec();
 		Com_ExecMachineSpec_f( args );
+#ifdef D3_QUAKERAY
+		StartupVariable( NULL, false );
+#endif
 		cvarSystem->SetCVarInteger( "s_numberOfSpeakers", 6 );
 		cmdSystem->BufferCommandText( CMD_EXEC_NOW, "s_restart\n" );
 		cmdSystem->ExecuteCommandBuffer();

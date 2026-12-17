@@ -44,6 +44,12 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/tr_local.h"
 
 #include "sys/sys_imgui.h"
+#ifdef D3_QUAKERAY
+#if SDL_VERSION_ATLEAST(2, 0, 0)
+#include <SDL_vulkan.h>
+#endif
+#include "renderer/qray/QrayBackend.h"
+#endif
 
 #if defined(_WIN32) && defined(ID_ALLOW_TOOLS)
 #include "sys/win32/win_local.h"
@@ -116,6 +122,12 @@ If you have questions concerning this license or the applicable additional terms
 #if SDL_VERSION_ATLEAST(2, 0, 0)
 static SDL_Window *window = NULL;
 static SDL_GLContext context = NULL;
+
+#ifdef D3_QUAKERAY
+SDL_Window *Sys_GetQraySdlWindow(void) {
+	return window;
+}
+#endif
 #else
 static SDL_Surface *window = NULL;
 #define SDL_WINDOW_OPENGL SDL_OPENGL
@@ -180,6 +192,101 @@ GLimp_Init
 ===================
 */
 bool GLimp_Init(glimpParms_t parms) {
+#ifdef D3_QUAKERAY
+	if (R_UseQuakeRay()) {
+		common->Printf("Initializing QuakeRay Vulkan window subsystem\n");
+		assert(SDL_WasInit(SDL_INIT_VIDEO));
+
+#if SDL_VERSION_ATLEAST(2, 0, 0) && !SDL_VERSION_ATLEAST(3, 0, 0)
+		parms.width = (parms.width < 2) ? 2 : (parms.width & ~1);
+		My_SDL_WindowFlags qflags = SDL_WINDOW_VULKAN | SDL_WINDOW_ALLOW_HIGHDPI;
+		if (parms.fullScreen == 1) {
+			qflags |= parms.fullScreenDesktop ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_FULLSCREEN;
+		}
+		r_windowResizable.ClearModified();
+		if (r_windowResizable.GetBool()) {
+			qflags |= SDL_WINDOW_RESIZABLE;
+		}
+
+		Uint32 selectedDisplay = 0;
+#if SDL_VERSION_ATLEAST(2, 0, 4)
+		{
+			int numDisplays = SDL_GetNumVideoDisplays();
+			int x = 0, y = 0;
+			SDL_GetGlobalMouseState(&x, &y);
+			for (int j = 0; j < numDisplays; ++j) {
+				SDL_Rect rect{};
+				if (SDL_GetDisplayBounds(j, &rect) == 0 &&
+				    x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h) {
+					selectedDisplay = static_cast<Uint32>(j);
+					break;
+				}
+			}
+		}
+#endif
+
+		window = SDL_CreateWindow(ENGINE_VERSION,
+		                          SDL_WINDOWPOS_UNDEFINED_DISPLAY(selectedDisplay),
+		                          SDL_WINDOWPOS_UNDEFINED_DISPLAY(selectedDisplay),
+		                          parms.width, parms.height, qflags);
+		if (!window) {
+			common->Warning("Couldn't create Vulkan SDL window (%dx%d): %s",
+			                parms.width, parms.height, SDL_GetError());
+			return false;
+		}
+
+		if ((qflags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_FULLSCREEN_DESKTOP)) == SDL_WINDOW_FULLSCREEN) {
+			SDL_DisplayMode real_mode{};
+			if (SDL_GetWindowDisplayMode(window, &real_mode) != 0) {
+				SDL_DestroyWindow(window);
+				window = NULL;
+				common->Warning("Can't get display mode: %s\n", SDL_GetError());
+				return false;
+			}
+			if ((real_mode.w != parms.width) || (real_mode.h != parms.height)) {
+				SDL_DisplayMode wanted_mode{};
+				wanted_mode.w = parms.width;
+				wanted_mode.h = parms.height;
+				if (SDL_SetWindowDisplayMode(window, &wanted_mode) != 0) {
+					SDL_DestroyWindow(window);
+					window = NULL;
+					common->Warning("Can't force resolution to %ix%i: %s\n",
+					                parms.width, parms.height, SDL_GetError());
+					return false;
+				}
+				SDL_SetWindowSize(window, wanted_mode.w, wanted_mode.h);
+			}
+		}
+
+		glConfig.colorBits = 24;
+		glConfig.alphabits = 8;
+		glConfig.depthBits = 24;
+		glConfig.stencilBits = 8;
+		parms.multiSamples = 0;
+		r_multiSamples.SetInteger(0);
+		glConfig.displayFrequency = 0;
+		glConfig.shouldFillWindowAlpha = false;
+		glConfig.isWayland = false;
+		glConfig.haveDebugContext = false;
+
+		GLimp_SetSwapInterval(r_swapInterval.GetInteger());
+		r_swapInterval.ClearModified();
+		GLimp_UpdateWindowSize();
+		SetSDLIcon();
+		glConfig.isFullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+
+		common->Printf("Got a Vulkan%s window with physical resolution %d x %d and virtual resolution %g x %g\n",
+		               glConfig.isFullscreen ? " fullscreen" : "",
+		               glConfig.vidWidth, glConfig.vidHeight, glConfig.winWidth, glConfig.winHeight);
+
+		D3::ImGuiHooks::Init(window, NULL);
+		return true;
+#else
+		common->Warning("QuakeRay Vulkan windowing requires SDL2\n");
+		return false;
+#endif
+	}
+#endif
 	common->Printf("Initializing OpenGL subsystem\n");
 
 	assert(SDL_WasInit(SDL_INIT_VIDEO));
@@ -1060,6 +1167,11 @@ glimpParms_t GLimp_GetCurState()
 		}
 	}
   #else // SDL2
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		curMultiSamples = 0;
+	} else
+#endif
 	if ( SDL_GL_GetAttribute( SDL_GL_MULTISAMPLEBUFFERS, &curMultiSamples ) == 0 && curMultiSamples > 0 ) {
 		if ( SDL_GL_GetAttribute( SDL_GL_MULTISAMPLESAMPLES, &curMultiSamples ) != 0 ) {
 			curMultiSamples = 0; // SDL_GL_GetAttribute() call failed, assume no MSAA
@@ -1110,7 +1222,14 @@ void GLimp_Shutdown() {
 
 	D3::ImGuiHooks::Shutdown();
 
-	common->Printf("Shutting down OpenGL subsystem\n");
+#ifdef D3_QUAKERAY
+	if (R_UseQuakeRay()) {
+		common->Printf("Shutting down QuakeRay Vulkan window subsystem\n");
+	} else
+#endif
+	{
+		common->Printf("Shutting down OpenGL subsystem\n");
+	}
 
 #if SDL_VERSION_ATLEAST(2, 0, 0)
 	if (context) {
@@ -1131,6 +1250,11 @@ GLimp_SwapBuffers
 ===================
 */
 void GLimp_SwapBuffers() {
+#ifdef D3_QUAKERAY
+	if (R_UseQuakeRay()) {
+		return;
+	}
+#endif
 	D3P_BeginCPUSample(SDL_GL_SwapWindow);
 #if SDL_VERSION_ATLEAST(2, 0, 0)
 	SDL_GL_SwapWindow(window);
@@ -1157,6 +1281,11 @@ GLimp_SetGamma
 =================
 */
 void GLimp_SetGamma(unsigned short red[256], unsigned short green[256], unsigned short blue[256]) {
+#ifdef D3_QUAKERAY
+	if (R_UseQuakeRay()) {
+		return;
+	}
+#endif
 #if SDL_VERSION_ATLEAST(3, 0, 0)
 	if ( ! r_gammaInShader.GetBool() ) {
 		common->Warning( "This build of dhewm3 uses SDL3, which does not support hardware gamma." );
@@ -1198,6 +1327,11 @@ Restore original system gamma setting
 =================
 */
 void GLimp_ResetGamma() {
+#ifdef D3_QUAKERAY
+	if (R_UseQuakeRay()) {
+		return;
+	}
+#endif
 #if ! SDL_VERSION_ATLEAST(3, 0, 0) // only for SDL2 and SDL1.2
 	if( gammaOrigError ) {
 		common->Warning( "Can't reset hardware gamma because getting the Gamma Ramp at startup failed!\n" );
@@ -1289,6 +1423,12 @@ void GLimp_GrabInput(int flags) {
 static int cur_swapInterval = 0;
 bool GLimp_SetSwapInterval( int swapInterval )
 {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		cur_swapInterval = swapInterval;
+		return true;
+	}
+#endif
 #if SDL_VERSION_ATLEAST(2, 0, 0)
   #if SDL_VERSION_ATLEAST(3, 0, 0)
 	if ( ! SDL_GL_SetSwapInterval( swapInterval ) ) {
@@ -1341,7 +1481,17 @@ void GLimp_UpdateWindowSize()
 		glConfig.winHeight = fullscreenMode->h;
 	}
   #else // SDL2
-	SDL_GL_GetDrawableSize( window, &glConfig.vidWidth, &glConfig.vidHeight );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		SDL_Vulkan_GetDrawableSize( window, &glConfig.vidWidth, &glConfig.vidHeight );
+		if ( glConfig.vidWidth <= 0 || glConfig.vidHeight <= 0 ) {
+			SDL_GetWindowSize( window, &glConfig.vidWidth, &glConfig.vidHeight );
+		}
+	} else
+#endif
+	{
+		SDL_GL_GetDrawableSize( window, &glConfig.vidWidth, &glConfig.vidHeight );
+	}
 	if ( (winFlags & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN ) {
 		// real fullscreen mode => must use SDL_GetWindowDisplayMode()
 		// TODO: well, theoretically SDL_GetWindowSize() should work for fullscreen mode as well,

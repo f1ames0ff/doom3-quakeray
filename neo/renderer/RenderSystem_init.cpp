@@ -42,6 +42,10 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "framework/GameCallbacks_local.h"
 #include "framework/Game.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayBackend.h"
+#include <qray/qray.h>
+#endif
 
 // Vista OpenGL wrapper check
 #ifdef _WIN32
@@ -775,6 +779,68 @@ void R_InitOpenGL( void ) {
 	glimpParms_t	parms;
 	int				i;
 
+#ifdef D3_QUAKERAY
+	QrayBackend_LatchFromCvar();
+	if ( R_UseQuakeRay() ) {
+		common->Printf( "----- Initializing QuakeRay Renderer -----\n" );
+		if ( glConfig.isInitialized ) {
+			common->FatalError( "R_InitOpenGL called while active" );
+		}
+		tr.viewportOffset[0] = 0;
+		tr.viewportOffset[1] = 0;
+		initSortedVidModes();
+
+		for ( i = 0 ; i < 2 ; i++ ) {
+			R_GetModeInfo( &glConfig.vidWidth, &glConfig.vidHeight, r_mode.GetInteger() );
+			parms.width = glConfig.vidWidth;
+			parms.height = glConfig.vidHeight;
+			parms.fullScreen = r_fullscreen.GetBool();
+			parms.fullScreenDesktop = r_fullscreenDesktop.GetBool();
+			parms.displayHz = r_displayRefresh.GetInteger();
+			parms.multiSamples = 0;
+			parms.stereo = false;
+
+			if ( GLimp_Init( parms ) ) {
+				break;
+			}
+			if ( i == 1 ) {
+				common->FatalError( "Unable to initialize QuakeRay window" );
+			}
+			r_mode.SetInteger( 3 );
+			r_fullscreen.SetInteger( 0 );
+			r_displayRefresh.SetInteger( 0 );
+			r_multiSamples.SetInteger( 0 );
+		}
+
+		Sys_InitInput();
+		soundSystem->InitHW();
+
+		glConfig.vendor_string = "QuakeRay";
+		glConfig.renderer_string = "QuakeRaySDK Vulkan Path Tracer";
+		glConfig.version_string = QR_SDK_VERSION;
+		glConfig.extensions_string = "";
+		glConfig.maxTextureSize = 4096;
+		glConfig.maxTextureUnits = 8;
+		glConfig.maxTextureCoords = 8;
+		glConfig.maxTextureImageUnits = 8;
+		glConfig.textureCompressionAvailable = true;
+		glConfig.textureNonPowerOfTwoAvailable = true;
+		glConfig.allowARB2Path = true;
+		glConfig.isInitialized = true;
+
+		if ( !QrayBackend_Init() ) {
+			common->FatalError( "Unable to initialize QuakeRay Vulkan backend" );
+		}
+
+		vertexCache.Init();
+		r_renderer.SetModified();
+		tr.SetBackEndRenderer();
+		R_InitFrameData();
+		r_gammaInShader.ClearModified();
+		return;
+	}
+#endif
+
 	common->Printf( "----- Initializing OpenGL -----\n" );
 
 	if ( glConfig.isInitialized ) {
@@ -910,6 +976,11 @@ GL_CheckErrors
 ==================
 */
 void GL_CheckErrors( void ) {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		return;
+	}
+#endif
 	int		err;
 	char	s[64];
 	int		i;
@@ -1423,6 +1494,60 @@ If ref == NULL, session->updateScreen will be used
 ==================
 */
 void idRenderSystemLocal::TakeScreenshot( int width, int height, const char *fileName, int blends, renderView_t *ref ) {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		char safePath[MAX_OSPATH];
+		if ( !QrayBackend_SanitizeScreenshotPath( fileName, safePath, sizeof( safePath ) ) ) {
+			common->Warning( "TakeScreenshot: rejected unsafe path '%s'\n", fileName ? fileName : "" );
+			return;
+		}
+		if ( width <= 0 || height <= 0 ) {
+			return;
+		}
+
+		takingScreenshot = true;
+		byte *rgb = (byte *)R_StaticAlloc( width * height * 3 );
+		if ( QrayBackend_TakeScreenshotRgb8( width, height, ref, rgb ) ) {
+			idFile *f = NULL;
+			if ( strstr( safePath, "viewnote" ) ) {
+				f = fileSystem->OpenFileWrite( safePath, "fs_cdpath" );
+			} else {
+				f = fileSystem->OpenFileWrite( safePath );
+			}
+
+			if ( f ) {
+				if ( g_screenshotFormat == -1 ) {
+					g_screenshotFormat = cvarSystem->GetCVarInteger( "r_screenshotFormat" );
+				}
+				switch ( g_screenshotFormat ) {
+					default:
+						stbi_write_tga_to_func( WriteScreenshotForSTBIW, f, width, height, 3, rgb );
+						break;
+					case 1:
+						stbi_write_bmp_to_func( WriteScreenshotForSTBIW, f, width, height, 3, rgb );
+						break;
+					case 2:
+						stbi_write_png_compression_level = idMath::ClampInt( 0, 9, r_screenshotPngCompression.GetInteger() );
+						stbi_write_png_to_func( WriteScreenshotForSTBIW, f, width, height, 3, rgb, 3 * width );
+						break;
+					case 3:
+						stbi_write_jpg_to_func( WriteScreenshotForSTBIW, f, width, height, 3, rgb, idMath::ClampInt( 1, 100, r_screenshotJpgQuality.GetInteger() ) );
+						break;
+				}
+				fileSystem->CloseFile( f );
+			} else {
+				common->Warning( "TakeScreenshot: failed to open '%s' for writing\n", safePath );
+			}
+		} else {
+			common->Warning( "TakeScreenshot: QuakeRay async readback failed (%s)\n", safePath );
+		}
+
+		g_screenshotFormat = -1;
+		R_StaticFree( rgb );
+		takingScreenshot = false;
+		return;
+	}
+#endif
 	byte		*buffer, *swapBuffer;
 	int			i, j;
 
@@ -1642,6 +1767,12 @@ Save out a screenshot showing the stencil buffer expanded by 16x range
 ===============
 */
 void R_StencilShot( void ) {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		common->Warning( "R_StencilShot is unavailable in QuakeRay mode\n" );
+		return;
+	}
+#endif
 	byte		*buffer;
 	int			i, c;
 
@@ -2159,6 +2290,11 @@ void R_VidRestart_f( const idCmdArgs &args ) {
 	soundSystem->ShutdownHW();
 	Sys_ShutdownInput();
 	globalImages->PurgeAllImages();
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayBackend_Shutdown();
+	}
+#endif
 	// free the context and close the window
 	GLimp_Shutdown();
 	glConfig.isInitialized = false;
@@ -2182,9 +2318,14 @@ void R_VidRestart_f( const idCmdArgs &args ) {
 	R_RegenerateWorld_f( idCmdArgs() );
 
 	// check for problems
-	err = qglGetError();
-	if ( err != GL_NO_ERROR ) {
-		common->Printf( "glGetError() = 0x%x\n", err );
+#ifdef D3_QUAKERAY
+	if ( !R_UseQuakeRay() )
+#endif
+	{
+		err = qglGetError();
+		if ( err != GL_NO_ERROR ) {
+			common->Printf( "glGetError() = 0x%x\n", err );
+		}
 	}
 
 	// start sound playing again
@@ -2485,9 +2626,14 @@ void idRenderSystemLocal::InitOpenGL( void ) {
 
 		globalImages->ReloadAllImages();
 
-		err = qglGetError();
-		if ( err != GL_NO_ERROR ) {
-			common->Printf( "glGetError() = 0x%x\n", err );
+#ifdef D3_QUAKERAY
+		if ( !R_UseQuakeRay() )
+#endif
+		{
+			err = qglGetError();
+			if ( err != GL_NO_ERROR ) {
+				common->Printf( "glGetError() = 0x%x\n", err );
+			}
 		}
 	}
 }
@@ -2504,6 +2650,12 @@ void idRenderSystemLocal::ShutdownOpenGL( void ) {
 	// as the input is tied to the window, it should be shut down when the window
 	// is destroyed (relevant when starting a mod which also recreates window)
 	Sys_ShutdownInput();
+
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayBackend_Shutdown();
+	}
+#endif
 
 	// free the context and close the window
 	GLimp_Shutdown();

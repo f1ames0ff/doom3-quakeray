@@ -31,6 +31,7 @@ If you have questions concerning this license or the applicable additional terms
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <fcntl.h>
+#include <dlfcn.h>
 
 //#include <SDL_main.h> - not needed, dhewm3 doesn't currently use SDL's SDL_main
 
@@ -97,6 +98,42 @@ static void SetSavePath()
 const char* Posix_GetExePath()
 {
 	return path_exe;
+}
+
+const char* Sys_GetQrayExeDir()
+{
+	static char qray_exe_dir[PATH_MAX];
+	if (qray_exe_dir[0] != '\0') {
+		return qray_exe_dir;
+	}
+
+	const char* exePath = Posix_GetExePath();
+	char fallbackPath[PATH_MAX] = {};
+	if (!exePath || exePath[0] == '\0') {
+		ssize_t n = readlink("/proc/self/exe", fallbackPath, sizeof(fallbackPath) - 1);
+		if (n > 0) {
+			fallbackPath[n] = '\0';
+			exePath = fallbackPath;
+		} else {
+			Dl_info dlInfo{};
+			if (dladdr((const void*)&Sys_GetQrayExeDir, &dlInfo) != 0 && dlInfo.dli_fname) {
+				snprintf(fallbackPath, sizeof(fallbackPath), "%s", dlInfo.dli_fname);
+				exePath = fallbackPath;
+			}
+		}
+	}
+
+	if (exePath && exePath[0] != '\0') {
+		snprintf(qray_exe_dir, sizeof(qray_exe_dir), "%s", exePath);
+		char* slash = strrchr(qray_exe_dir, '/');
+		if (slash) {
+			slash[1] = '\0';
+			return qray_exe_dir;
+		}
+	}
+
+	snprintf(qray_exe_dir, sizeof(qray_exe_dir), "./");
+	return qray_exe_dir;
 }
 
 static void SetExecutablePath(char* exePath)

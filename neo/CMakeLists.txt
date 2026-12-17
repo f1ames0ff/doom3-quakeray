@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 2.6...3.22 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
 project(dhewm3)
 
 # TODO
@@ -28,15 +28,25 @@ if(NOT COMMAND add_compile_options)
 endif()
 
 option(LINUX_RELEASE_BINS "Set RPATH to \$ORIGIN/libs/ for Linux binary releases" OFF)
+option(QUAKERAY "Build with QuakeRaySDK path-traced renderer" ON)
+
+set(QUAKERAY_SDK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/QuakeRaySDK" CACHE PATH "QuakeRaySDK source directory")
+set(QR_NVRHI_SOURCE_DIR "" CACHE PATH "Patched NVRHI source directory")
+set(QR_JOLT_SOURCE_DIR "" CACHE PATH "Optional JoltPhysics source directory")
+set(QR_EDITOR_SHADER_DIR "${QUAKERAY_SDK_DIR}/Build" CACHE PATH "Directory containing compiled QuakeRay SPIR-V shaders")
+set(QR_FFX_VK_SO "" CACHE FILEPATH "Path to libamd_fidelityfx_vk.so")
+set(QR_FFX_FSR4_VK_SO "" CACHE FILEPATH "Optional path to amd_fidelityfx_upscaler_vk.so (FSR 4)")
+set(VULKAN_HEADERS_DIR "" CACHE PATH "Optional Vulkan headers override directory")
 
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/sys/cmake")
 
-if(LINUX_RELEASE_BINS)
-	message(STATUS "Setting RPATH to \$ORIGIN/libs/ so you can put dependencies in there")
+if(LINUX_RELEASE_BINS OR QUAKERAY)
+	message(STATUS "Setting RPATH to \$ORIGIN and \$ORIGIN/libs/")
 	set(CMAKE_SKIP_RPATH OFF CACHE BOOL "Skip RPATH" FORCE)
 	set(CMAKE_INSTALL_RPATH_USE_LINK_PATH FALSE)
 	set(CMAKE_BUILD_WITH_INSTALL_RPATH TRUE)
-	set(CMAKE_INSTALL_RPATH "$ORIGIN/libs")
+	set(CMAKE_BUILD_RPATH "$ORIGIN;$ORIGIN/libs")
+	set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/libs")
 	set(ldflags "${ldflags} -Wl,-z,origin") # not sure this is even needed, but shouldn't hurt
 else()
 	set(CMAKE_SKIP_RPATH ON CACHE BOOL "Skip RPATH" FORCE)
@@ -195,6 +205,87 @@ endif()
 
 # libs
 find_package(OpenAL REQUIRED)
+
+if(QUAKERAY)
+	if(NOT EXISTS "${QUAKERAY_SDK_DIR}/CMakeLists.txt")
+		message(FATAL_ERROR "QuakeRaySDK missing at ${QUAKERAY_SDK_DIR}. Run git submodule update --init --recursive.")
+	endif()
+	if(NOT QR_NVRHI_SOURCE_DIR OR NOT EXISTS "${QR_NVRHI_SOURCE_DIR}/CMakeLists.txt")
+		message(FATAL_ERROR "Set -DQR_NVRHI_SOURCE_DIR=/path/to/patched/nvrhi when QUAKERAY=ON")
+	endif()
+	if(NOT TARGET OpenAL::OpenAL AND OPENAL_LIBRARY)
+		add_library(OpenAL::OpenAL UNKNOWN IMPORTED)
+		set_target_properties(OpenAL::OpenAL PROPERTIES
+			IMPORTED_LOCATION "${OPENAL_LIBRARY}"
+			INTERFACE_INCLUDE_DIRECTORIES "${OPENAL_INCLUDE_DIR}")
+	endif()
+
+	find_package(Vulkan REQUIRED)
+	find_package(Threads REQUIRED)
+	if(UNIX AND NOT APPLE)
+		find_package(X11 REQUIRED)
+	endif()
+
+	set(_d3_prev_cxx_std "${CMAKE_CXX_STANDARD}")
+	set(_d3_prev_cxx_req "${CMAKE_CXX_STANDARD_REQUIRED}")
+	set(_d3_prev_cxx_ext "${CMAKE_CXX_EXTENSIONS}")
+	set(_d3_prev_pic "${CMAKE_POSITION_INDEPENDENT_CODE}")
+	set(_d3_prev_ipo "${CMAKE_INTERPROCEDURAL_OPTIMIZATION}")
+
+	# Isolate C++20 ray-tracing libraries from dhewm3's later -ffinite-math-only and -fvisibility=hidden.
+	set(CMAKE_CXX_STANDARD 20)
+	set(CMAKE_CXX_STANDARD_REQUIRED ON)
+	set(CMAKE_CXX_EXTENSIONS OFF)
+	set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+
+	if(NOT TARGET nvrhi)
+		set(NVRHI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+		set(NVRHI_INSTALL OFF CACHE BOOL "" FORCE)
+		set(NVRHI_WITH_VULKAN ON CACHE BOOL "" FORCE)
+		set(NVRHI_WITH_DX11 OFF CACHE BOOL "" FORCE)
+		set(NVRHI_WITH_DX12 OFF CACHE BOOL "" FORCE)
+		set(NVRHI_WITH_VALIDATION ON CACHE BOOL "" FORCE)
+		set(NVRHI_FETCH_VULKAN_HEADERS OFF CACHE BOOL "" FORCE)
+		add_subdirectory("${QR_NVRHI_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/nvrhi")
+	endif()
+	if(TARGET nvrhi AND VULKAN_HEADERS_DIR AND EXISTS "${VULKAN_HEADERS_DIR}/vulkan/vulkan.h")
+		target_include_directories(nvrhi BEFORE PUBLIC "${VULKAN_HEADERS_DIR}")
+	endif()
+	if(TARGET nvrhi_vk AND VULKAN_HEADERS_DIR AND EXISTS "${VULKAN_HEADERS_DIR}/vulkan/vulkan.h")
+		target_include_directories(nvrhi_vk BEFORE PUBLIC "${VULKAN_HEADERS_DIR}")
+	endif()
+
+	set(QR_BUILD_EDITOR ON CACHE BOOL "" FORCE)
+	set(QR_BUILD_AUDIO ON CACHE BOOL "" FORCE)
+	set(QR_BUILD_DISMEMBER ON CACHE BOOL "" FORCE)
+	set(QR_BUILD_PHYSICS ON CACHE BOOL "" FORCE)
+	set(QR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+	set(QR_EDITOR_ADAPTER_SOURCES
+		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3EditorAdapter.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ImageDecoder.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Material.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Model.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Proc.cpp"
+		CACHE STRING "Doom 3 editor format adapter sources" FORCE)
+	set(QR_EDITOR_ADAPTER_INCLUDE_DIRS
+		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray"
+		CACHE STRING "Doom 3 editor format adapter include dirs" FORCE)
+
+	if(NOT TARGET qray::renderer)
+		add_subdirectory("${QUAKERAY_SDK_DIR}" "${CMAKE_BINARY_DIR}/qray_sdk")
+	endif()
+	if(TARGET quakerayeditor)
+		set_target_properties(quakerayeditor PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+	endif()
+
+	set(CMAKE_CXX_STANDARD "${_d3_prev_cxx_std}")
+	set(CMAKE_CXX_STANDARD_REQUIRED "${_d3_prev_cxx_req}")
+	set(CMAKE_CXX_EXTENSIONS "${_d3_prev_cxx_ext}")
+	set(CMAKE_POSITION_INDEPENDENT_CODE "${_d3_prev_pic}")
+	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION "${_d3_prev_ipo}")
+endif()
+
 include_directories(${OPENAL_INCLUDE_DIR})
 
 if (SDL3)
@@ -216,6 +307,9 @@ elseif (SDL2)
 	endif()
 	find_package(SDL2 REQUIRED)
 	include_directories(${SDL2_INCLUDE_DIR})
+	if(EXISTS "${SDL2_INCLUDE_DIR}/../x86_64-linux-gnu")
+		include_directories("${SDL2_INCLUDE_DIR}/../x86_64-linux-gnu")
+	endif()
 	set(SDLx_LIBRARY ${SDL2_LIBRARY})
 else()
 	# skip SDLmain
@@ -1351,6 +1445,180 @@ endif()
 		${SDLx_LIBRARY}
 		${sys_libs}
 	)
+
+	if(QUAKERAY)
+		add_library(d3_qray_adapter STATIC
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3EditorAdapter.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ImageDecoder.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Material.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Model.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Proc.cpp"
+		)
+		target_compile_features(d3_qray_adapter PRIVATE cxx_std_20)
+		target_include_directories(d3_qray_adapter PRIVATE
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray"
+			"${QUAKERAY_SDK_DIR}/editor"
+			"${QUAKERAY_SDK_DIR}/Include"
+			"${QUAKERAY_SDK_DIR}/Source/Stb"
+		)
+		target_link_libraries(d3_qray_adapter PUBLIC qray::dismember)
+		if(D3_COMPILER_IS_GCC_OR_CLANG)
+			target_compile_options(d3_qray_adapter PRIVATE -fno-finite-math-only)
+		endif()
+
+		find_package(Threads REQUIRED)
+		add_executable(qray_d3_parity_tests
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ParityTests.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3QrayParamRegistry.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorDtalPipeline.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorLightSelection.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorMaterial.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorOverlayPipeline.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorSession.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorSettings.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorSpatial.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/Scene.cpp"
+			"${QUAKERAY_SDK_DIR}/Source/Stb/stb_image.cpp"
+		)
+		target_compile_features(qray_d3_parity_tests PRIVATE cxx_std_20)
+		target_include_directories(qray_d3_parity_tests PRIVATE
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray"
+			"${QUAKERAY_SDK_DIR}/editor"
+			"${QUAKERAY_SDK_DIR}/Include"
+			"${QUAKERAY_SDK_DIR}/Source/Stb"
+		)
+		target_link_libraries(qray_d3_parity_tests PRIVATE
+			d3_qray_adapter
+			qray::renderer
+			qray::dismember
+			qray::physics
+			qray::audio
+			Threads::Threads
+		)
+		if(D3_COMPILER_IS_GCC_OR_CLANG)
+			target_compile_options(qray_d3_parity_tests PRIVATE -fno-finite-math-only)
+		endif()
+
+		add_library(d3_qray_runtime STATIC
+			"${QUAKERAY_SDK_DIR}/editor/EditorSession.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorMaterial.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorSettings.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorSpatial.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorOverlayPipeline.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorDtalPipeline.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorSceneRuntime.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorLightSelection.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorParticles.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/EditorDecorations.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/Scene.cpp"
+			"${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayAudio.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayBackend.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayConsole.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3QrayParamRegistry.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayScene.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayDynamics.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayEffects.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayLights.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayPhysics.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayUi.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/sys/qray_surface_x11.cpp"
+		)
+		target_compile_features(d3_qray_runtime PRIVATE cxx_std_20)
+		target_compile_definitions(d3_qray_runtime PRIVATE
+			D3_QUAKERAY=1
+			QR_STATIC
+			QR_USE_SURFACE_XLIB
+		)
+		if(HARDLINK_GAME)
+			target_compile_definitions(d3_qray_runtime PRIVATE ${TOOLS_DEFINES})
+		else()
+			target_compile_definitions(d3_qray_runtime PRIVATE __DOOM_DLL__ ${TOOLS_DEFINES})
+		endif()
+		target_include_directories(d3_qray_runtime PRIVATE
+			"${CMAKE_CURRENT_SOURCE_DIR}"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray"
+			"${CMAKE_CURRENT_SOURCE_DIR}/libs/imgui"
+			"${QUAKERAY_SDK_DIR}/editor"
+			"${QUAKERAY_SDK_DIR}/Include"
+			"${QUAKERAY_SDK_DIR}/Source/Stb"
+		)
+		if(D3_COMPILER_IS_GCC_OR_CLANG)
+			target_compile_options(d3_qray_runtime PRIVATE -fno-finite-math-only)
+		endif()
+		target_link_libraries(d3_qray_runtime PRIVATE
+			qray::renderer
+			qray::audio
+			qray::dismember
+			qray::physics
+			d3_qray_adapter
+			${SDLx_LIBRARY}
+			Threads::Threads
+			${CMAKE_DL_LIBS}
+		)
+		if(UNIX AND NOT APPLE)
+			target_link_libraries(d3_qray_runtime PRIVATE X11::X11)
+		endif()
+
+		target_compile_definitions(${DHEWM3BINARY} PRIVATE
+			D3_QUAKERAY=1
+			QR_STATIC
+			QR_USE_SURFACE_XLIB
+		)
+		target_include_directories(${DHEWM3BINARY} PRIVATE "${QUAKERAY_SDK_DIR}/Include")
+		target_link_libraries(${DHEWM3BINARY}
+			d3_qray_runtime
+			d3_qray_adapter
+			qray::renderer
+			qray::audio
+			qray::dismember
+			qray::physics
+		)
+
+		set(_qray_deploy_cmds)
+		if(QR_EDITOR_SHADER_DIR AND EXISTS "${QR_EDITOR_SHADER_DIR}")
+			list(APPEND _qray_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/shaders"
+				COMMAND ${CMAKE_COMMAND} -E copy_directory "${QR_EDITOR_SHADER_DIR}" "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/shaders")
+		endif()
+		if(EXISTS "${QUAKERAY_SDK_DIR}/Assets/textures/BlueNoise_LDR_RGBA_128.png")
+			list(APPEND _qray_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/textures"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different
+					"${QUAKERAY_SDK_DIR}/Assets/textures/BlueNoise_LDR_RGBA_128.png"
+					"$<TARGET_FILE_DIR:${DHEWM3BINARY}>/textures/BlueNoise_LDR_RGBA_128.png")
+		endif()
+		if(EXISTS "${QUAKERAY_SDK_DIR}/Assets/textures/WaterNormal_n.png")
+			list(APPEND _qray_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/textures"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different
+					"${QUAKERAY_SDK_DIR}/Assets/textures/WaterNormal_n.png"
+					"$<TARGET_FILE_DIR:${DHEWM3BINARY}>/textures/WaterNormal_n.png")
+		endif()
+		if(EXISTS "${QUAKERAY_SDK_DIR}/Assets/audio/quakeray-neutral.mhr")
+			list(APPEND _qray_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/hrtf"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different
+					"${QUAKERAY_SDK_DIR}/Assets/audio/quakeray-neutral.mhr"
+					"$<TARGET_FILE_DIR:${DHEWM3BINARY}>/hrtf/quakeray-neutral.mhr")
+		endif()
+		if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+			list(APPEND _qray_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/ffx"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_VK_SO}" "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/libamd_fidelityfx_vk.so"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_VK_SO}" "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/ffx/libamd_fidelityfx_vk.so")
+		endif()
+		if(QR_FFX_FSR4_VK_SO AND EXISTS "${QR_FFX_FSR4_VK_SO}")
+			list(APPEND _qray_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/ffx"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_FSR4_VK_SO}" "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/amd_fidelityfx_upscaler_vk.so"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_FSR4_VK_SO}" "$<TARGET_FILE_DIR:${DHEWM3BINARY}>/ffx/amd_fidelityfx_upscaler_vk.so")
+		endif()
+		if(_qray_deploy_cmds)
+			add_custom_command(TARGET ${DHEWM3BINARY} POST_BUILD ${_qray_deploy_cmds})
+		endif()
+	endif()
 
 	if(NOT APPLE AND NOT WIN32)
 		install(TARGETS ${DHEWM3BINARY}

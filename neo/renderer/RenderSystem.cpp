@@ -37,6 +37,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayBackend.h"
+#endif
 
 idRenderSystemLocal	tr;
 idRenderSystem	*renderSystem = &tr;
@@ -927,6 +930,39 @@ void idRenderSystemLocal::CaptureRenderToFile( const char *fileName, bool fixAlp
 	if ( !glConfig.isInitialized ) {
 		return;
 	}
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		char safePath[MAX_OSPATH];
+		if ( !QrayBackend_SanitizeScreenshotPath( fileName, safePath, sizeof( safePath ) ) ) {
+			common->Warning( "CaptureRenderToFile: rejected unsafe path '%s'\n", fileName ? fileName : "" );
+			return;
+		}
+
+		renderCrop_t *rc = &renderCrops[currentRenderCrop];
+		guiModel->EmitFullScreen();
+		guiModel->Clear();
+		R_IssueRenderCommands();
+
+		if ( rc->width <= 0 || rc->height <= 0 ) {
+			return;
+		}
+		byte *rgba = (byte *)R_StaticAlloc( rc->width * rc->height * 4 );
+		if ( QrayBackend_CaptureCurrentRenderRgba8( rc->width, rc->height, rgba ) ) {
+			if ( fixAlpha ) {
+				const int total = rc->width * rc->height;
+				for ( int i = 0; i < total; ++i ) {
+					rgba[i * 4 + 3] = 0xff;
+				}
+			}
+			// Vulkan async readback rows are top-down; R_WriteTGA writes top-down when flipVertical=false.
+			R_WriteTGA( safePath, rgba, rc->width, rc->height, false );
+		} else {
+			common->Warning( "CaptureRenderToFile: QuakeRay async readback failed (%s)\n", safePath );
+		}
+		R_StaticFree( rgba );
+		return;
+	}
+#endif
 
 	renderCrop_t *rc = &renderCrops[currentRenderCrop];
 

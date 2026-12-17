@@ -279,6 +279,12 @@ public:
 	idImage *			hashNext;				// for hash chains to speed lookup
 
 	int					refCount;				// overall ref count
+#ifdef D3_QUAKERAY
+	uint32_t			qrayMaterial;
+	int					qrayTexWidth;
+	int					qrayTexHeight;
+	byte *				qrayPixels;
+#endif
 };
 
 ID_INLINE idImage::idImage() {
@@ -310,6 +316,12 @@ ID_INLINE idImage::idImage() {
 	cacheUsagePrev = cacheUsageNext = NULL;
 	hashNext = NULL;
 	refCount = 0;
+#ifdef D3_QUAKERAY
+	qrayMaterial = 0;
+	qrayTexWidth = 0;
+	qrayTexHeight = 0;
+	qrayPixels = NULL;
+#endif
 }
 
 
