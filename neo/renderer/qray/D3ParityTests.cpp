@@ -6,6 +6,7 @@
 #include "D3Model.h"
 #include "D3Proc.h"
 #include "D3QrayParamRegistry.h"
+#include "QrayStainsCore.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
@@ -4851,6 +4852,87 @@ nodes { 1
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void RunSurfaceStainBridgeTests()
+{
+    std::cout << "\n=== Surface Stain Bridge Tests ===\n";
+
+    using qrayd3::ClassifyStainMaterial;
+    Expect(ClassifyStainMaterial("textures/decals/dsplat2") == QR_SURFACE_STAIN_BLOOD,
+           "stain classifier: monster blood splat dsplat2 -> BLOOD");
+    Expect(ClassifyStainMaterial("textures/decals/dsplat11") == QR_SURFACE_STAIN_BLOOD,
+           "stain classifier: monster blood splat dsplat11 -> BLOOD");
+    Expect(ClassifyStainMaterial("textures/decals/ballburn01") == QR_SURFACE_STAIN_SCORCH,
+           "stain classifier: explosion scorch ballburn01 -> SCORCH");
+    Expect(ClassifyStainMaterial("textures/decals/ballburn_plasma") == QR_SURFACE_STAIN_SCORCH,
+           "stain classifier: plasma scorch ballburn_plasma -> SCORCH");
+    Expect(ClassifyStainMaterial("textures/decals/bfg_wallmark") == QR_SURFACE_STAIN_SCORCH,
+           "stain classifier: BFG wallmark -> SCORCH");
+    Expect(ClassifyStainMaterial("textures/decals/bulleth02") == QR_SURFACE_STAIN_NONE,
+           "stain classifier: bulleth02 remains classic decal");
+    Expect(ClassifyStainMaterial("textures/decals/testbulletglass1") == QR_SURFACE_STAIN_NONE,
+           "stain classifier: glass bullet decal remains classic decal");
+    Expect(ClassifyStainMaterial("textures/decals/chainsawh02") == QR_SURFACE_STAIN_NONE,
+           "stain classifier: chainsaw strike decal remains classic decal");
+
+    std::vector<qrayd3::StainRecord> records;
+    qrayd3::StainRecord blood{};
+    blood.info.position = { { 1.25f, -2.5f, 3.75f } };
+    blood.info.normal = { { 0.0f, 0.0f, 1.0f } };
+    blood.info.radius = 0.32f;
+    blood.info.color = { { 0.068f, 0.0f, 0.0f } };
+    blood.info.opacity = 0.55f;
+    blood.info.wetness = 0.85f;
+    blood.info.heat = 0.0f;
+    blood.info.kind = QR_SURFACE_STAIN_BLOOD;
+    blood.info.seed = 1234u;
+    blood.stampTimeSec = 10.0;
+    records.push_back(blood);
+
+    qrayd3::StainRecord scorch{};
+    scorch.info.position = { { -4.0f, 5.0f, 0.5f } };
+    scorch.info.normal = { { 0.0f, -3.0f, 4.0f } }; // intentionally non-unit; deserialize normalizes
+    scorch.info.radius = 0.40f;
+    scorch.info.color = { { 0.022f, 0.020f, 0.018f } };
+    scorch.info.opacity = 0.75f;
+    scorch.info.wetness = 0.0f;
+    scorch.info.heat = 0.50f;
+    scorch.info.kind = QR_SURFACE_STAIN_SCORCH;
+    scorch.info.seed = 5678u;
+    scorch.stampTimeSec = 19.0;
+    records.push_back(scorch);
+
+    std::vector<uint8_t> blob;
+    Expect(qrayd3::SerializeStainJournal(records, 20.0, blob),
+           "stain journal serializes");
+    Expect(blob.size() == qrayd3::kStainJournalHeaderBytes + 2u * qrayd3::kStainRecordBytes,
+           "stain journal byte size matches header + records");
+
+    std::vector<qrayd3::StainRecord> restored;
+    Expect(qrayd3::DeserializeStainJournal(blob.data(), blob.size(), 30.0, restored),
+           "stain journal round-trips");
+    Expect(restored.size() == 2u &&
+               restored[0].info.kind == QR_SURFACE_STAIN_BLOOD &&
+               restored[0].info.seed == 1234u &&
+               std::fabs(restored[0].info.position.data[0] - 1.25f) < 1e-5f &&
+               std::fabs(restored[0].info.opacity - 0.55f) < 1e-5f,
+           "stain journal restores position/opacity/kind/seed");
+    Expect(std::fabs(restored[0].info.wetness - 0.67f) < 1e-4f,
+           "stain journal bakes wetness decay at save time (0.85 - 10s*0.018 = 0.67)");
+    Expect(std::fabs(restored[1].info.heat - 0.39f) < 1e-4f,
+           "stain journal bakes heat decay at save time (0.50 - 1s*0.11 = 0.39)");
+    Expect(std::fabs(restored[1].info.normal.data[1] + 0.6f) < 1e-5f &&
+               std::fabs(restored[1].info.normal.data[2] - 0.8f) < 1e-5f,
+           "stain journal normalizes restored normals");
+    const float finishWet = qrayd3::StainEffectiveWetness(restored[0], 32.0);
+    Expect(std::fabs(finishWet - 0.634f) < 1e-4f,
+           "restored stains continue decaying after load (0.67 - 2s*0.018 = 0.634)");
+
+    std::vector<uint8_t> truncated(blob.begin(), blob.end() - 1);
+    Expect(!qrayd3::DeserializeStainJournal(truncated.data(), truncated.size(), 30.0, restored) &&
+               restored.empty(),
+           "stain journal rejects truncated/corrupt blobs");
+}
+
 void RunSingleSlotWorkerTests()
 {
     std::cout << "\n=== Single-Slot Acquire Worker Tests ===\n";
@@ -4956,6 +5038,7 @@ int main(int argc, char **argv)
     RunQrayParamRegistryCompletenessTests();
     RunRigidInstancingHelperTests();
     RunEyeballAndDecalSpectrumBugTests();
+    RunSurfaceStainBridgeTests();
     RunSingleSlotWorkerTests();
 
     if (gFailures == 0)

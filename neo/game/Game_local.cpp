@@ -3943,7 +3943,11 @@ void idGameLocal::BloodSplat( const idVec3 &origin, const idVec3 &dir, float siz
 	trm.SetupPolygon( verts, 4 );
 	mdl.LoadModel( trm );
 	clip.Translation( results, origin, origin + dir * 64.0f, &mdl, mat3_identity, CONTENTS_SOLID, NULL );
-	ProjectDecal( results.endpos, dir, 2.0f * size, true, size, material );
+	idVec3 decalDir = dir;
+	if ( results.c.normal.LengthSqr() > 0.5f ) {
+		decalDir = -results.c.normal;
+	}
+	ProjectDecal( results.endpos, decalDir, 2.0f * size, true, size, material );
 }
 
 /*

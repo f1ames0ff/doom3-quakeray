@@ -38,6 +38,11 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/qray/QrayGameplayFx.h"
 #endif
 
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayScene.h"
+#include "renderer/qray/QrayStains.h"
+#endif
+
 /*
 ===================
 R_ListRenderLightDefs_f
@@ -521,6 +526,12 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 	// get the world areas touched by the projection volume
 	numAreas = BoundsInAreas( info.projectionBounds, areas, 10 );
 
+#ifdef D3_QUAKERAY
+	const bool convertToStain = QrayStains_ShouldConvertMaterial( material->GetName() );
+	bool stainAttempted = false;
+	bool stainStamped = false;
+#endif
+
 	// check all areas for models
 	for ( i = 0; i < numAreas; i++ ) {
 
@@ -547,6 +558,22 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 			if ( !info.projectionBounds.IntersectsBounds( bounds ) ) {
 				continue;
 			}
+
+#ifdef D3_QUAKERAY
+			// Blood/scorch on static world geometry becomes a persistent RT
+			// surface stain instead of a raster decal. Moving brush entities
+			// keep classic decals because CPU stains only address static space.
+			if ( convertToStain &&
+				( model->IsStaticWorldModel() || QrayScene_IsBakedStaticEntity( def ) ) ) {
+				if ( !stainAttempted ) {
+					stainAttempted = true;
+					stainStamped = QrayStains_StampDecal( winding, projectionOrigin, parallel, fadeDepth, material );
+				}
+				if ( stainStamped ) {
+					continue;
+				}
+			}
+#endif
 
 			// transform the bounding planes, fade planes and texture axis into local space
 			idRenderModelDecal::GlobalProjectionInfoToLocal( localInfo, info, def->parms.origin, def->parms.axis );

@@ -1521,6 +1521,7 @@ endif()
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayDynamics.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayEffects.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGameplayFx.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayStains.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayLights.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayPhysics.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayUi.cpp"
