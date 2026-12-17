@@ -37,6 +37,10 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "framework/Session_local.h"
 
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayStains.h"
+#endif
+
 #if defined(__AROS__)
 #define CDKEY_FILEPATH CDKEY_FILE
 #define XPKEY_FILEPATH XPKEY_FILE
@@ -1649,6 +1653,12 @@ void idSessionLocal::ExecuteMapChange( bool noFadeWipe ) {
 		common->Error( "couldn't load %s", fullMapName.c_str() );
 	}
 
+#ifdef D3_QUAKERAY
+	// New map starts with a clean RT stain tile map; a savegame restores its
+	// appended stain state below after the game state has been read.
+	QrayStains_ResetForMap();
+#endif
+
 	// for the synchronous networking we needed to roll the angles over from
 	// level to level, but now we can just clear everything
 	usercmdGen->InitForNewMap();
@@ -1672,6 +1682,10 @@ void idSessionLocal::ExecuteMapChange( bool noFadeWipe ) {
 
 			game->SetServerInfo( mapSpawnData.serverInfo );
 			game->InitFromNewMap( fullMapName + ".map", rw, sw, idAsyncNetwork::server.IsActive(), idAsyncNetwork::client.IsActive(), Sys_Milliseconds() );
+		} else {
+#ifdef D3_QUAKERAY
+			QrayStains_ReadSavegameState( savegameFile );
+#endif
 		}
 	} else {
 		game->SetServerInfo( mapSpawnData.serverInfo );
@@ -2002,6 +2016,11 @@ bool idSessionLocal::SaveGame( const char *saveName, bool autosave, const char* 
 
 	// let the game save its state
 	game->SaveGame( fileOut );
+
+#ifdef D3_QUAKERAY
+	// Append QuakeRay persistent surface-stain tile state after the game data.
+	QrayStains_WriteSavegameState( fileOut );
+#endif
 
 	// close the sava game file
 	fileSystem->CloseFile( fileOut );

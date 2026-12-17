@@ -14,6 +14,7 @@
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
+#include "renderer/qray/QrayStains.h"
 
 #include <EditorDecorations.h>
 #include <EditorOverlayPipeline.h>
@@ -731,6 +732,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
     QrayPhysics_OnWorldFreed();
+    QrayStains_ResetForMap();
 
     if (QrInstance inst = QrayBackend_GetInstance())
     {

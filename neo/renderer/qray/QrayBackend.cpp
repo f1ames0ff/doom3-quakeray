@@ -13,6 +13,7 @@
 #include "renderer/qray/QrayScene.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayStains.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/D3DynamicWinding.h"
@@ -174,6 +175,16 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                        cp.composeOpticalMs, cp.postFinishMs, cp.postCopyMs);
     }
 
+    QrSurfaceStainStats stainStats{};
+    if (qrGetSurfaceStainStats(g_instance, &stainStats) == QR_SUCCESS)
+    {
+        uint32_t pending = 0u;
+        uint32_t journal = 0u;
+        QrayStains_GetCounts(pending, journal);
+        common->Printf("  Stains: activeTiles=%u/%u queued=%u journal=%u\n",
+                       stainStats.activeTiles, stainStats.maxTiles, pending, journal);
+    }
+
     const EditorSceneRuntime &rt = QrayScene_GetRuntime();
     uint64_t ignoreFpvLightId = 0ull;
     QrayLights_GetIgnoreFpvShadowLightId(&ignoreFpvLightId);
@@ -197,6 +208,16 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                    g_cpuStageTimings.physMs, g_cpuStageTimings.lightsMs,
                    g_cpuStageTimings.fxMs, g_cpuStageTimings.audioMs,
                    g_cpuStageTimings.drawMs);
+}
+
+void Cmd_QrayClearStains_f(const idCmdArgs &)
+{
+    if (!common)
+    {
+        return;
+    }
+    QrayStains_ClearAll();
+    common->Printf("QuakeRay: surface stains cleared\n");
 }
 
 void Cmd_QrayProbe_f(const idCmdArgs &)
@@ -507,6 +528,7 @@ void EndQrayFrameUiOnly()
 
     BuildEditorFrameParams(g_editorSettings, sunDir, moonDir, 0.0f, 0.0f, viewerPos, nullptr,
                            g_frameParams);
+    g_frameParams.textures.surfaceStainWetReflections = QR_TRUE;
     RebindFrameParamPointers();
 
     const uint32_t evenWidth = static_cast<uint32_t>(std::max(2, glConfig.vidWidth & ~1));
@@ -611,6 +633,7 @@ void EndQrayFrameWorld3D()
     EditorSceneRuntime &runtime = QrayScene_GetRuntime();
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
+    g_frameParams.textures.surfaceStainWetReflections = QR_TRUE;
     float customMinLum = 0.0f;
     if (QrayScene_HasCustomMinLuminance(&customMinLum))
     {
@@ -911,6 +934,8 @@ bool QrayBackend_Init(void)
                               "print QuakeRay path-tracer and LightGrid stats");
         cmdSystem->AddCommand("qray_probe", Cmd_QrayProbe_f, CMD_FL_RENDERER,
                               "raycast view center against static QuakeRay scene geometry");
+        cmdSystem->AddCommand("qray_clearStains", Cmd_QrayClearStains_f, CMD_FL_RENDERER,
+                              "clear persistent QuakeRay surface stains");
         g_cmdRegistered = true;
     }
 
@@ -939,6 +964,7 @@ void QrayBackend_Shutdown(void)
     }
 
     g_acquireWorker.Stop();
+    QrayStains_OnBackendReset();
     QrayScene_DestroyGpuResources();
     QrayUi_DestroyGpuResources();
 
@@ -1188,6 +1214,7 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const auto t4 = std::chrono::steady_clock::now();
 
                     QrayEffects_UploadView(vd);
+                    QrayStains_Flush(g_instance, frameDt);
                     const auto t5 = std::chrono::steady_clock::now();
 
                     QrayAudio_UpdateRoomProbeMainThread(g_main3DView.origin, vd->floatTime);
