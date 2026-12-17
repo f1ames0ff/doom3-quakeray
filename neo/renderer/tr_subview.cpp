@@ -29,6 +29,8 @@ If you have questions concerning this license or the applicable additional terms
 #include "sys/platform.h"
 
 #include "renderer/tr_local.h"
+#include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/D3FrontendPolicy.h"
 
 typedef struct {
 	idVec3		origin;
@@ -581,6 +583,10 @@ bool R_GenerateSubViews( void ) {
 
 	// for testing the performance hit
 	if ( r_skipSubviews.GetBool() ) {
+		return false;
+	}
+
+	if ( !ResolveD3GlFrontendPolicy( R_UseQuakeRay() ).runSubViews ) {
 		return false;
 	}
 
