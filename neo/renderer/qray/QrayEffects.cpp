@@ -13,6 +13,7 @@
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayGameplayDistortions.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorSceneRuntime.h>
@@ -1329,6 +1330,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         g_lumaAlphaMats.clear();
         g_imageHasAlphaCache.clear();
         g_fxMaterialParamsCache.clear();
+        QrayGameplayDistortions_Reset();
         g_fxInstance = inst;
     }
 
@@ -1531,12 +1533,18 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
                              cand.colorScale, cand.useScreenEmission, cand.emissiveScale);
     }
 
-    // Pass 4: Distortions
+    // Pass 4: Distortions (authored/editor primitives first, then gameplay combat FX)
+    const size_t maxGameplayDistortions =
+        distortions.size() < QR_MAX_DISTORTION_PRIMITIVES
+            ? QR_MAX_DISTORTION_PRIMITIVES - distortions.size()
+            : 0u;
+    QrayGameplayDistortions_AppendForView(vd, distortions, maxGameplayDistortions);
     QrayScene_GetRuntime().UploadDistortions(inst, &distortions);
 }
 
 void QrayEffects_DestroyGpuResources(void)
 {
+    QrayGameplayDistortions_Reset();
     QrInstance activeInst = QrayBackend_GetInstance();
     if (g_fxInstance != nullptr && activeInst != nullptr && g_fxInstance == activeInst)
     {

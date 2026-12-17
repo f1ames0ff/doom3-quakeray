@@ -1470,6 +1470,7 @@ endif()
 		add_executable(qray_d3_parity_tests
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ParityTests.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3QrayParamRegistry.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGameplayDistortions.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/EditorDtalPipeline.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/EditorLightSelection.cpp"
@@ -1520,6 +1521,8 @@ endif()
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayScene.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayDynamics.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayEffects.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGameplayDistortions.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGameplayDistortionsRuntime.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayLights.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayPhysics.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayUi.cpp"
