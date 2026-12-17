@@ -1,6 +1,7 @@
 #include "Assets.h"
 #include "D3DynamicWinding.h"
 #include "D3EditorAdapter.h"
+#include "D3FrontendPolicy.h"
 #include "D3ImageDecoder.h"
 #include "D3Material.h"
 #include "D3Model.h"
@@ -4932,6 +4933,52 @@ void RunSingleSlotWorkerTests()
            "worker Stop()/Start()/Stop() restart cycle completes cleanly");
 }
 
+void RunFrontendPolicyTests()
+{
+    std::cout << "\n=== OpenGL Frontend Skip Policy Tests ===\n";
+    const D3GlFrontendPolicy qrayPolicy = ResolveD3GlFrontendPolicy(true);
+    Expect(!qrayPolicy.runLightScissorsAndInteractions &&
+               !qrayPolicy.runModelInteractions &&
+               !qrayPolicy.runRemoveUnnecessaryViewLights &&
+               !qrayPolicy.runSubViews &&
+               !qrayPolicy.runGenerateAllInteractions &&
+               !qrayPolicy.uploadAmbientAndIndexCache,
+           "QuakeRay frontend policy disables all 6 legacy OpenGL interaction/subview/cache paths");
+
+    const D3GlFrontendPolicy glPolicy = ResolveD3GlFrontendPolicy(false);
+    Expect(glPolicy.runLightScissorsAndInteractions &&
+               glPolicy.runModelInteractions &&
+               glPolicy.runRemoveUnnecessaryViewLights &&
+               glPolicy.runSubViews &&
+               glPolicy.runGenerateAllInteractions &&
+               glPolicy.uploadAmbientAndIndexCache,
+           "Legacy OpenGL frontend policy keeps all 6 paths enabled");
+
+    const D3QrayAmbientPrep regularMesh = ResolveD3QrayAmbientPrep(false, false, true, false);
+    Expect(!regularMesh.deriveTangentsNoPlanes && !regularMesh.touchFallbackAmbientCache,
+           "Normal mesh skips deform tangents and fallback ambientCache touch");
+
+    const D3QrayAmbientPrep deformNeedsTangents = ResolveD3QrayAmbientPrep(true, false, true, false);
+    Expect(deformNeedsTangents.deriveTangentsNoPlanes && !deformNeedsTangents.touchFallbackAmbientCache,
+           "Deform mesh with uncomputed tangents requests plane-free tangent derivation");
+
+    const D3QrayAmbientPrep deformAlreadyReady = ResolveD3QrayAmbientPrep(true, true, true, true);
+    Expect(!deformAlreadyReady.deriveTangentsNoPlanes && !deformAlreadyReady.touchFallbackAmbientCache,
+           "Deform mesh with cached tangents and verts skips both tangent derivation and cache touch");
+
+    const D3QrayAmbientPrep fallbackCacheOnly = ResolveD3QrayAmbientPrep(false, false, false, true);
+    Expect(!fallbackCacheOnly.deriveTangentsNoPlanes && fallbackCacheOnly.touchFallbackAmbientCache,
+           "Vertexless ambientCache surface keeps ambientCache alive without deriving tangents");
+
+    const D3QrayAmbientPrep vertexlessDeform = ResolveD3QrayAmbientPrep(true, false, false, true);
+    Expect(!vertexlessDeform.deriveTangentsNoPlanes && vertexlessDeform.touchFallbackAmbientCache,
+           "Vertexless deform touches ambientCache and safely skips tangent derivation");
+
+    const D3QrayAmbientPrep emptyGeom = ResolveD3QrayAmbientPrep(false, false, false, false);
+    Expect(!emptyGeom.deriveTangentsNoPlanes && !emptyGeom.touchFallbackAmbientCache,
+           "Vertexless geometry without ambientCache requests neither tangents nor touch");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -4957,6 +5004,7 @@ int main(int argc, char **argv)
     RunRigidInstancingHelperTests();
     RunEyeballAndDecalSpectrumBugTests();
     RunSingleSlotWorkerTests();
+    RunFrontendPolicyTests();
 
     if (gFailures == 0)
     {

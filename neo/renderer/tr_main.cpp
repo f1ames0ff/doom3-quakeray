@@ -40,6 +40,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/tr_local.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDynamics.h"
+#include "renderer/qray/D3FrontendPolicy.h"
 
 //====================================================================
 
@@ -1142,7 +1143,9 @@ void R_RenderView( viewDef_t *parms ) {
 	}
 
 	// any viewLight that didn't have visible surfaces can have it's shadows removed
-	R_RemoveUnecessaryViewLights();
+	if ( ResolveD3GlFrontendPolicy( R_UseQuakeRay() ).runRemoveUnnecessaryViewLights ) {
+		R_RemoveUnecessaryViewLights();
+	}
 
 	// sort all the ambient surfaces for translucency ordering
 	R_SortDrawSurfs();
