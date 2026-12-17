@@ -13,6 +13,7 @@
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorSceneRuntime.h>
@@ -1498,7 +1499,13 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             break;
         }
         const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
-        UploadEffectDrawSurf(inst, vd, ds, NormalizeD3MaterialName(ds->material->GetName()),
+        const std::string decalNormName = NormalizeD3MaterialName(ds->material->GetName());
+        if (QrayGameplayFx_IsEffectParticleDrawSurf(ds) &&
+            QrayGameplayFx_IsReplacedDrawSurf(ds, decalNormName.c_str()))
+        {
+            continue;
+        }
+        UploadEffectDrawSurf(inst, vd, ds, decalNormName,
                              true, false, false, 0.10f, cand.colorScale,
                              cand.useScreenEmission, cand.emissiveScale,
                              cand.isSpectrumDecal, &activeSpectrumLights, cand.spectrum);
@@ -1526,6 +1533,10 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         }
         const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
         const std::string normName = NormalizeD3MaterialName(ds->material->GetName());
+        if (QrayGameplayFx_IsReplacedDrawSurf(ds, normName.c_str()))
+        {
+            continue;
+        }
         const bool isSprite = IsParticleOrSpriteMaterial(ds, ds->material, normName);
         UploadEffectDrawSurf(inst, vd, ds, normName, false, false, isSprite, 0.0f,
                              cand.colorScale, cand.useScreenEmission, cand.emissiveScale);
@@ -1537,6 +1548,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
 
 void QrayEffects_DestroyGpuResources(void)
 {
+    QrayGameplayFx_Reset();
     QrInstance activeInst = QrayBackend_GetInstance();
     if (g_fxInstance != nullptr && activeInst != nullptr && g_fxInstance == activeInst)
     {

@@ -13,6 +13,7 @@
 #include "renderer/qray/QrayScene.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayGameplayFxInternal.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/D3DynamicWinding.h"
@@ -1169,6 +1170,8 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     runtime.UploadLights(g_instance, vd->floatTime, true);
                     runtime.StepAndUploadLevelEffects(g_instance, g_main3DView.origin, frameDt);
                     runtime.UploadParticleSystems(g_instance, assets, false);
+                    QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
+                                                 vd->floatTime);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();

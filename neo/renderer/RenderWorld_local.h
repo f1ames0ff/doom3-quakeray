@@ -137,6 +137,12 @@ public:
 
 	virtual void			DrawText( const char *text, const idVec3 &origin, float scale, const idVec4 &color, const idMat3 &viewAxis, const int align = 1, const int lifetime = 0, bool depthTest = false );
 
+	virtual void			QrayGameplayFx_EmitParticleDecl( const char *declName, int startTime,
+														 const idVec3 &origin, const idMat3 &axis,
+														 bool oneShot, float scale = 1.0f );
+	virtual void			QrayGameplayFx_SpawnBurst( const char *assetName, const idVec3 &origin,
+													   const idMat3 &axis, float scale = 1.0f );
+
 	//-----------------------
 
 	idStr					mapName;				// ie: maps/tim_dm2.proc, written to demoFile

@@ -194,6 +194,11 @@ bool idSmokeParticles::EmitSmoke( const idDeclParticle *smoke, const int systemS
 		return false;
 	}
 
+	if ( gameRenderWorld ) {
+		gameRenderWorld->QrayGameplayFx_EmitParticleDecl( smoke->GetName(), systemStartTime,
+														  origin, axis, systemStartTime == gameLocal.time, 1.0f );
+	}
+
 	assert( gameLocal.time == 0 || systemStartTime <= gameLocal.time );
 	if ( systemStartTime > gameLocal.time ) {
 		return false;
