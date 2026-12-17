@@ -1,6 +1,8 @@
 #ifndef __QRAY_CONSOLE_H__
 #define __QRAY_CONSOLE_H__
 
+#include "renderer/qray/D3QrayParamRegistry.h"
+
 class EditorSceneRuntime;
 typedef struct QrInstance_T *QrInstance;
 
@@ -17,5 +19,8 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
 // Pushes user-modified qray_* or legacy r_qray*/s_qray* CVars into runtime settings,
 // triggering static/DTAL rebuilds when required.
 void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInstance inst);
+
+// Reads the host-only runtime flags mirrored into legacy r_qray*/s_qray* CVars.
+QrayHostExtras QrayConsole_ReadHostExtras(void);
 
 #endif // __QRAY_CONSOLE_H__

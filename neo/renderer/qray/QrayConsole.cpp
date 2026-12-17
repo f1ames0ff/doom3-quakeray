@@ -162,6 +162,22 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
     {
         host.audioAcousticsOverride = c->GetBool();
     }
+    if (const idCVar *c = FindCvar("r_qrayScreenLiquids"))
+    {
+        host.screenLiquids = c->GetBool();
+    }
+    if (const idCVar *c = FindCvar("r_qrayScreenLiquidsIntensity"))
+    {
+        host.screenLiquidsIntensity = std::clamp(c->GetFloat(), 0.0f, 2.0f);
+    }
+    if (const idCVar *c = FindCvar("r_qrayScreenLiquidsDuration"))
+    {
+        host.screenLiquidsDuration = std::clamp(c->GetFloat(), 1.0f, 24.0f);
+    }
+    if (const idCVar *c = FindCvar("r_qrayScreenLiquidsDensity"))
+    {
+        host.screenLiquidsDensity = std::clamp(c->GetFloat(), 0.25f, 2.0f);
+    }
     return host;
 }
 
@@ -290,6 +306,11 @@ void PushStateToLegacyCvars(const QrayRuntimeBridgeState &state, bool syncUpscal
     SetLegacyCvarQuietInt("s_qrayAcousticsMode", state.host.audioAcoustics);
     SetLegacyCvarQuietBool("s_qrayAcousticsOverride", state.host.audioAcousticsOverride);
 
+    SetLegacyCvarQuietBool("r_qrayScreenLiquids", state.host.screenLiquids);
+    SetLegacyCvarQuietFloat("r_qrayScreenLiquidsIntensity", state.host.screenLiquidsIntensity);
+    SetLegacyCvarQuietFloat("r_qrayScreenLiquidsDuration", state.host.screenLiquidsDuration);
+    SetLegacyCvarQuietFloat("r_qrayScreenLiquidsDensity", state.host.screenLiquidsDensity);
+
     SetLegacyCvarQuietBool("r_qrayNoTextures", state.settings.noTextures > 0.0f);
     SetLegacyCvarQuietFloat("r_qrayExposureBias", state.settings.exposureBias);
     SetLegacyCvarQuietString("r_qrayTonemap", TonemapModeToString(state.settings.tonemapType));
@@ -393,6 +414,22 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
     {
         state.host.audioAcousticsOverride = c->GetBool();
     }
+    else if (std::strcmp(legacyName, "r_qrayScreenLiquids") == 0)
+    {
+        state.host.screenLiquids = c->GetBool();
+    }
+    else if (std::strcmp(legacyName, "r_qrayScreenLiquidsIntensity") == 0)
+    {
+        state.host.screenLiquidsIntensity = std::clamp(c->GetFloat(), 0.0f, 2.0f);
+    }
+    else if (std::strcmp(legacyName, "r_qrayScreenLiquidsDuration") == 0)
+    {
+        state.host.screenLiquidsDuration = std::clamp(c->GetFloat(), 1.0f, 24.0f);
+    }
+    else if (std::strcmp(legacyName, "r_qrayScreenLiquidsDensity") == 0)
+    {
+        state.host.screenLiquidsDensity = std::clamp(c->GetFloat(), 0.25f, 2.0f);
+    }
 
     c->ClearModified();
     return true;
@@ -403,6 +440,8 @@ const char *const kLegacyCvarNames[] = {
     "r_qrayTruelight", "r_qrayUpscaler", "r_qrayMinLuminance", "r_qrayLightScale",
     "r_qrayUseMapLights", "r_qrayLegacyFlares", "r_qrayPhysics", "s_qrayAudio",
     "s_qrayHrtfProfile", "s_qrayAcousticsMode", "s_qrayAcousticsOverride",
+    "r_qrayScreenLiquids", "r_qrayScreenLiquidsIntensity", "r_qrayScreenLiquidsDuration",
+    "r_qrayScreenLiquidsDensity",
 };
 
 void PrintSingleParamRow(const QrayParamDesc &desc, const idCVar *cvar,
@@ -1101,6 +1140,11 @@ void RegisterAllGroupCommands()
 }
 
 } // namespace
+
+QrayHostExtras QrayConsole_ReadHostExtras(void)
+{
+    return ReadHostExtrasFromLegacyCvars();
+}
 
 void QrayConsole_Init(void)
 {

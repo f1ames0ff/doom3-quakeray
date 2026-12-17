@@ -73,6 +73,22 @@ const int HEALTHPULSE_TIME = 333;
 // minimum speed to bob and play run/walk animations at
 const float MIN_BOB_SPEED = 5.0f;
 
+static bool QrayDamageAllowsBloodDrops( const idDict &damageDef ) {
+	return !damageDef.GetBool( "no_air" ) && !damageDef.GetBool( "burn" ) &&
+		   !damageDef.GetBool( "telefrag" ) && !damageDef.GetBool( "gibNonSolid" ) &&
+		   !damageDef.GetBool( "no_sound" );
+}
+
+static void QrayTriggerBloodDrops( const idDict &damageDef, int damage ) {
+	if ( !renderSystem || g_skipViewEffects.GetBool() || damage <= 0 ||
+		 !QrayDamageAllowsBloodDrops( damageDef ) ) {
+		return;
+	}
+	const int dropCount = ( damage >= 40 ) ? 3 : ( ( damage >= 15 ) ? 2 : 1 );
+	const float sizeScale = 0.75f + 0.5f * ( float )idMath::ClampInt( 0, 60, damage ) / 60.0f;
+	renderSystem->QrayScreenLiquidBloodSplash( dropCount, sizeScale, 0.18f );
+}
+
 const idEventDef EV_Player_GetButtons( "getButtons", NULL, 'd' );
 const idEventDef EV_Player_GetMove( "getMove", NULL, 'v' );
 const idEventDef EV_Player_GetViewAngles( "getViewAngles", NULL, 'v' );
@@ -6844,6 +6860,11 @@ void idPlayer::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &di
 			damage = 1;
 		}
 
+		if ( entityNumber == gameLocal.localClientNum && health > 0 && attacker &&
+			 attacker != gameLocal.world && attacker != this ) {
+			QrayTriggerBloodDrops( damageDef->dict, damage );
+		}
+
 		health -= damage;
 
 		if ( health <= 0 ) {
@@ -8149,6 +8170,13 @@ void idPlayer::ReadFromSnapshot( const idBitMsgDelta &msg ) {
 	} else if ( health > oldHealth && PowerUpActive( MEGAHEALTH ) && !stateHitch ) {
 		// just pulse, for any health raise
 		healthPulse = true;
+	}
+
+	if ( oldHealth > 0 && health < oldHealth && entityNumber == gameLocal.localClientNum ) {
+		const idDeclEntityDef *def = static_cast<const idDeclEntityDef *>( declManager->DeclByIndex( DECL_ENTITYDEF, lastDamageDef, false ) );
+		if ( def ) {
+			QrayTriggerBloodDrops( def->dict, oldHealth - health );
+		}
 	}
 
 	// If the player is alive, restore proper physics object

@@ -1049,3 +1049,25 @@ bool idRenderSystemLocal::UploadImage( const char *imageName, const byte *data, 
 	image->SetImageFilterAndRepeat();
 	return true;
 }
+
+/*
+===============
+idRenderSystemLocal::QrayScreenLiquidBloodSplash
+===============
+*/
+void idRenderSystemLocal::QrayScreenLiquidBloodSplash( int count, float sizeScale, float cooldownSec ) {
+#ifdef D3_QUAKERAY
+	QrayBackend_ScreenLiquidBloodSplash( count, sizeScale, cooldownSec );
+#endif
+}
+
+/*
+===============
+idRenderSystemLocal::QrayResetScreenLiquids
+===============
+*/
+void idRenderSystemLocal::QrayResetScreenLiquids( void ) {
+#ifdef D3_QUAKERAY
+	QrayBackend_ResetScreenLiquids();
+#endif
+}
