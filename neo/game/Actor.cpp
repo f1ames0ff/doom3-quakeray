@@ -1623,6 +1623,18 @@ bool idActor::StartRagdoll( void ) {
 	// disable the monster bounding box
 	GetPhysics()->DisableClip();
 
+	// QuakeRaySDK/Jolt owns the ragdoll simulation and rendering for this existing entity.
+	if ( af.StartQrayRagdoll( spawnArgs.GetInt( "velocityTime", "0" ) ) ) {
+		// drop any items the actor is holding
+		idMoveableItem::DropItems( this, "death", NULL );
+
+		// drop any articulated figures the actor is holding
+		idAFEntity_Base::DropAFs( this, "death", NULL );
+
+		RemoveAttachments();
+		return true;
+	}
+
 	// start using the AF
 	af.StartFromCurrentPose( spawnArgs.GetInt( "velocityTime", "0" ) );
 
@@ -2139,6 +2151,55 @@ void idActor::Gib( const idVec3 &dir, const char *damageDefName ) {
 
 
 /*
+================
+QrayClassifyDamage
+================
+*/
+static int QrayClassifyDamage( const char *damageDefName, const idEntity *inflictor, bool &outExplosion ) {
+	idStr damageName = damageDefName ? damageDefName : "";
+	damageName.ToLower();
+	idStr inflictorClass = inflictor ? inflictor->spawnArgs.GetString( "classname", "" ) : "";
+	inflictorClass.ToLower();
+	idStr inflictorDef = inflictor ? inflictor->GetEntityDefName() : "";
+	inflictorDef.ToLower();
+
+	outExplosion = false;
+	const bool inflictorExplodes = inflictor && inflictor->spawnArgs.FindKey( "explode" ) != NULL;
+	const bool nameIsExplosion =
+		damageName.Find( "rocket" ) >= 0 || damageName.Find( "grenade" ) >= 0 ||
+		damageName.Find( "explosion" ) >= 0 || damageName.Find( "splash" ) >= 0 ||
+		damageName.Find( "barrel" ) >= 0 || inflictorExplodes ||
+		inflictorClass.Find( "rocket" ) >= 0 || inflictorClass.Find( "grenade" ) >= 0 ||
+		inflictorClass.Find( "barrel" ) >= 0 || inflictorDef.Find( "rocket" ) >= 0 ||
+		inflictorDef.Find( "grenade" ) >= 0 || inflictorDef.Find( "barrel" ) >= 0;
+
+	if ( damageName.Find( "bfg" ) >= 0 || damageName.Find( "soul" ) >= 0 ||
+		 damageName.Find( "lightning" ) >= 0 || damageName.Find( "darklight" ) >= 0 ||
+		 inflictorClass.Find( "bfg" ) >= 0 || inflictorClass.Find( "soulcube" ) >= 0 ||
+		 inflictorDef.Find( "bfg" ) >= 0 || inflictorDef.Find( "soulcube" ) >= 0 ) {
+		outExplosion = nameIsExplosion;
+		return QRAY_WPN_FULL;
+	}
+	if ( nameIsExplosion ) {
+		outExplosion = true;
+		return QRAY_WPN_EXPLOSIVE;
+	}
+	if ( damageName.Find( "shotgun" ) >= 0 ) {
+		return QRAY_WPN_SHOTGUN;
+	}
+	if ( damageName.Find( "melee" ) >= 0 || damageName.Find( "fist" ) >= 0 ||
+		 damageName.Find( "chainsaw" ) >= 0 || damageName.Find( "claw" ) >= 0 ||
+		 damageName.Find( "bite" ) >= 0 || damageName.Find( "flashlight" ) >= 0 ) {
+		return QRAY_WPN_MELEE;
+	}
+	if ( damageName.Find( "bullet" ) >= 0 || damageName.Find( "pistol" ) >= 0 ||
+		 damageName.Find( "machinegun" ) >= 0 || damageName.Find( "chaingun" ) >= 0 ) {
+		return QRAY_WPN_BULLET;
+	}
+	return QRAY_WPN_UNKNOWN;
+}
+
+/*
 ============
 idActor::Damage
 
@@ -2189,6 +2250,45 @@ void idActor::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir
 		if ( health <= 0 ) {
 			if ( health < -999 ) {
 				health = -999;
+			}
+			const bool allowDismember = spawnArgs.GetBool( "gib", "1" );
+			const bool damageAllowsGib = damageDef->GetBool( "gib", "0" );
+			bool isExplosion = false;
+			const int weaponClass = QrayClassifyDamage( damageDefName, inflictor, isExplosion );
+			bool resolved = false;
+			qrayGameKillDecision_t decision = { QRAY_KILL_RAGDOLL, 0 };
+			if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+				 qrayGamePhysics->ResolveKill && renderEntity.hModel ) {
+				qrayGameKillContext_t ctx;
+				memset( &ctx, 0, sizeof( ctx ) );
+				ctx.entnum = entityNumber;
+				ctx.modelPath = renderEntity.hModel->Name();
+				ctx.damage = static_cast<float>( damage );
+				ctx.healthAfter = static_cast<float>( health );
+				const float mass = af.GetPhysics()->GetMass();
+				ctx.totalMassKg = ( mass > 1.0f ) ? mass : spawnArgs.GetFloat( "mass", "80" );
+				ctx.modelRadiusQu = renderEntity.bounds.GetRadius();
+				ctx.monsterAllowsGib = allowDismember ? 1 : 0;
+				ctx.damageAllowsGib = damageAllowsGib ? 1 : 0;
+				ctx.isExplosion = isExplosion ? 1 : 0;
+				ctx.hasQuad = 0;
+				ctx.weaponClass = weaponClass;
+				if ( qrayGamePhysics->ResolveKill( &ctx, &decision ) ) {
+					resolved = true;
+				}
+			}
+			if ( resolved ) {
+				af.SetQrayKillContext( dir, static_cast<float>( damage ), allowDismember, allowDismember,
+									   decision.scenario, decision.severCount, weaponClass, isExplosion,
+									   false, true );
+				// Doom 3 standard gibbing is replaced by the Jolt path: suppress overkill for
+				// intact/partial ragdolls; full dismemberment keeps the overkill state.
+				if ( decision.scenario != QRAY_KILL_FULL && health < 0 ) {
+					health = -1;
+				}
+			} else {
+				af.SetQrayKillContext( dir, static_cast<float>( damage ), allowDismember, allowDismember,
+									   QRAY_KILL_RAGDOLL, 0, weaponClass, isExplosion, false, true );
 			}
 			Killed( inflictor, attacker, damage, dir, location );
 			if ( ( health < -20 ) && spawnArgs.GetBool( "gib" ) && damageDef->GetBool( "gib" ) ) {

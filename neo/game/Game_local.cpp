@@ -84,6 +84,7 @@ idCVar com_forceGenericSIMD( "com_forceGenericSIMD", "0", CVAR_BOOL|CVAR_SYSTEM,
 
 idRenderWorld *				gameRenderWorld = NULL;		// all drawing is done to this world
 idSoundWorld *				gameSoundWorld = NULL;		// all audio goes to this world
+const qrayGamePhysics_t *	qrayGamePhysics = NULL;		// QuakeRay Jolt physics bridge
 
 static gameExport_t			gameExport;
 
@@ -123,6 +124,7 @@ extern "C" ID_GAME_API gameExport_t *GetGameAPI( gameImport_t *import ) {
 		declManager					= import->declManager;
 		AASFileManager				= import->AASFileManager;
 		collisionModelManager		= import->collisionModelManager;
+		qrayGamePhysics				= import->qrayPhysics;
 	}
 
 	// set interface pointers used by idLib
@@ -161,6 +163,7 @@ void TestGameAPI( void ) {
 	testImport.declManager				= ::declManager;
 	testImport.AASFileManager			= ::AASFileManager;
 	testImport.collisionModelManager	= ::collisionModelManager;
+	testImport.qrayPhysics				= ::qrayGamePhysics;
 
 	testExport = *GetGameAPI( &testImport );
 }

@@ -1103,6 +1103,10 @@ idAFEntity_Gibbable::SpawnGibs
 =====================
 */
 void idAFEntity_Gibbable::SpawnGibs( const idVec3 &dir, const char *damageDefName ) {
+	if ( af.IsQrayActive() ) {
+		// Dismemberment and chunk simulation are handled inside QuakeRaySDK/Jolt.
+		return;
+	}
 	int i;
 	bool gibNonSolid;
 	idVec3 entityCenter, velocity;
@@ -1158,6 +1162,28 @@ void idAFEntity_Gibbable::Gib( const idVec3 &dir, const char *damageDefName ) {
 	const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName );
 	if ( !damageDef ) {
 		gameLocal.Error( "Unknown damageDef '%s'", damageDefName );
+	}
+
+	if ( af.IsQrayActive() ) {
+		UnlinkCombat();
+		if ( g_bloodEffects.GetBool() ) {
+			if ( gameLocal.time > gameLocal.GetGibTime() ) {
+				gameLocal.SetGibTime( gameLocal.time + GIB_DELAY );
+				if ( !af.IsQrayFullDismembered() && qrayGamePhysics && qrayGamePhysics->ApplyExplosion ) {
+					idVec3 center = renderEntity.origin + renderEntity.bounds.GetCenter() * renderEntity.axis;
+					const float pos[3] = { center.x, center.y, center.z };
+					qrayGamePhysics->ApplyExplosion( pos, 192.0f, 200.0f, 1 );
+				}
+				StartSound( "snd_gibbed", SND_CHANNEL_ANY, 0, false, NULL );
+				gibbed = true;
+			}
+		} else {
+			gibbed = true;
+		}
+		if ( !af.IsQrayFullDismembered() ) {
+			PostEventSec( &EV_Gibbed, 4.0f );
+		}
+		return;
 	}
 
 	if ( damageDef->GetBool( "gibNonSolid" ) ) {

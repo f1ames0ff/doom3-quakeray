@@ -65,6 +65,7 @@ class idUserInterface;
 
 extern idRenderWorld *				gameRenderWorld;
 extern idSoundWorld *				gameSoundWorld;
+extern const qrayGamePhysics_t *	qrayGamePhysics;
 
 // classes used by idGameLocal
 class idEntity;
@@ -87,6 +88,7 @@ void gameError( const char *fmt, ... );
 
 extern idRenderWorld *				gameRenderWorld;
 extern idSoundWorld *				gameSoundWorld;
+extern const qrayGamePhysics_t *	qrayGamePhysics;
 
 extern const int NUM_RENDER_PORTAL_BITS;
 /*

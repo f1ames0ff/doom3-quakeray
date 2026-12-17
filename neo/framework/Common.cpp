@@ -52,6 +52,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/ModelManager.h"
 #include "renderer/RenderSystem.h"
 #include "renderer/tr_local.h" // to get swapinterval and refreshrate
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayPhysics.h"
+#endif
 #include "tools/compilers/compiler_public.h"
 #include "tools/compilers/aas/AASFileManager.h"
 #include "tools/edit_public.h"
@@ -2785,6 +2788,11 @@ void idCommonLocal::LoadGameDLL( void ) {
 	gameImport.declManager				= ::declManager;
 	gameImport.AASFileManager			= ::AASFileManager;
 	gameImport.collisionModelManager	= ::collisionModelManager;
+#ifdef D3_QUAKERAY
+	gameImport.qrayPhysics				= QrayPhysics_GetGameBridge();
+#else
+	gameImport.qrayPhysics				= NULL;
+#endif
 
 	gameExport							= *GetGameAPI( &gameImport);
 

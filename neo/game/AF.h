@@ -79,6 +79,16 @@ public:
 	void					Stop( void );
 	void					Rest( void );
 	bool					IsActive( void ) const { return isActive; }
+
+	// QuakeRaySDK/Jolt ragdoll path: replaces the idPhysics_AF simulation for this entity
+	// while keeping the same game entity and rendering it through QuakeRaySDK.
+	void					SetQrayKillContext( const idVec3 &dir, float damage, bool allowGib, bool allowDismember,
+											int scenario, int severCount, int weaponClass, bool isExplosion,
+											bool hasQuad, bool isDirectHit );
+	bool					StartQrayRagdoll( int inheritVelocityTime );
+	void					StopQrayRagdoll( void );
+	bool					IsQrayActive( void ) const { return qrayActive; }
+	bool					IsQrayFullDismembered( void ) const { return qrayFullDismembered; }
 	void					SetConstraintPosition( const char *name, const idVec3 &pos );
 
 	idPhysics_AF *			GetPhysics( void ) { return &physicsObj; }
@@ -113,6 +123,21 @@ protected:
 	bool					isLoaded;			// true when the articulated figure is properly loaded
 	bool					isActive;			// true if the articulated figure physics is active
 	bool					hasBindConstraints;	// true if the bind constraints have been added
+
+	bool					qrayActive;			// true when Jolt ragdoll/chunks own this entity
+	bool					qrayFullDismembered; // true when the body was fully cut into chunks
+	int						qrayEntnum;			// entity number registered in the engine physics bridge
+	bool					qrayHasImpulse;
+	idVec3					qrayImpulseDir;
+	float					qrayImpulseDamage;
+	bool					qrayAllowGib;
+	bool					qrayAllowDismember;
+	int						qrayScenario;
+	int						qraySeverCount;
+	int						qrayWeaponClass;
+	bool					qrayIsExplosion;
+	bool					qrayHasQuad;
+	bool					qrayIsDirectHit;
 
 protected:
 	void					SetBase( idAFBody *body, const idJointMat *joints );
