@@ -11,6 +11,7 @@
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3RasterBatcher.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayScene.h"
@@ -37,6 +38,7 @@ namespace
 {
 
 constexpr uint32_t kMaxEffectDrawsPerFrame = 2400u;
+constexpr uint32_t kMaxRawEffectSubmissionsPerFrame = 8192u;
 uint32_t g_lastUploadedEffects = 0;
 
 QrInstance g_fxInstance = nullptr;
@@ -52,8 +54,40 @@ struct CachedFxMaterialParams
 };
 std::unordered_map<std::string, CachedFxMaterialParams> g_fxMaterialParamsCache;
 
+struct FxDrawCandidate
+{
+    int dsIndex = -1;
+    std::string normName;
+    float colorScale = 1.0f;
+    bool useScreenEmission = false;
+    float emissiveScale = 1.0f;
+    bool isSpectrumDecal = false;
+    int spectrum = 0;
+};
+
+struct FxGuiCandidate
+{
+    int dsIndex = -1;
+    std::string normName;
+};
+
+struct FxViewBasis
+{
+    float origin[3] = { 0.0f, 0.0f, 0.0f };
+    float forward[3] = { 1.0f, 0.0f, 0.0f };
+    float right[3] = { 0.0f, -1.0f, 0.0f };
+    float up[3] = { 0.0f, 0.0f, 1.0f };
+};
+
+D3RasterBatcher g_fxBatcher;
+std::vector<std::array<float, 3>> g_fxWorldPts;
 std::vector<QrVertex> g_fxVerts;
 std::vector<uint32_t> g_fxIndices;
+std::vector<D3ActiveSpectrumLight> g_activeSpectrumLights;
+std::vector<FxDrawCandidate> g_passDecals;
+std::vector<FxGuiCandidate> g_passGuisAndCinematics;
+std::vector<FxDrawCandidate> g_passParticlesAndFx;
+std::vector<QrDistortionPrimitive> g_distortions;
 
 EditorMaterialParams ResolveAuthoredFxMaterialParams(const std::string &normName, bool *outAuthored)
 {
@@ -98,18 +132,32 @@ EditorMaterialParams ResolveAuthoredFxMaterialParams(const std::string &normName
     return entry.params;
 }
 
-std::string ToLowerAsciiFx(const char *str)
+bool ContainsAsciiCaseInsensitive(const char *haystack, const char *needle)
 {
-    if (!str)
+    if (!haystack || !needle || needle[0] == '\0')
     {
-        return std::string();
+        return false;
     }
-    std::string out(str);
-    for (char &ch : out)
+    const size_t nLen = std::strlen(needle);
+    for (size_t i = 0; haystack[i] != '\0'; ++i)
     {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        size_t j = 0;
+        while (j < nLen && haystack[i + j] != '\0')
+        {
+            const unsigned char hc = static_cast<unsigned char>(haystack[i + j]);
+            const unsigned char nc = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(hc) != std::tolower(nc))
+            {
+                break;
+            }
+            ++j;
+        }
+        if (j == nLen)
+        {
+            return true;
+        }
     }
-    return out;
+    return false;
 }
 
 bool ContainsLower(const std::string &lower, const char *needle)
@@ -866,13 +914,14 @@ bool SurfaceOverlapsSpectrumLight(const drawSurf_t *ds,
     return false;
 }
 
-bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t *ds,
-                          const std::string &normName, bool isDecal, bool isGuiSurface,
-                          bool isEffectSprite, float biasUnits, float colorScale = 1.0f,
-                          bool useAuthoredScreenEmission = false, float authoredEmissiveScale = 1.0f,
-                          bool isSpectrumDecal = false,
-                          const std::vector<D3ActiveSpectrumLight> *spectrumLights = nullptr,
-                          int surfSpectrum = 0)
+bool CollectEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const FxViewBasis &viewBasis,
+                           const drawSurf_t *ds, const std::string &normName, bool isDecal,
+                           bool isGuiSurface, bool isEffectSprite, float biasUnits,
+                           D3RasterBatcher &batcher, uint32_t &rawSubmittedCount,
+                           float colorScale = 1.0f, bool useAuthoredScreenEmission = false,
+                           float authoredEmissiveScale = 1.0f, bool isSpectrumDecal = false,
+                           const std::vector<D3ActiveSpectrumLight> *spectrumLights = nullptr,
+                           int surfSpectrum = 0)
 {
     if (!inst || !vd || !ds || !ds->geo || !ds->material || !ds->space)
     {
@@ -916,9 +965,8 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
          (!isDecal && !isEffectSprite && !isSpectrumDecal && ds->space->entityDef != nullptr &&
           mat->Deform() == DFRM_NONE));
 
-    // Precompute Doom 3 world coordinates once in meters (with anti-Z-fight camera push if requested).
-    static std::vector<std::array<float, 3>> worldPts;
-    worldPts.resize(static_cast<size_t>(nVerts));
+    // Precompute Doom 3 world coordinates once in Doom 3 units (with anti-Z-fight camera push if requested).
+    g_fxWorldPts.resize(static_cast<size_t>(nVerts));
     for (int v = 0; v < nVerts; ++v)
     {
         const idVec3 &xyz = srcVerts[v].xyz;
@@ -939,7 +987,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                 wz += dz * inv;
             }
         }
-        worldPts[static_cast<size_t>(v)] = { wx, wy, wz };
+        g_fxWorldPts[static_cast<size_t>(v)] = { wx, wy, wz };
     }
 
     g_fxIndices.clear();
@@ -957,9 +1005,9 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
         }
         if (applyFaceCull)
         {
-            const auto &p0 = worldPts[i0];
-            const auto &p1 = worldPts[i1];
-            const auto &p2 = worldPts[i2];
+            const auto &p0 = g_fxWorldPts[i0];
+            const auto &p1 = g_fxWorldPts[i1];
+            const auto &p2 = g_fxWorldPts[i2];
             const float e1[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
             const float e2[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
             const float fn[3] = {
@@ -985,12 +1033,20 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
         return false;
     }
 
-    bool anyStageUploaded = false;
+    const D3ScreenRect screenRect = ComputeD3ProjectedScreenRect(
+        viewBasis.origin, viewBasis.forward, viewBasis.right, viewBasis.up,
+        g_fxWorldPts, g_fxIndices);
+
+    bool anyStageSubmitted = false;
     bool hasMaskAlpha = false;
     float maskAlpha = 1.0f;
     const int nStages = mat->GetNumStages();
     for (int s = 0; s < nStages; ++s)
     {
+        if (rawSubmittedCount >= kMaxRawEffectSubmissionsPerFrame)
+        {
+            break;
+        }
         const shaderStage_t *pStage = mat->GetStage(s);
         const bool isTranslucentDiffuse =
             !isGuiSurface && (mat->Coverage() == MC_TRANSLUCENT || isSpectrumDecal) &&
@@ -1123,7 +1179,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             {
                 const bool hasAlpha = isDarkenBlend ? true : ImageHasTransparentAlpha(img);
                 const bool isEnvMap = (pStage->texture.texgen == TG_REFLECT_CUBE) ||
-                                      ContainsLower(ToLowerAsciiFx(img->imgName.c_str()), "env");
+                                      ContainsAsciiCaseInsensitive(img->imgName.c_str(), "env");
                 const bool isOpaqueAlphaDecal =
                     isDecal && !isGuiSurface && !stageAlphaTested && !isDarkenBlend &&
                     !isAdditiveBlend &&
@@ -1190,7 +1246,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
         for (int v = 0; v < nVerts; ++v)
         {
             const idDrawVert &sv = srcVerts[v];
-            const auto &wp = worldPts[static_cast<size_t>(v)];
+            const auto &wp = g_fxWorldPts[static_cast<size_t>(v)];
             QrVertex &qv = g_fxVerts[static_cast<size_t>(v)];
             std::memset(&qv, 0, sizeof(qv));
 
@@ -1258,56 +1314,75 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             continue;
         }
 
-        QrRasterizedGeometryUploadInfo uploadInfo{};
-        uploadInfo.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
-        uploadInfo.vertexCount = static_cast<uint32_t>(g_fxVerts.size());
-        uploadInfo.pVertices = g_fxVerts.data();
-        uploadInfo.indexCount = static_cast<uint32_t>(g_fxIndices.size());
-        uploadInfo.pIndices = g_fxIndices.data();
-        uploadInfo.transform.matrix[0][0] = 1.0f;
-        uploadInfo.transform.matrix[1][1] = 1.0f;
-        uploadInfo.transform.matrix[2][2] = 1.0f;
         const float emissionMult = useStageScreenEmission
                                        ? (1.5f * std::max(0.0f, authoredEmissiveScale))
                                        : 1.0f;
         const float scale = (isGuiSurface ? 1.0f : std::max(0.0f, colorScale)) * emissionMult;
+        float drawColor[4] = { scale, scale, scale, 1.0f };
         if (isSmokeSprite)
         {
-            uploadInfo.color = { { 2.5f * scale, 2.5f * scale, 2.5f * scale, 0.70f } };
+            drawColor[0] = 2.5f * scale;
+            drawColor[1] = 2.5f * scale;
+            drawColor[2] = 2.5f * scale;
+            drawColor[3] = 0.70f;
         }
-        else
-        {
-            uploadInfo.color = { { scale, scale, scale, 1.0f } };
-        }
-        uploadInfo.texCoordScale[0] = 1.0f;
-        uploadInfo.texCoordScale[1] = 1.0f;
-        uploadInfo.material = qrMat;
-        uploadInfo.blendFuncSrc = srcBlend;
-        uploadInfo.blendFuncDst = dstBlend;
 
-        uploadInfo.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+        QrRasterizedGeometryStateFlags pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
         if (pStage->hasAlphaTest && !pStage->ignoreAlphaTest)
         {
-            uploadInfo.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
+            pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
         }
         if (srcBlend != QR_BLEND_FACTOR_ONE || dstBlend != QR_BLEND_FACTOR_ZERO ||
             (pStage->hasAlphaTest && !pStage->ignoreAlphaTest))
         {
-            uploadInfo.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+            pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
         }
         if (isParticleSprite)
         {
-            uploadInfo.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+            pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
         }
+
+        const D3RasterBatchKey key =
+            MakeD3RasterBatchKey(qrMat, pipelineState, srcBlend, dstBlend, drawColor);
+        batcher.Submit(key, drawColor, screenRect,
+                       g_fxVerts.data(), static_cast<uint32_t>(g_fxVerts.size()),
+                       g_fxIndices.data(), static_cast<uint32_t>(g_fxIndices.size()));
+        ++rawSubmittedCount;
+        anyStageSubmitted = true;
+    }
+
+    return anyStageSubmitted;
+}
+
+void FlushEffectBatcher(QrInstance inst, D3RasterBatcher &batcher)
+{
+    batcher.Flush([&](const D3RasterBatch &batch) {
+        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
+        {
+            return;
+        }
+        QrRasterizedGeometryUploadInfo uploadInfo{};
+        uploadInfo.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        uploadInfo.vertexCount = static_cast<uint32_t>(batch.vertices.size());
+        uploadInfo.pVertices = batch.vertices.data();
+        uploadInfo.indexCount = static_cast<uint32_t>(batch.indices.size());
+        uploadInfo.pIndices = batch.indices.data();
+        uploadInfo.transform.matrix[0][0] = 1.0f;
+        uploadInfo.transform.matrix[1][1] = 1.0f;
+        uploadInfo.transform.matrix[2][2] = 1.0f;
+        std::memcpy(uploadInfo.color.data, batch.color, sizeof(batch.color));
+        uploadInfo.texCoordScale[0] = 1.0f;
+        uploadInfo.texCoordScale[1] = 1.0f;
+        uploadInfo.material = batch.key.material;
+        uploadInfo.blendFuncSrc = batch.key.blendFuncSrc;
+        uploadInfo.blendFuncDst = batch.key.blendFuncDst;
+        uploadInfo.pipelineState = batch.key.pipelineState;
 
         if (qrUploadRasterizedGeometry(inst, &uploadInfo, nullptr, nullptr) == QR_SUCCESS)
         {
-            anyStageUploaded = true;
             ++g_lastUploadedEffects;
         }
-    }
-
-    return anyStageUploaded;
+    });
 }
 
 } // namespace
@@ -1335,22 +1410,12 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
     EditorAssetSource &assets = QrayScene_GetAssets();
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
 
-    static std::vector<D3ActiveSpectrumLight> activeSpectrumLights;
-    CollectActiveSpectrumLights(vd, activeSpectrumLights);
+    CollectActiveSpectrumLights(vd, g_activeSpectrumLights);
 
-    struct FxDrawCandidate
-    {
-        int dsIndex = -1;
-        float colorScale = 1.0f;
-        bool useScreenEmission = false;
-        float emissiveScale = 1.0f;
-        bool isSpectrumDecal = false;
-        int spectrum = 0;
-    };
-    std::vector<FxDrawCandidate> passDecals;
-    std::vector<int> passGuisAndCinematics;
-    std::vector<FxDrawCandidate> passParticlesAndFx;
-    std::vector<QrDistortionPrimitive> distortions;
+    g_passDecals.clear();
+    g_passGuisAndCinematics.clear();
+    g_passParticlesAndFx.clear();
+    g_distortions.clear();
 
     for (int i = 0; i < vd->numDrawSurfs; ++i)
     {
@@ -1366,7 +1431,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             continue;
         }
 
-        const std::string normName = NormalizeD3MaterialName(mat->GetName());
+        std::string normName = NormalizeD3MaterialName(mat->GetName());
         if (IsDoom3ToolNoDrawMaterialName(normName) || IsFakeBlobShadow(normName))
         {
             continue;
@@ -1375,7 +1440,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         // Pass 2 candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens
         if (ds->space->entityDef == nullptr || HasCinematicStage(mat))
         {
-            passGuisAndCinematics.push_back(i);
+            g_passGuisAndCinematics.push_back(FxGuiCandidate{ i, std::move(normName) });
             continue;
         }
 
@@ -1413,10 +1478,10 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         const int surfSpectrum = mat->Spectrum();
         if (surfSpectrum != 0)
         {
-            if (SurfaceOverlapsSpectrumLight(ds, activeSpectrumLights, surfSpectrum))
+            if (SurfaceOverlapsSpectrumLight(ds, g_activeSpectrumLights, surfSpectrum))
             {
-                passDecals.push_back(
-                    FxDrawCandidate{ i, fxColorScale, false, 0.0f, true, surfSpectrum });
+                g_passDecals.push_back(FxDrawCandidate{
+                    i, std::move(normName), fxColorScale, false, 0.0f, true, surfSpectrum });
             }
             continue;
         }
@@ -1425,7 +1490,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         if (!IsGlassExcludedFromDistortion(mat, d3Def, normName) &&
             IsHeatHazeOrDistortion(mat, normName))
         {
-            if (distortions.size() < QR_MAX_DISTORTION_PRIMITIVES)
+            if (g_distortions.size() < QR_MAX_DISTORTION_PRIMITIVES)
             {
                 const idVec3 centerLocal = ds->geo->bounds.GetCenter();
                 const float *mm = ds->space->modelMatrix;
@@ -1456,7 +1521,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
                 prim.rimHighlight = 0.0f;
                 prim.fade = 1.0f;
                 prim.seed = static_cast<float>(i);
-                distortions.push_back(prim);
+                g_distortions.push_back(prim);
             }
             continue;
         }
@@ -1478,61 +1543,82 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             continue;
         }
 
-        const FxDrawCandidate cand{ i, fxColorScale, fxScreenEmission, fxEmissiveScale };
-        if (isLiveDecal || IsDecalOrOverlayMaterial(mat, d3Def, normName))
+        const bool isDecal = isLiveDecal || IsDecalOrOverlayMaterial(mat, d3Def, normName);
+        FxDrawCandidate cand{
+            i, std::move(normName), fxColorScale, fxScreenEmission, fxEmissiveScale };
+        if (isDecal)
         {
-            passDecals.push_back(cand);
+            g_passDecals.push_back(std::move(cand));
         }
         else
         {
-            passParticlesAndFx.push_back(cand);
+            g_passParticlesAndFx.push_back(std::move(cand));
         }
     }
 
-    // Strictly ordered submission:
+    const renderView_t &rv = vd->renderView;
+    const FxViewBasis viewBasis = {
+        { rv.vieworg.x, rv.vieworg.y, rv.vieworg.z },
+        { rv.viewaxis[0].x, rv.viewaxis[0].y, rv.viewaxis[0].z },
+        { -rv.viewaxis[1].x, -rv.viewaxis[1].y, -rv.viewaxis[1].z },
+        { rv.viewaxis[2].x, rv.viewaxis[2].y, rv.viewaxis[2].z },
+    };
+    uint32_t rawSubmittedCount = 0u;
+
+    // Strictly ordered submission with order-preserving batching within each pass:
     // Pass 1: Decals & monster overlays BEFORE particles/explosions/smoke
-    for (const FxDrawCandidate &cand : passDecals)
+    g_fxBatcher.ResetPass();
+    for (const FxDrawCandidate &cand : g_passDecals)
     {
-        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
+        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame ||
+            rawSubmittedCount >= kMaxRawEffectSubmissionsPerFrame)
         {
             break;
         }
         const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
-        UploadEffectDrawSurf(inst, vd, ds, NormalizeD3MaterialName(ds->material->GetName()),
-                             true, false, false, 0.10f, cand.colorScale,
-                             cand.useScreenEmission, cand.emissiveScale,
-                             cand.isSpectrumDecal, &activeSpectrumLights, cand.spectrum);
+        CollectEffectDrawSurf(inst, vd, viewBasis, ds, cand.normName,
+                              true, false, false, 0.10f, g_fxBatcher, rawSubmittedCount,
+                              cand.colorScale, cand.useScreenEmission, cand.emissiveScale,
+                              cand.isSpectrumDecal, &g_activeSpectrumLights, cand.spectrum);
     }
+    FlushEffectBatcher(inst, g_fxBatcher);
 
     // Pass 2: 3D in-world GUI surfaces & RoQ screens (constant anti-Z-fight bias; painter's order preserved)
     constexpr float kGuiSurfaceBias = 0.06f;
-    for (size_t gi = 0; gi < passGuisAndCinematics.size(); ++gi)
+    g_fxBatcher.ResetPass();
+    for (const FxGuiCandidate &cand : g_passGuisAndCinematics)
     {
-        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
-        {
-            break;
-        }
-        const drawSurf_t *ds = vd->drawSurfs[passGuisAndCinematics[gi]];
-        UploadEffectDrawSurf(inst, vd, ds, NormalizeD3MaterialName(ds->material->GetName()),
-                             false, true, false, kGuiSurfaceBias, 1.0f);
-    }
-
-    // Pass 3: Sprites, beams, particles, volumetric smoke, and translucent FX
-    for (const FxDrawCandidate &cand : passParticlesAndFx)
-    {
-        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
+        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame ||
+            rawSubmittedCount >= kMaxRawEffectSubmissionsPerFrame)
         {
             break;
         }
         const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
-        const std::string normName = NormalizeD3MaterialName(ds->material->GetName());
-        const bool isSprite = IsParticleOrSpriteMaterial(ds, ds->material, normName);
-        UploadEffectDrawSurf(inst, vd, ds, normName, false, false, isSprite, 0.0f,
-                             cand.colorScale, cand.useScreenEmission, cand.emissiveScale);
+        CollectEffectDrawSurf(inst, vd, viewBasis, ds, cand.normName,
+                              false, true, false, kGuiSurfaceBias, g_fxBatcher, rawSubmittedCount,
+                              1.0f);
     }
+    FlushEffectBatcher(inst, g_fxBatcher);
+
+    // Pass 3: Sprites, beams, particles, volumetric smoke, and translucent FX
+    g_fxBatcher.ResetPass();
+    for (const FxDrawCandidate &cand : g_passParticlesAndFx)
+    {
+        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame ||
+            rawSubmittedCount >= kMaxRawEffectSubmissionsPerFrame)
+        {
+            break;
+        }
+        const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
+        const bool isSprite = IsParticleOrSpriteMaterial(ds, ds->material, cand.normName);
+        CollectEffectDrawSurf(inst, vd, viewBasis, ds, cand.normName,
+                              false, false, isSprite, 0.0f, g_fxBatcher, rawSubmittedCount,
+                              cand.colorScale, cand.useScreenEmission, cand.emissiveScale);
+    }
+    FlushEffectBatcher(inst, g_fxBatcher);
 
     // Pass 4: Distortions
-    QrayScene_GetRuntime().UploadDistortions(inst, &distortions);
+    QrayScene_GetRuntime().UploadDistortions(inst, &g_distortions);
 }
 
 void QrayEffects_DestroyGpuResources(void)
@@ -1564,6 +1650,15 @@ void QrayEffects_DestroyGpuResources(void)
     g_lumaAlphaMats.clear();
     g_imageHasAlphaCache.clear();
     g_fxMaterialParamsCache.clear();
+    g_fxBatcher.ReleaseMemory();
+    g_fxWorldPts.clear();
+    g_fxVerts.clear();
+    g_fxIndices.clear();
+    g_activeSpectrumLights.clear();
+    g_passDecals.clear();
+    g_passGuisAndCinematics.clear();
+    g_passParticlesAndFx.clear();
+    g_distortions.clear();
     g_fxInstance = nullptr;
 }
 

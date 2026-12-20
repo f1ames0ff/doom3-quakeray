@@ -35,18 +35,30 @@ struct D3SceneProbeHit
     int32_t hitCluster = -1;
 };
 
-struct D3SurfaceAabb
+struct D3BvhNode
 {
     float bmin[3] = { 0.0f, 0.0f, 0.0f };
+    uint32_t leftFirst = 0u; // leaf: first index in triangles[]; internal: left child index (right = leftFirst + 1)
     float bmax[3] = { 0.0f, 0.0f, 0.0f };
-    bool valid = false;
+    uint32_t triCount = 0u;  // 0 = internal node, >0 = leaf triangle count
+};
+
+struct D3BvhTriangle
+{
+    float v0[3] = { 0.0f, 0.0f, 0.0f };
+    float e1[3] = { 0.0f, 0.0f, 0.0f };
+    float e2[3] = { 0.0f, 0.0f, 0.0f };
+    uint32_t surfaceIndex = 0u;
 };
 
 struct D3SceneRayAccelerator
 {
     const EditorSurface *surfacesPtr = nullptr;
     size_t surfaceCount = 0;
-    std::vector<D3SurfaceAabb> surfaceAabbs;
+    size_t totalIndexCount = 0;
+    std::vector<D3BvhNode> nodes;
+    std::vector<D3BvhTriangle> triangles;
+    bool built = false;
 };
 
 void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator &outAccel);
