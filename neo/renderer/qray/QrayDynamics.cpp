@@ -1,10 +1,12 @@
 #include "sys/platform.h"
 #include "framework/Common.h"
+#include "framework/CVarSystem.h"
 #include "framework/Game.h"
 #include "renderer/tr_local.h"
 #include "renderer/Model.h"
 #include "renderer/Model_local.h"
 #include "renderer/RenderWorld_local.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
@@ -28,6 +30,13 @@
 #include <unordered_set>
 #include <vector>
 
+idCVar r_qrayDetailCullDist("r_qrayDetailCullDist", "1200", CVAR_RENDERER | CVAR_ARCHIVE,
+                            "360-degree radial cull distance in Doom 3 units for small dynamic detail entities (0=disabled)");
+idCVar r_qrayDetailCullMaxRadius("r_qrayDetailCullMaxRadius", "48", CVAR_RENDERER | CVAR_ARCHIVE,
+                                 "Maximum bound radius in Doom 3 units eligible for small dynamic detail culling");
+idCVar r_qrayOffscreenSkinDist("r_qrayOffscreenSkinDist", "1200", CVAR_RENDERER | CVAR_ARCHIVE,
+                               "360-degree radial cull distance in Doom 3 units for offscreen MD5 skinning and smaller offscreen entities (0=disabled)");
+
 namespace
 {
 
@@ -38,6 +47,7 @@ uint32_t g_lastUploadedSurfaces = 0;
 uint32_t g_lastUploadedFpvSurfaces = 0;
 uint32_t g_lastInstancedSurfaces = 0;
 uint32_t g_lastRigidCachedSurfaces = 0;
+uint32_t g_lastSkippedOffscreenSkin = 0;
 
 QrInstance g_dynPbrInstance = nullptr;
 std::unordered_map<std::string, QrMaterial> g_dynPbrCache;
@@ -1214,12 +1224,38 @@ void FinalizeDynamicSurfaceEmissionAndFlags(const EditorSceneRuntime &runtime,
     }
 }
 
+void ComputeEntityDistAndRadius(const idRenderEntityLocal *entDef, const idVec3 &camOrg,
+                                float &outDist, float &outRadius)
+{
+    if (!entDef)
+    {
+        outDist = 0.0f;
+        outRadius = 32.0f;
+        return;
+    }
+    if (!entDef->referenceBounds.IsCleared())
+    {
+        const idVec3 localCenter = entDef->referenceBounds.GetCenter();
+        const idVec3 worldCenter = entDef->parms.origin + entDef->parms.axis * localCenter;
+        const float sx = entDef->parms.axis[0].Length();
+        const float sy = entDef->parms.axis[1].Length();
+        const float sz = entDef->parms.axis[2].Length();
+        const float maxScale = std::max(1.0f, std::max(sx, std::max(sy, sz)));
+        outRadius = std::max(0.0f, entDef->referenceBounds.GetRadius() * maxScale);
+        outDist = (worldCenter - camOrg).Length();
+        return;
+    }
+    outRadius = 32.0f;
+    outDist = (entDef->parms.origin - camOrg).Length();
+}
+
 bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
                                const D3MaterialLibrary *matLib, const idMaterial *mat,
                                const srfTriangles_t *geo, const float modelMatrix[16],
                                const idRenderEntityLocal *entDef, const viewDef_t *vd,
                                const float *shaderRegisters, uint32_t batchIdx,
-                               bool isRigidStaticGeo, QrMaterial fallbackMat)
+                               bool isRigidStaticGeo, QrMaterial fallbackMat,
+                               float dynDtalFade, D3CullingStats *stats)
 {
     if (!mat || !geo || !geo->verts || !geo->indexes || geo->numVerts <= 0 || geo->numIndexes < 3 ||
         !mat->IsDrawn() || mat->IsFogLight() || mat->IsBlendLight() || mat->HasGui() ||
@@ -1558,29 +1594,56 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
         explicitDtal && runtime.settings.modelLights &&
         upload.visibilityType == QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
 
-    if (emitDynamicDtal && g_dynDtalBudget > 0)
+    if (emitDynamicDtal)
     {
-        uint64_t batchAreaLightUid = ComputeD3DynamicDtalUid(entIdx, batchIdx);
-        if (rigidCached)
+        if (dynDtalFade <= 0.0f)
         {
-            EmitRigidCachedDynamicDtal(uid, *rigidCached, batchCluster, modelMatrix,
-                                       runtime.settings, resolved, batchAreaLightUid);
+            if (stats)
+            {
+                ++stats->totalDynDtal;
+            }
         }
-        else
+        else if (g_dynDtalBudget > 0)
         {
-            EditorDynamicMeshDtalRequest req{};
-            req.settings = &runtime.settings;
-            req.params = &resolved.editorParams;
-            req.lightMaterial = (resolved.lightMaterial != QR_NO_MATERIAL)
-                                    ? resolved.lightMaterial
-                                    : resolved.material;
-            req.emission = resolved.emission;
-            req.vertices = &g_vertsScratch;
-            req.indices = &g_indicesScratch;
-            req.cluster = batchCluster;
-            req.budgetRemaining = &g_dynDtalBudget;
-            req.nextUniqueId = &batchAreaLightUid;
-            BuildEditorDynamicMeshAreaLights(req, g_dynEmissiveLights);
+            const size_t beforeCount = g_dynEmissiveLights.size();
+            uint64_t batchAreaLightUid = ComputeD3DynamicDtalUid(entIdx, batchIdx);
+            if (rigidCached)
+            {
+                EmitRigidCachedDynamicDtal(uid, *rigidCached, batchCluster, modelMatrix,
+                                           runtime.settings, resolved, batchAreaLightUid);
+            }
+            else
+            {
+                EditorDynamicMeshDtalRequest req{};
+                req.settings = &runtime.settings;
+                req.params = &resolved.editorParams;
+                req.lightMaterial = (resolved.lightMaterial != QR_NO_MATERIAL)
+                                        ? resolved.lightMaterial
+                                        : resolved.material;
+                req.emission = resolved.emission;
+                req.vertices = &g_vertsScratch;
+                req.indices = &g_indicesScratch;
+                req.cluster = batchCluster;
+                req.budgetRemaining = &g_dynDtalBudget;
+                req.nextUniqueId = &batchAreaLightUid;
+                BuildEditorDynamicMeshAreaLights(req, g_dynEmissiveLights);
+            }
+            const size_t emitted = g_dynEmissiveLights.size() - beforeCount;
+            if (stats)
+            {
+                stats->totalDynDtal += static_cast<uint32_t>(emitted);
+                stats->keptDynDtal += static_cast<uint32_t>(emitted);
+            }
+            if (dynDtalFade < 1.0f)
+            {
+                // Scale only appended output entries; never mutate rigid cacheEntry.lights.
+                for (size_t li = beforeCount; li < g_dynEmissiveLights.size(); ++li)
+                {
+                    g_dynEmissiveLights[li].info.color.data[0] *= dynDtalFade;
+                    g_dynEmissiveLights[li].info.color.data[1] *= dynDtalFade;
+                    g_dynEmissiveLights[li].info.color.data[2] *= dynDtalFade;
+                }
+            }
         }
     }
 
@@ -1808,7 +1871,7 @@ void UploadEntityDeterministicSurfaces(
     QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
     const D3MaterialLibrary *matLib, const idRenderEntityLocal *entDef, const viewDef_t *vd,
     const VisibleDrawSurfLookup *visLookup, std::vector<float> &regsScratch,
-    QrMaterial fallbackMat)
+    QrMaterial fallbackMat, float dynDtalFade, D3CullingStats *stats)
 {
     idRenderModel *model = entDef->parms.hModel;
     if (!model)
@@ -1885,7 +1948,8 @@ void UploadEntityDeterministicSurfaces(
             (geo == ms->geometry);
         if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, remappedMat, geo,
                                       modelMatrix, entDef, vd, shaderRegisters,
-                                      static_cast<uint32_t>(s), isRigidStaticGeo, fallbackMat))
+                                      static_cast<uint32_t>(s), isRigidStaticGeo, fallbackMat,
+                                      dynDtalFade, stats))
         {
             ++g_lastUploadedSurfaces;
         }
@@ -1896,6 +1960,7 @@ void UploadEntityDeterministicSurfaces(
 
 void QrayDynamics_PrepareOffscreenDynamicModels(struct viewDef_s *vd)
 {
+    g_lastSkippedOffscreenSkin = 0;
     if (!vd || vd->isSubview || vd->superView != nullptr || vd->isMirror || vd->isXraySubview ||
         !vd->renderWorld || r_skipSuppress.GetBool())
     {
@@ -1904,6 +1969,8 @@ void QrayDynamics_PrepareOffscreenDynamicModels(struct viewDef_s *vd)
 
     const idRenderWorldLocal *rw = vd->renderWorld;
     const int viewId = vd->renderView.viewID;
+    const idVec3 &camOrg = vd->renderView.vieworg;
+    const float offscreenSkinDist = std::max(0.0f, r_qrayOffscreenSkinDist.GetFloat());
 
     for (int idx = 0; idx < rw->entityDefs.Num(); ++idx)
     {
@@ -1925,6 +1992,17 @@ void QrayDynamics_PrepareOffscreenDynamicModels(struct viewDef_s *vd)
                        !EntityTouchesConnectedArea(vd, entDef)))
         {
             continue;
+        }
+        if (!isFpv && entDef->viewCount != tr.viewCount && offscreenSkinDist > 0.0f)
+        {
+            float dist = 0.0f;
+            float radius = 0.0f;
+            ComputeEntityDistAndRadius(entDef, camOrg, dist, radius);
+            if (ShouldCullD3Distance(dist, radius, offscreenSkinDist))
+            {
+                ++g_lastSkippedOffscreenSkin;
+                continue;
+            }
         }
 
         const int timeGroup = entDef->parms.timeGroup;
@@ -1953,13 +2031,17 @@ void QrayDynamics_PrepareFirstPersonViewerModels(struct viewDef_s *vd)
     QrayDynamics_PrepareOffscreenDynamicModels(vd);
 }
 
-void QrayDynamics_UploadView(const struct viewDef_s *vd)
+void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
 {
     g_lastUploadedSurfaces = 0;
     g_lastUploadedFpvSurfaces = 0;
     g_lastInstancedSurfaces = 0;
     g_lastRigidCachedSurfaces = 0;
     g_dynEmissiveLights.clear();
+    if (stats)
+    {
+        stats->skippedOffscreenSkin = g_lastSkippedOffscreenSkin;
+    }
     QrInstance inst = QrayBackend_GetInstance();
     if (!inst || !vd || !vd->renderWorld)
     {
@@ -1979,6 +2061,11 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd)
 
     const idRenderWorldLocal *rw = vd->renderWorld;
     const int viewId = vd->renderView.viewID;
+    const idVec3 &camOrg = vd->renderView.vieworg;
+    const float detailCullDist = std::max(0.0f, r_qrayDetailCullDist.GetFloat());
+    const float detailMaxRadius = std::max(0.0f, r_qrayDetailCullMaxRadius.GetFloat());
+    const float offscreenDist = std::max(0.0f, r_qrayOffscreenSkinDist.GetFloat());
+    const float dtalCullDist = std::max(0.0f, r_qrayDtalCullDist.GetFloat());
 
     // Pass A: First-person viewer body, attached head & world weapon (prioritized ahead of general entities).
     if (viewId > 0)
@@ -1998,11 +2085,11 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd)
             UploadEntityDeterministicSurfaces(
                 inst, runtime, assets, matLib.get(), entDef, vd,
                 (visIt != visibleLookups.end()) ? &visIt->second : nullptr,
-                regsScratch, fallbackMat);
+                regsScratch, fallbackMat, 1.0f, stats);
         }
     }
 
-    // Pass B: All active dynamic entities in 360-degree portal-connected areas (NO frustum culling).
+    // Pass B: Active dynamic entities in 360-degree portal-connected areas (NO frustum culling).
     for (int idx = 0; idx < rw->entityDefs.Num() && g_lastUploadedSurfaces < kMaxDynamicGeometriesPerFrame; ++idx)
     {
         const idRenderEntityLocal *entDef = rw->entityDefs[idx];
@@ -2023,10 +2110,31 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd)
         {
             continue;
         }
+        if (stats)
+        {
+            ++stats->totalDynEntities;
+        }
+        float dist = 0.0f;
+        float radius = 0.0f;
+        ComputeEntityDistAndRadius(entDef, camOrg, dist, radius);
+        if (ShouldCullD3SmallDetail(dist, radius, detailCullDist, detailMaxRadius))
+        {
+            continue;
+        }
+        if (visIt == visibleLookups.end() && radius < 128.0f &&
+            ShouldCullD3Distance(dist, radius, offscreenDist))
+        {
+            continue;
+        }
+        if (stats)
+        {
+            ++stats->keptDynEntities;
+        }
+        const float dynDtalFade = ComputeD3RadialFade(dist, radius, dtalCullDist);
         UploadEntityDeterministicSurfaces(
             inst, runtime, assets, matLib.get(), entDef, vd,
             (visIt != visibleLookups.end()) ? &visIt->second : nullptr,
-            regsScratch, fallbackMat);
+            regsScratch, fallbackMat, dynDtalFade, stats);
     }
 }
 

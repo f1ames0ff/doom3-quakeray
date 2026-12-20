@@ -1,4 +1,5 @@
 #include "Assets.h"
+#include "D3Culling.h"
 #include "D3DynamicWinding.h"
 #include "D3EditorAdapter.h"
 #include "D3FrontendPolicy.h"
@@ -4979,6 +4980,103 @@ void RunFrontendPolicyTests()
            "Vertexless geometry without ambientCache requests neither tangents nor touch");
 }
 
+void RunCullingHelperTests()
+{
+    std::cout << "\n=== Portal & Radial Distance Culling Helper Tests ===\n";
+
+    // ComputeD3RadialFade: disabled, NaN, plateau, outer cutoff, boundRadius shift.
+    Expect(ComputeD3RadialFade(5000.0f, 0.0f, 0.0f) == 1.0f,
+           "ComputeD3RadialFade returns 1.0 when maxDist <= 0");
+    Expect(ComputeD3RadialFade(std::numeric_limits<float>::quiet_NaN(), 0.0f, 1200.0f) == 1.0f,
+           "ComputeD3RadialFade fails open on NaN distance");
+    Expect(ComputeD3RadialFade(900.0f, 0.0f, 1200.0f) == 1.0f,
+           "ComputeD3RadialFade keeps exact 1.0 inside inner 75% plateau");
+    Expect(ComputeD3RadialFade(1200.0f, 0.0f, 1200.0f) == 0.0f,
+           "ComputeD3RadialFade returns 0.0 at maxDist");
+    Expect(ComputeD3RadialFade(1350.0f, 200.0f, 1200.0f) == 1.0f ? false : true,
+           "ComputeD3RadialFade fades wide panels using distance minus boundRadius");
+    Expect(ComputeD3RadialFade(1100.0f, 200.0f, 1200.0f) == 1.0f,
+           "ComputeD3RadialFade keeps wide panel at 1.0 when effDist <= 0.75 * maxDist");
+    Expect(ComputeD3RadialFade(1400.0f, 200.0f, 1200.0f) == 0.0f,
+           "ComputeD3RadialFade returns 0.0 at maxDist + boundRadius");
+
+    // Monotonicity and quantized step stability across fade band [900, 1200].
+    bool monotonic = true;
+    float prevFade = 1.0f;
+    for (int d = 900; d <= 1200; ++d)
+    {
+        const float f = ComputeD3RadialFade(static_cast<float>(d), 0.0f, 1200.0f);
+        if (f > prevFade + 1e-6f)
+        {
+            monotonic = false;
+        }
+        prevFade = f;
+    }
+    Expect(monotonic, "ComputeD3RadialFade is monotonically non-increasing across fade band");
+
+    // Within a single quantization bin around t=0.5 (d=1050, bin width = 300/16 = 18.75), fade is constant.
+    const float fMidA = ComputeD3RadialFade(1048.0f, 0.0f, 1200.0f);
+    const float fMidB = ComputeD3RadialFade(1052.0f, 0.0f, 1200.0f);
+    Expect(fMidA == fMidB, "ComputeD3RadialFade is quantized constant within a bin");
+
+    // Final nonzero step (t = 1/16) keeps power delta < 0.25 even for a power-20 light.
+    const float fLastStep = ComputeD3RadialFade(1200.0f - (300.0f / 16.0f), 0.0f, 1200.0f);
+    Expect(fLastStep > 0.0f && fLastStep < 0.012f && (20.0f * fLastStep < 0.25f),
+           "ComputeD3RadialFade final nonzero step stays below DirtyLightPolicy cutoff threshold");
+
+    // D3CachedPortalAreas tests.
+    D3CachedPortalAreas emptyAreas;
+    const bool conn[4] = { true, false, true, false };
+    Expect(emptyAreas.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas fails open when empty");
+    D3CachedPortalAreas singleArea;
+    singleArea.AddUnique(1);
+    Expect(singleArea.TouchesConnectedAreas(nullptr, 4),
+           "D3CachedPortalAreas fails open when connectedAreas is null");
+    Expect(singleArea.TouchesConnectedAreas(conn, 0),
+           "D3CachedPortalAreas fails open when numPortalAreas <= 0");
+    Expect(!singleArea.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas culls disconnected area");
+    D3CachedPortalAreas multiArea;
+    multiArea.AddUnique(1);
+    multiArea.AddUnique(1); // duplicate ignored
+    multiArea.AddUnique(2);
+    Expect(multiArea.count == 2u && multiArea.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas deduplicates and passes if any area is connected");
+    D3CachedPortalAreas oobArea;
+    oobArea.AddUnique(99);
+    Expect(!oobArea.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas safely ignores out-of-bounds area index");
+
+    // ShouldCullD3SmallDetail protects large dynamic movers/doors/monsters.
+    Expect(!ShouldCullD3SmallDetail(10000.0f, 48.0f, 1200.0f, 48.0f),
+           "ShouldCullD3SmallDetail never culls entities with radius >= maxDetailRadius");
+    Expect(ShouldCullD3SmallDetail(1300.0f, 16.0f, 1200.0f, 48.0f),
+           "ShouldCullD3SmallDetail culls small detail beyond maxDist");
+    Expect(!ShouldCullD3SmallDetail(1210.0f, 16.0f, 1200.0f, 48.0f),
+           "ShouldCullD3SmallDetail keeps small detail within maxDist + boundRadius");
+    Expect(!ShouldCullD3SmallDetail(5000.0f, 16.0f, 0.0f, 48.0f),
+           "ShouldCullD3SmallDetail disabled when maxDist <= 0");
+
+    // DTAL natural reach estimation and capping (never inflates dim lights).
+    const float brightColor[3] = { 100.0f, 100.0f, 100.0f };
+    const float brightNatural = EstimateD3TexturedAreaNaturalReachMeters(brightColor, 1600.0f, 2.0f, 40.0f, 40.0f);
+    Expect(std::fabs(brightNatural - 64.0f) < 1e-3f,
+           "EstimateD3TexturedAreaNaturalReachMeters clamps bright panel naturally to 64m");
+    Expect(std::fabs(ComputeD3CappedLightReachMeters(brightNatural, 14.0f) - 14.0f) < 1e-3f,
+           "ComputeD3CappedLightReachMeters caps 64m DTAL reach down to 14m");
+    Expect(std::fabs(ComputeD3CappedLightReachMeters(brightNatural, 0.0f) - 64.0f) < 1e-3f,
+           "ComputeD3CappedLightReachMeters leaves reach untouched when cap <= 0");
+
+    // Dim light: area=1600u^2 (1m^2), radius=20u (0.5m), lum=0.025 -> power=0.025 -> sqrt(25)+0.5 = 5.5m.
+    const float dimColor[3] = { 0.025f, 0.025f, 0.025f };
+    const float dimNatural = EstimateD3TexturedAreaNaturalReachMeters(dimColor, 1600.0f, 1.0f, 20.0f, 40.0f);
+    Expect(std::fabs(dimNatural - 5.5f) < 1e-2f,
+           "EstimateD3TexturedAreaNaturalReachMeters matches SDK formula on dim DTAL panel");
+    Expect(std::fabs(ComputeD3CappedLightReachMeters(dimNatural, 14.0f) - dimNatural) < 1e-3f,
+           "ComputeD3CappedLightReachMeters never inflates dim DTAL panel reach");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -5005,6 +5103,7 @@ int main(int argc, char **argv)
     RunEyeballAndDecalSpectrumBugTests();
     RunSingleSlotWorkerTests();
     RunFrontendPolicyTests();
+    RunCullingHelperTests();
 
     if (gFailures == 0)
     {

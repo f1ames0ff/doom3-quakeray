@@ -1,13 +1,20 @@
 #ifndef __QRAY_SCENE_H__
 #define __QRAY_SCENE_H__
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 class idCVar;
 class idRenderWorldLocal;
 class EditorSceneRuntime;
 class EditorAssetSource;
 class EditorMaterialsDocument;
+struct EditorCameraBasis;
+struct EditorEmissiveLight;
+struct D3CullingStats;
+struct viewDef_s;
+typedef struct QrInstance_T *QrInstance;
 
 extern idCVar r_qrayUpscaler;
 extern idCVar r_qrayExposureBias;
@@ -15,6 +22,11 @@ extern idCVar r_qrayTonemap;
 extern idCVar r_qrayMinLuminance;
 extern idCVar r_qrayEmissionBoost;
 extern idCVar r_qrayTruelight;
+extern idCVar r_qrayPortalCullStatic;
+extern idCVar r_qrayDtalCullDist;
+extern idCVar r_qrayDtalMaxReach;
+extern idCVar r_qrayLightCullDist;
+extern idCVar r_qrayOverlayCullDist;
 extern idCVar r_qrayMaterialsPath;
 extern idCVar r_qrayLightsPath;
 extern idCVar r_qrayModelsPath;
@@ -45,6 +57,20 @@ bool QrayScene_ResolveDynamicSurfaceOverride(const std::string &normName,
                                             bool &outDtalEnabled);
 void QrayScene_RebuildDtalAndLights(bool rebuildStaticGeometry = false);
 void QrayScene_ReloadConfigAndSkyFromDisk(void);
+void QrayScene_UploadWorldOverlays(QrInstance inst, const struct viewDef_s *vd,
+                                   const EditorCameraBasis &cam, float timeSeconds,
+                                   D3CullingStats *stats = nullptr);
+void QrayScene_UploadAuthoredLights(QrInstance inst, const struct viewDef_s *vd,
+                                    double timeSeconds, bool animateLightStyles,
+                                    std::vector<uint64_t> &outReachIds,
+                                    std::vector<float> &outReachMeters,
+                                    D3CullingStats *stats = nullptr);
+void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
+                                    float timeSeconds,
+                                    const std::vector<EditorEmissiveLight> *dynLights,
+                                    std::vector<uint64_t> &outReachIds,
+                                    std::vector<float> &outReachMeters,
+                                    D3CullingStats *stats = nullptr);
 size_t QrayScene_GetBakedStaticEntityCount(void);
 void QrayScene_SetMinLuminanceLiveOverride(bool active);
 const char *QrayScene_GetLoadedProcPath(void);

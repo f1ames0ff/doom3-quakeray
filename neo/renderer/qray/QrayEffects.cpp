@@ -8,6 +8,7 @@
 #include "renderer/Model_local.h"
 #include "renderer/RenderWorld_local.h"
 #include "renderer/VertexCache.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
@@ -32,6 +33,8 @@
 
 idCVar r_qrayLegacyFlares("r_qrayLegacyFlares", "0", CVAR_RENDERER | CVAR_ARCHIVE,
                           "QuakeRay legacy Doom 3 fake raster light flares (0=off, 1=on)");
+idCVar r_qrayEffectCullDist("r_qrayEffectCullDist", "1200", CVAR_RENDERER | CVAR_ARCHIVE,
+                            "360-degree radial cull distance in Doom 3 units for distant decals, particles, and distortions (0=disabled)");
 
 namespace
 {
@@ -1310,9 +1313,33 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
     return anyStageUploaded;
 }
 
+void ComputeDrawSurfDistAndRadius(const drawSurf_t *ds, const idVec3 &camOrg,
+                                  float &outDist, float &outRadius, float outCenter[3])
+{
+    const idVec3 centerLocal = ds->geo->bounds.GetCenter();
+    const float *mm = ds->space->modelMatrix;
+    const float cx = mm[0] * centerLocal.x + mm[4] * centerLocal.y + mm[8] * centerLocal.z + mm[12];
+    const float cy = mm[1] * centerLocal.x + mm[5] * centerLocal.y + mm[9] * centerLocal.z + mm[13];
+    const float cz = mm[2] * centerLocal.x + mm[6] * centerLocal.y + mm[10] * centerLocal.z + mm[14];
+    outCenter[0] = cx;
+    outCenter[1] = cy;
+    outCenter[2] = cz;
+
+    const float sx = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+    const float sy = std::sqrt(mm[4] * mm[4] + mm[5] * mm[5] + mm[6] * mm[6]);
+    const float sz = std::sqrt(mm[8] * mm[8] + mm[9] * mm[9] + mm[10] * mm[10]);
+    const float maxScale = std::max(1.0f, std::max(sx, std::max(sy, sz)));
+    outRadius = std::max(8.0f, ds->geo->bounds.GetRadius()) * maxScale;
+
+    const float dx = cx - camOrg.x;
+    const float dy = cy - camOrg.y;
+    const float dz = cz - camOrg.z;
+    outDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
 } // namespace
 
-void QrayEffects_UploadView(const struct viewDef_s *vd)
+void QrayEffects_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
 {
     g_lastUploadedEffects = 0;
     QrInstance inst = QrayBackend_GetInstance();
@@ -1351,6 +1378,8 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
     std::vector<int> passGuisAndCinematics;
     std::vector<FxDrawCandidate> passParticlesAndFx;
     std::vector<QrDistortionPrimitive> distortions;
+    const idVec3 &camOrg = vd->renderView.vieworg;
+    const float fxCullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
 
     for (int i = 0; i < vd->numDrawSurfs; ++i)
     {
@@ -1372,10 +1401,38 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             continue;
         }
 
+        float dsDist = 0.0f;
+        float dsRadius = 0.0f;
+        float dsCenter[3] = { 0.0f, 0.0f, 0.0f };
+        bool dsBoundsComputed = false;
+        auto ensureBounds = [&]() {
+            if (!dsBoundsComputed)
+            {
+                ComputeDrawSurfDistAndRadius(ds, camOrg, dsDist, dsRadius, dsCenter);
+                dsBoundsComputed = true;
+            }
+        };
+
         // Pass 2 candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens
         if (ds->space->entityDef == nullptr || HasCinematicStage(mat))
         {
+            if (stats)
+            {
+                ++stats->totalFx;
+            }
+            if (fxCullDist > 0.0f)
+            {
+                ensureBounds();
+                if (dsRadius < 96.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist * 1.5f))
+                {
+                    continue;
+                }
+            }
             passGuisAndCinematics.push_back(i);
+            if (stats)
+            {
+                ++stats->keptFx;
+            }
             continue;
         }
 
@@ -1415,8 +1472,24 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         {
             if (SurfaceOverlapsSpectrumLight(ds, activeSpectrumLights, surfSpectrum))
             {
+                if (stats)
+                {
+                    ++stats->totalFx;
+                }
+                if (fxCullDist > 0.0f)
+                {
+                    ensureBounds();
+                    if (dsRadius < 128.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist))
+                    {
+                        continue;
+                    }
+                }
                 passDecals.push_back(
                     FxDrawCandidate{ i, fxColorScale, false, 0.0f, true, surfSpectrum });
+                if (stats)
+                {
+                    ++stats->keptFx;
+                }
             }
             continue;
         }
@@ -1427,27 +1500,27 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         {
             if (distortions.size() < QR_MAX_DISTORTION_PRIMITIVES)
             {
-                const idVec3 centerLocal = ds->geo->bounds.GetCenter();
-                const float *mm = ds->space->modelMatrix;
-                const float cx = mm[0] * centerLocal.x + mm[4] * centerLocal.y +
-                                 mm[8] * centerLocal.z + mm[12];
-                const float cy = mm[1] * centerLocal.x + mm[5] * centerLocal.y +
-                                 mm[9] * centerLocal.z + mm[13];
-                const float cz = mm[2] * centerLocal.x + mm[6] * centerLocal.y +
-                                 mm[10] * centerLocal.z + mm[14];
-                const float radiusU = std::max(8.0f, ds->geo->bounds.GetRadius());
+                if (stats)
+                {
+                    ++stats->totalFx;
+                }
+                ensureBounds();
+                if (fxCullDist > 0.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist))
+                {
+                    continue;
+                }
 
                 QrDistortionPrimitive prim{};
                 prim.type = ContainsLower(normName, "shockwave")
                                 ? QR_DISTORTION_TYPE_SHOCKWAVE
                                 : QR_DISTORTION_TYPE_HEAT_HAZE;
                 prim.position = { {
-                    EditorMetersLength(cx),
-                    EditorMetersLength(cy),
-                    EditorMetersLength(cz),
+                    EditorMetersLength(dsCenter[0]),
+                    EditorMetersLength(dsCenter[1]),
+                    EditorMetersLength(dsCenter[2]),
                 } };
                 prim.axis = { { 0.0f, 0.0f, 1.0f } };
-                prim.radius = EditorMetersLength(radiusU);
+                prim.radius = EditorMetersLength(dsRadius);
                 prim.height = prim.radius * 1.5f;
                 prim.strength = 0.6f;
                 prim.frequency = 3.0f;
@@ -1457,6 +1530,10 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
                 prim.fade = 1.0f;
                 prim.seed = static_cast<float>(i);
                 distortions.push_back(prim);
+                if (stats)
+                {
+                    ++stats->keptFx;
+                }
             }
             continue;
         }
@@ -1478,6 +1555,18 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             continue;
         }
 
+        if (stats)
+        {
+            ++stats->totalFx;
+        }
+        if (fxCullDist > 0.0f)
+        {
+            ensureBounds();
+            if (dsRadius < 128.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist))
+            {
+                continue;
+            }
+        }
         const FxDrawCandidate cand{ i, fxColorScale, fxScreenEmission, fxEmissiveScale };
         if (isLiveDecal || IsDecalOrOverlayMaterial(mat, d3Def, normName))
         {
@@ -1486,6 +1575,10 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         else
         {
             passParticlesAndFx.push_back(cand);
+        }
+        if (stats)
+        {
+            ++stats->keptFx;
         }
     }
 

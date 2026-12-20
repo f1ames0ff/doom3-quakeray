@@ -15,6 +15,7 @@
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3EditorAdapter.h"
 #include "renderer/qray/D3ImageDecoder.h"
@@ -109,6 +110,7 @@ struct CpuBackEndStageTimings
 };
 
 CpuBackEndStageTimings g_cpuStageTimings;
+D3CullingStats g_lastCullingStats{};
 
 double ElapsedMs(std::chrono::steady_clock::time_point start,
                  std::chrono::steady_clock::time_point end)
@@ -197,6 +199,15 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                    g_cpuStageTimings.physMs, g_cpuStageTimings.lightsMs,
                    g_cpuStageTimings.fxMs, g_cpuStageTimings.audioMs,
                    g_cpuStageTimings.drawMs);
+    common->Printf("  Cull: stDtal=%u/%u dynDtal=%u/%u authL=%u/%u d3L=%u/%u ov=%u/%u dyn=%u/%u offSkinSkip=%u fx=%u/%u\n",
+                   g_lastCullingStats.keptStaticDtal, g_lastCullingStats.totalStaticDtal,
+                   g_lastCullingStats.keptDynDtal, g_lastCullingStats.totalDynDtal,
+                   g_lastCullingStats.keptAuthoredLights, g_lastCullingStats.totalAuthoredLights,
+                   g_lastCullingStats.keptD3Lights, g_lastCullingStats.totalD3Lights,
+                   g_lastCullingStats.keptStaticOverlays, g_lastCullingStats.totalStaticOverlays,
+                   g_lastCullingStats.keptDynEntities, g_lastCullingStats.totalDynEntities,
+                   g_lastCullingStats.skippedOffscreenSkin,
+                   g_lastCullingStats.keptFx, g_lastCullingStats.totalFx);
 }
 
 void Cmd_QrayProbe_f(const idCmdArgs &)
@@ -1161,33 +1172,42 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                                               : (1.0f / 60.0f);
                     s_prevFrameTime = vd->floatTime;
 
+                    static std::vector<uint64_t> s_reachIds;
+                    static std::vector<float> s_reachMeters;
+                    s_reachIds.clear();
+                    s_reachMeters.clear();
+                    g_lastCullingStats = D3CullingStats{};
+
                     const auto t0 = std::chrono::steady_clock::now();
                     runtime.AdvanceCelestialClock(frameDt);
                     runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, 32768.0f);
-                    runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
+                    QrayScene_UploadWorldOverlays(g_instance, vd, cam, vd->floatTime,
+                                                  &g_lastCullingStats);
                     runtime.UploadSun(g_instance);
-                    runtime.UploadLights(g_instance, vd->floatTime, true);
+                    QrayScene_UploadAuthoredLights(g_instance, vd, vd->floatTime, true,
+                                                   s_reachIds, s_reachMeters, &g_lastCullingStats);
                     runtime.StepAndUploadLevelEffects(g_instance, g_main3DView.origin, frameDt);
                     runtime.UploadParticleSystems(g_instance, assets, false);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
 
-                    QrayDynamics_UploadView(vd);
+                    QrayDynamics_UploadView(vd, &g_lastCullingStats);
                     const std::vector<EditorEmissiveLight> &dynEmissiveLights =
                         QrayDynamics_GetEmissiveLights();
-                    runtime.UploadEmissiveLights(
-                        g_instance, vd->floatTime,
-                        dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights);
+                    QrayScene_UploadEmissiveLights(
+                        g_instance, vd, vd->floatTime,
+                        dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights,
+                        s_reachIds, s_reachMeters, &g_lastCullingStats);
                     const auto t2 = std::chrono::steady_clock::now();
 
                     QrayPhysics_StepAndUpload(frameDt);
                     const auto t3 = std::chrono::steady_clock::now();
 
-                    QrayLights_UploadView(vd);
+                    QrayLights_UploadView(vd, &s_reachIds, &s_reachMeters, &g_lastCullingStats);
                     const auto t4 = std::chrono::steady_clock::now();
 
-                    QrayEffects_UploadView(vd);
+                    QrayEffects_UploadView(vd, &g_lastCullingStats);
                     const auto t5 = std::chrono::steady_clock::now();
 
                     QrayAudio_UpdateRoomProbeMainThread(g_main3DView.origin, vd->floatTime);
