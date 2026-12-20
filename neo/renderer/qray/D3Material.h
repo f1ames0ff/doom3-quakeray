@@ -115,4 +115,11 @@ EditorOverlayStage BuildD3OverlayStage(const EditorAssetSource *assets,
 bool BuildD3EditorTexture(const EditorAssetSource *assets, const D3MaterialDef &matDef,
                           EditorTexture &outTex);
 
+void ResolveD3DefaultPbrMaps(const EditorAssetSource *assets, const D3MaterialDef &matDef,
+                             std::string &outNormal, std::string &outHeight,
+                             std::string &outGloss);
+
+bool PopulateD3MaterialDefaults(const EditorAssetSource *assets, const std::string &materialName,
+                                EditorTexture &outDefaults);
+
 bool SanitizeD3ScreenshotPath(const std::string &rawPath, std::string &outSafePath);

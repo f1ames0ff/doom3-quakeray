@@ -65,6 +65,8 @@ bool g_hasAuthoredConfig = false;
 bool g_minLuminanceLiveOverride = false;
 bool g_replacedStandardLights = false;
 size_t g_populatedNormalMaps = 0;
+size_t g_populatedHeightMaps = 0;
+size_t g_populatedGlossMaps = 0;
 size_t g_remappedSurfaceOverrides = 0;
 std::vector<std::array<float, 3>> g_staticMapLightOrigins;
 std::vector<D3BakedStaticEntity> g_bakedStaticEntities;
@@ -415,6 +417,55 @@ void ConfigureFallbackDoom3Settings(QrInstance inst)
     ApplyUpscalerCvarToSettings(inst, s);
 }
 
+void ApplyD3MaterialRuntimeDefaults(const std::shared_ptr<const D3MaterialLibrary> &matLib)
+{
+    g_populatedNormalMaps = 0;
+    g_populatedHeightMaps = 0;
+    g_populatedGlossMaps = 0;
+    for (size_t i = 0; i < g_runtime.materials.Count(); ++i)
+    {
+        const std::string &matName = g_runtime.materials.NameAt(i);
+        const D3MaterialDef *def = matLib ? matLib->Find(matName) : nullptr;
+        if (def && def->IsOverlayOnly())
+        {
+            continue;
+        }
+        EditorMaterialParams &params = g_runtime.materials.At(i);
+        if (!params.normalTexture.empty())
+        {
+            ++g_populatedNormalMaps;
+        }
+        if (!params.heightTexture.empty())
+        {
+            ++g_populatedHeightMaps;
+        }
+        if (!params.glossTexture.empty())
+        {
+            ++g_populatedGlossMaps;
+        }
+        if (!def)
+        {
+            continue;
+        }
+        if (def->isGlass && params.type == EditorMaterialType::None)
+        {
+            params.type = EditorMaterialType::Glass;
+            params.glassIor = 1.50f;
+            params.glassThickness = 0.02f * kEditorUnitsPerMeter;
+            params.transparency = 0.85f;
+            params.glassColor[0] = 1.0f;
+            params.glassColor[1] = 1.0f;
+            params.glassColor[2] = 1.0f;
+        }
+        if (def->isLightFixtureNoShadow &&
+            !(EditorSurfaceUsesDtalLighting(g_runtime.settings.truelight, params) &&
+              params.lightBrightness > 0.0f))
+        {
+            params.forceRasterize = true;
+        }
+    }
+}
+
 bool LoadStaticSceneIntoRuntimeFromVfs()
 {
     if (!fileSystem || g_loadedProcPath.empty())
@@ -458,6 +509,8 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     g_minLuminanceLiveOverride = false;
     g_replacedStandardLights = false;
     g_populatedNormalMaps = 0;
+    g_populatedHeightMaps = 0;
+    g_populatedGlossMaps = 0;
     g_remappedSurfaceOverrides = 0;
     g_staticMapLightOrigins.clear();
     g_bakedStaticEntities.clear();
@@ -486,7 +539,7 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     {
         g_activeMaterialsDoc.LoadFromText(std::move(matsText));
     }
-    g_runtime.ApplyMaterialsDocuments(g_activeMaterialsDoc, nullptr);
+    g_runtime.ApplyMaterialsDocuments(g_activeMaterialsDoc, nullptr, nullptr, nullptr, &g_assets);
 
     std::string modelsText;
     if (ReadTextDocumentOverrideOrVfs(r_qrayModelsPath.GetString(), "qray.models.yaml", modelsText))
@@ -545,46 +598,11 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     QrayConsole_Init();
     QrayConsole_SyncCvarsFromRuntime(g_runtime, true);
 
-    // Automatically wire Doom 3 material normal maps, glass, and noShadows light fixtures
-    // for materials not already explicitly customized in YAML.
-    // Mirror defaults are applied earlier by EditorSceneRuntime::DefaultMaterialParamsFor via
-    // EditorTexture::isMirrorShader so explicit `mirror: false` overrides in qray.materials.yaml win.
-    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&g_assets);
-    if (matLib)
-    {
-        for (size_t i = 0; i < g_runtime.materials.Count(); ++i)
-        {
-            const std::string &matName = g_runtime.materials.NameAt(i);
-            const D3MaterialDef *def = matLib->Find(matName);
-            if (!def || def->IsOverlayOnly())
-            {
-                continue;
-            }
-            EditorMaterialParams &params = g_runtime.materials.At(i);
-            if (params.normalTexture.empty() && !def->bumpMap.empty() && def->bumpMap != "_flat")
-            {
-                params.normalTexture = def->bumpMap;
-                params.bumpScale = 1.0f;
-                ++g_populatedNormalMaps;
-            }
-            if (def->isGlass && params.type == EditorMaterialType::None)
-            {
-                params.type = EditorMaterialType::Glass;
-                params.glassIor = 1.50f;
-                params.glassThickness = 0.02f * kEditorUnitsPerMeter;
-                params.transparency = 0.85f;
-                params.glassColor[0] = 1.0f;
-                params.glassColor[1] = 1.0f;
-                params.glassColor[2] = 1.0f;
-            }
-            if (def->isLightFixtureNoShadow &&
-                !(EditorSurfaceUsesDtalLighting(g_runtime.settings.truelight, params) &&
-                  params.lightBrightness > 0.0f))
-            {
-                params.forceRasterize = true;
-            }
-        }
-    }
+    // Defaults for Doom 3 normal/height/gloss maps, mirror and glass assets are seeded by
+    // EditorSceneRuntime::DefaultMaterialParamsFor before YAML is read, so partial YAML entries
+    // and explicit clears win. Only glass classification and noShadows light fixtures are wired
+    // here after YAML.
+    ApplyD3MaterialRuntimeDefaults(GetCachedD3MaterialLibrary(&g_assets));
 
     return true;
 }
@@ -651,11 +669,12 @@ bool UploadStaticSceneToGpu(QrInstance inst)
     }
 
     g_uploadedInstance = inst;
-    Sys_Printf("QuakeRay: static world uploaded '%s' (%zu surfs, %zu overlays, %zu texs, bakedStatic=%zu, remappedOv=%zu, %zu normalMaps, %zu localVols, areaLights=%zu, authoredLights=%zu, replacedStd=%d, cfg=%d, truelight=%.2f, emisBoost=%.1f, emisLight=%.2f, expBias=%.2f, fsr4=%d, tonemap=%s)\n",
+    Sys_Printf("QuakeRay: static world uploaded '%s' (%zu surfs, %zu overlays, %zu texs, bakedStatic=%zu, remappedOv=%zu, %zu normalMaps, %zu heightMaps, %zu glossMaps, %zu localVols, areaLights=%zu, authoredLights=%zu, replacedStd=%d, cfg=%d, truelight=%.2f, emisBoost=%.1f, emisLight=%.2f, expBias=%.2f, fsr4=%d, tonemap=%s)\n",
                g_loadedProcPath.c_str(), g_runtime.scene.surfaces.size(),
                g_runtime.scene.overlaySurfaces.size(), g_runtime.scene.textures.size(),
                g_bakedStaticEntities.size(), g_remappedSurfaceOverrides,
-               g_populatedNormalMaps, g_runtime.localLightVolumes.size(),
+               g_populatedNormalMaps, g_populatedHeightMaps, g_populatedGlossMaps,
+               g_runtime.localLightVolumes.size(),
                g_runtime.emissiveLights.size(),
                g_runtime.scene.lights.size() + g_runtime.customLights.size(),
                g_replacedStandardLights ? 1 : 0, g_hasAuthoredConfig ? 1 : 0,
@@ -758,6 +777,8 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     g_minLuminanceLiveOverride = false;
     g_replacedStandardLights = false;
     g_populatedNormalMaps = 0;
+    g_populatedHeightMaps = 0;
+    g_populatedGlossMaps = 0;
     g_remappedSurfaceOverrides = 0;
     g_uploadedInstance = nullptr;
     g_loadedWorld = nullptr;
