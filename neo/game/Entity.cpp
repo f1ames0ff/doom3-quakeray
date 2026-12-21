@@ -3565,6 +3565,13 @@ void idEntity::ActivateTargets( idEntity *activator ) const {
 			continue;
 		}
 		if ( ent->RespondsTo( EV_Activate ) || ent->HasSignal( SIG_TRIGGER ) ) {
+			if ( gameRenderWorld ) {
+				gameRenderWorld->QrayGameplayFx_Event( "entity.activate", "",
+													   ent->GetName(),
+													   ent->spawnArgs.GetString( "classname" ),
+													   ent->GetPhysics()->GetOrigin(),
+													   ent->GetPhysics()->GetAxis(), 1.0f );
+			}
 			ent->Signal( SIG_TRIGGER );
 			ent->ProcessEvent( &EV_Activate, activator );
 		}
@@ -5183,6 +5190,12 @@ void idAnimatedEntity::AddLocalDamageEffect( jointHandle_t jointNum, const idVec
 	origin = origin + localOrigin * axis;
 	dir = localDir * axis;
 
+	if ( gameRenderWorld ) {
+		gameRenderWorld->QrayGameplayFx_Event( "damage.blood", "", GetName(),
+											   spawnArgs.GetString( "classname" ), origin,
+											   dir.ToMat3(), 1.0f );
+	}
+
 	int type = collisionMaterial->GetSurfaceType();
 	if ( type == SURFTYPE_NONE ) {
 		type = GetDefaultSurfaceType();
@@ -5275,7 +5288,7 @@ void idAnimatedEntity::UpdateDamageEffects( void ) {
 		axis *= renderEntity.axis;
 		origin = renderEntity.origin + origin * renderEntity.axis;
 		start = origin + de->localOrigin * axis;
-		if ( !gameLocal.smokeParticles->EmitSmoke( de->type, de->time, gameLocal.random.CRandomFloat(), start, axis ) ) {
+		if ( !gameLocal.smokeParticles->EmitSmoke( de->type, de->time, gameLocal.random.CRandomFloat(), start, axis , GetName(), spawnArgs.GetString( "classname" )) ) {
 			de->time = 0;
 		}
 	}
