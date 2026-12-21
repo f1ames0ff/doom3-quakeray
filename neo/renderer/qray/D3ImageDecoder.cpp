@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace
 {
@@ -414,6 +415,123 @@ std::string NormalizeD3RelativeImagePath(const std::string &raw)
     return p;
 }
 
+bool EndsWithIgnoreCase(std::string_view value, std::string_view suffix)
+{
+    if (value.size() < suffix.size())
+    {
+        return false;
+    }
+    const size_t offset = value.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(value[offset + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string StripD3ImageExtension(std::string path)
+{
+    // StripEditorImageExtension in Scene.cpp intentionally omits .dds; Doom 3 assets
+    // routinely reference both source .tga files and precompressed .dds files.
+    static constexpr const char *kExts[] = {
+        ".tga", ".jpg", ".jpeg", ".png", ".bmp", ".pcx", ".dds"
+    };
+    for (const char *ext : kExts)
+    {
+        const std::string_view extView(ext);
+        if (path.size() > extView.size() && EndsWithIgnoreCase(path, extView))
+        {
+            path.resize(path.size() - extView.size());
+            break;
+        }
+    }
+    return path;
+}
+
+bool IsD3BuiltinImageName(const std::string &lowerExpr)
+{
+    return lowerExpr == "_white" || lowerExpr == "*white" || lowerExpr == "_black" ||
+           lowerExpr == "*black" || lowerExpr == "_fog" || lowerExpr == "_flat" ||
+           lowerExpr == "_quadratic" || lowerExpr == "_default" || lowerExpr == "_scratch" ||
+           lowerExpr == "_nofalloff" || lowerExpr == "_cinematic" ||
+           lowerExpr == "_currentrender";
+}
+
+bool IsD3BuiltinOrSolidImageExpr(const std::string &imageExpr)
+{
+    const std::string trimmed = TrimAscii(imageExpr);
+    if (trimmed.empty())
+    {
+        return false;
+    }
+    if (trimmed.front() == '_' || trimmed.front() == '*')
+    {
+        return true;
+    }
+    return ToLowerAscii(trimmed) == "default";
+}
+
+void BuildD3DirectCandidateList(const std::string &rawPath, std::vector<std::string> &candidates)
+{
+    candidates.clear();
+    const std::string norm = NormalizeD3RelativeImagePath(rawPath);
+    if (norm.empty())
+    {
+        return;
+    }
+
+    const std::string lowerNorm = ToLowerAscii(norm);
+    const std::string stem = StripD3ImageExtension(norm);
+    std::string bareStem = stem;
+    if (ToLowerAscii(bareStem).rfind("dds/", 0) == 0)
+    {
+        bareStem = bareStem.substr(4);
+    }
+
+    auto pushUnique = [&](const std::string &candidate)
+    {
+        if (!candidate.empty() &&
+            std::find(candidates.begin(), candidates.end(), candidate) == candidates.end())
+        {
+            candidates.push_back(candidate);
+        }
+    };
+
+    pushUnique(norm);
+    if (EndsWithIgnoreCase(lowerNorm, ".dds"))
+    {
+        pushUnique("dds/" + bareStem + ".dds");
+    }
+    pushUnique(bareStem + ".tga");
+    pushUnique(bareStem + ".png");
+    pushUnique(bareStem + ".jpg");
+    pushUnique(bareStem + ".bmp");
+    pushUnique(bareStem + ".dds");
+    pushUnique("dds/" + bareStem + ".dds");
+}
+
+bool CanResolveD3DirectImageFile(const EditorAssetSource *assets, const std::string &rawPath)
+{
+    if (!assets)
+    {
+        return false;
+    }
+    std::vector<std::string> candidates;
+    BuildD3DirectCandidateList(rawPath, candidates);
+    for (const std::string &candidate : candidates)
+    {
+        if (assets->Exists(candidate))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void DecodeTgaPixel(const uint8_t *src, int pixelSize, bool grayscale, uint8_t dst[4])
 {
     if (grayscale)
@@ -690,6 +808,540 @@ bool SplitTopLevelCommaArgs(const std::string &inner, std::vector<std::string> &
     return true;
 }
 
+bool ParseD3ImageProgramCall(const std::string &expr, std::string &outFnLower,
+                             std::vector<std::string> &outArgs)
+{
+    const size_t openParen = expr.find('(');
+    const size_t closeParen = expr.rfind(')');
+    if (openParen == std::string::npos || closeParen == std::string::npos ||
+        closeParen <= openParen || closeParen != expr.size() - 1)
+    {
+        return false;
+    }
+    const std::string fn = ToLowerAscii(TrimAscii(expr.substr(0, openParen)));
+    if (fn.empty() || fn.find_first_of(" \t\r\n") != std::string::npos)
+    {
+        return false;
+    }
+    std::vector<std::string> args;
+    if (!SplitTopLevelCommaArgs(expr.substr(openParen + 1, closeParen - openParen - 1), args) ||
+        args.empty())
+    {
+        return false;
+    }
+    outFnLower = fn;
+    outArgs = std::move(args);
+    return true;
+}
+
+bool IsD3SingleInputProgramFn(const std::string &fn)
+{
+    return fn == "smoothnormals" || fn == "scale" || fn == "invertalpha" ||
+           fn == "invertcolor" || fn == "makeintensity" || fn == "makealpha" ||
+           fn == "d3lumaalpha" || fn == "downsize";
+}
+
+bool CanResolveD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr,
+                               int depth);
+
+bool CanResolveD3ProgramArgs(const EditorAssetSource *assets, const std::string &fn,
+                             const std::vector<std::string> &args, int depth)
+{
+    if (fn == "heightmap")
+    {
+        return !args.empty() && CanResolveD3ImageInternal(assets, args[0], depth + 1);
+    }
+    if (fn == "addnormals" || fn == "add")
+    {
+        return args.size() >= 2 && CanResolveD3ImageInternal(assets, args[0], depth + 1) &&
+               CanResolveD3ImageInternal(assets, args[1], depth + 1);
+    }
+    if (IsD3SingleInputProgramFn(fn))
+    {
+        return !args.empty() && CanResolveD3ImageInternal(assets, args[0], depth + 1);
+    }
+    return false;
+}
+
+bool CanResolveD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr,
+                               int depth)
+{
+    if (!assets || depth > 16)
+    {
+        return false;
+    }
+    const std::string expr = TrimAscii(imageExpr);
+    if (expr.empty())
+    {
+        return false;
+    }
+    if (IsD3BuiltinImageName(ToLowerAscii(expr)))
+    {
+        return true;
+    }
+
+    std::string fn;
+    std::vector<std::string> args;
+    if (ParseD3ImageProgramCall(expr, fn, args) &&
+        CanResolveD3ProgramArgs(assets, fn, args, depth))
+    {
+        return true;
+    }
+    if (CanResolveD3DirectImageFile(assets, expr))
+    {
+        return true;
+    }
+    const std::string ddsPath = BuildD3CompressedImageProgramDdsPath(expr);
+    return !ddsPath.empty() && assets->Exists(ddsPath);
+}
+
+bool FindFirstD3LeafPath(const std::string &imageExpr, int depth, std::string &outPath)
+{
+    if (depth > 16)
+    {
+        return false;
+    }
+    const std::string expr = TrimAscii(imageExpr);
+    if (expr.empty() || IsD3BuiltinOrSolidImageExpr(expr))
+    {
+        return false;
+    }
+    std::string fn;
+    std::vector<std::string> args;
+    if (!ParseD3ImageProgramCall(expr, fn, args))
+    {
+        outPath = expr;
+        return true;
+    }
+    if (fn == "heightmap" || IsD3SingleInputProgramFn(fn))
+    {
+        return !args.empty() && FindFirstD3LeafPath(args[0], depth + 1, outPath);
+    }
+    if (fn == "addnormals" || fn == "add")
+    {
+        if (args.size() >= 2 && FindFirstD3LeafPath(args[0], depth + 1, outPath))
+        {
+            return true;
+        }
+        return args.size() >= 2 && FindFirstD3LeafPath(args[1], depth + 1, outPath);
+    }
+    return false;
+}
+
+bool ExtractD3HeightmapPathInternal(const std::string &imageExpr, int depth,
+                                    std::string &outHeightPath)
+{
+    if (depth > 16)
+    {
+        return false;
+    }
+    const std::string expr = TrimAscii(imageExpr);
+    if (expr.empty() || IsD3BuiltinOrSolidImageExpr(expr))
+    {
+        return false;
+    }
+    std::string fn;
+    std::vector<std::string> args;
+    if (!ParseD3ImageProgramCall(expr, fn, args))
+    {
+        return false;
+    }
+    if (fn == "heightmap")
+    {
+        return !args.empty() && FindFirstD3LeafPath(args[0], depth + 1, outHeightPath);
+    }
+    if (IsD3SingleInputProgramFn(fn))
+    {
+        return !args.empty() &&
+               ExtractD3HeightmapPathInternal(args[0], depth + 1, outHeightPath);
+    }
+    if (fn == "addnormals" || fn == "add")
+    {
+        if (args.size() >= 2 && ExtractD3HeightmapPathInternal(args[0], depth + 1, outHeightPath))
+        {
+            return true;
+        }
+        return args.size() >= 2 &&
+               ExtractD3HeightmapPathInternal(args[1], depth + 1, outHeightPath);
+    }
+    return false;
+}
+
+std::string StripD3TgaAndNormalizeSlashes(const std::string &raw)
+{
+    std::string out;
+    out.reserve(raw.size());
+    size_t i = 0;
+    while (i < raw.size())
+    {
+        if (i + 4 <= raw.size() && raw[i] == '.' &&
+            std::tolower(static_cast<unsigned char>(raw[i + 1])) == 't' &&
+            std::tolower(static_cast<unsigned char>(raw[i + 2])) == 'g' &&
+            std::tolower(static_cast<unsigned char>(raw[i + 3])) == 'a')
+        {
+            i += 4;
+            continue;
+        }
+        out.push_back(raw[i] == '\\' ? '/' : raw[i]);
+        ++i;
+    }
+    return out;
+}
+
+struct D3ProgLexer
+{
+    std::string src;
+    size_t pos = 0;
+
+    static bool IsDecimalDigit(char c) { return c >= '0' && c <= '9'; }
+    static bool IsHexDigit(char c)
+    {
+        return IsDecimalDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    }
+
+    bool SkipWhiteSpaceAndComments()
+    {
+        while (pos < src.size())
+        {
+            const unsigned char ch = static_cast<unsigned char>(src[pos]);
+            if (ch <= ' ')
+            {
+                ++pos;
+                continue;
+            }
+            if (src[pos] == '/' && pos + 1 < src.size() && src[pos + 1] == '/')
+            {
+                pos += 2;
+                while (pos < src.size() && src[pos] != '\n')
+                {
+                    ++pos;
+                }
+                if (pos >= src.size())
+                {
+                    return false;
+                }
+                ++pos;
+                continue;
+            }
+            if (src[pos] == '/' && pos + 1 < src.size() && src[pos + 1] == '*')
+            {
+                pos += 2;
+                while (pos + 1 < src.size() && !(src[pos] == '*' && src[pos + 1] == '/'))
+                {
+                    ++pos;
+                }
+                if (pos + 1 >= src.size())
+                {
+                    pos = src.size();
+                    return false;
+                }
+                pos += 2;
+                continue;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool ReadNumber(std::string &token)
+    {
+        const size_t start = pos;
+        const char c = src[pos];
+        const char c2 = (pos + 1 < src.size()) ? src[pos + 1] : '\0';
+        if (c == '0' && c2 != '.')
+        {
+            if (c2 == 'x' || c2 == 'X')
+            {
+                pos += 2;
+                while (pos < src.size() && IsHexDigit(src[pos]))
+                {
+                    ++pos;
+                }
+            }
+            else if (c2 == 'b' || c2 == 'B')
+            {
+                pos += 2;
+                while (pos < src.size() && (src[pos] == '0' || src[pos] == '1'))
+                {
+                    ++pos;
+                }
+            }
+            else
+            {
+                ++pos;
+                while (pos < src.size() && src[pos] >= '0' && src[pos] <= '7')
+                {
+                    ++pos;
+                }
+            }
+        }
+        else
+        {
+            int dot = 0;
+            while (pos < src.size() && (IsDecimalDigit(src[pos]) || src[pos] == '.'))
+            {
+                if (src[pos] == '.')
+                {
+                    ++dot;
+                }
+                ++pos;
+            }
+            if (dot == 0 && pos < src.size() && (src[pos] == 'e' || src[pos] == 'E'))
+            {
+                ++dot;
+            }
+            if (dot == 1)
+            {
+                if (pos < src.size() && (src[pos] == 'e' || src[pos] == 'E'))
+                {
+                    ++pos;
+                    if (pos < src.size() && (src[pos] == '-' || src[pos] == '+'))
+                    {
+                        ++pos;
+                    }
+                    while (pos < src.size() && IsDecimalDigit(src[pos]))
+                    {
+                        ++pos;
+                    }
+                }
+                if (pos < src.size() &&
+                    (src[pos] == 'f' || src[pos] == 'F' || src[pos] == 'l' || src[pos] == 'L'))
+                {
+                    ++pos;
+                }
+            }
+        }
+        token = src.substr(start, pos - start);
+        return !token.empty();
+    }
+
+    bool ReadName(std::string &token)
+    {
+        const size_t start = pos;
+        ++pos;
+        while (pos < src.size())
+        {
+            const char c = src[pos];
+            const bool allowed =
+                (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '/' || c == '\\' ||
+                c == ':' || c == '.';
+            if (!allowed)
+            {
+                break;
+            }
+            ++pos;
+        }
+        token = src.substr(start, pos - start);
+        return true;
+    }
+
+    bool ReadString(std::string &token)
+    {
+        const char quote = src[pos++];
+        const size_t start = pos;
+        while (pos < src.size() && src[pos] != quote)
+        {
+            ++pos;
+        }
+        if (pos >= src.size())
+        {
+            return false;
+        }
+        token = src.substr(start, pos - start);
+        ++pos;
+        return true;
+    }
+
+    bool ReadPunctuation(std::string &token)
+    {
+        static constexpr const char *kPunctuations[] = {
+            ">>=", "<<=", "...", "##", "&&", "||", ">=", "<=", "==", "!=",
+            "*=", "/=", "%=", "+=", "-=", "++", "--", "&=", "|=", "^=", ">>",
+            "<<", "->", "::", ".*", "*", "/", "%", "+", "-", "=", "&", "|",
+            "^", "~", "!", ">", "<", ".", ",", ";", ":", "?", "(", ")", "[",
+            "]", "{", "}"
+        };
+        for (const char *punct : kPunctuations)
+        {
+            const size_t len = std::strlen(punct);
+            if (src.compare(pos, len, punct) == 0)
+            {
+                token = punct;
+                pos += len;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool Next(std::string &token)
+    {
+        if (!SkipWhiteSpaceAndComments())
+        {
+            return false;
+        }
+        const char c = src[pos];
+        const char next = (pos + 1 < src.size()) ? src[pos + 1] : '\0';
+        if (IsDecimalDigit(c) || (c == '.' && IsDecimalDigit(next)))
+        {
+            return ReadNumber(token);
+        }
+        if (c == '"' || c == '\'')
+        {
+            return ReadString(token);
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+            c == '/' || c == '\\' || c == '.')
+        {
+            return ReadName(token);
+        }
+        return ReadPunctuation(token);
+    }
+};
+
+struct D3ImageProgramCanonicalizer
+{
+    D3ProgLexer lexer;
+    std::string buffer;
+
+    explicit D3ImageProgramCanonicalizer(std::string expr) { lexer.src = std::move(expr); }
+
+    void AppendToken(const std::string &token)
+    {
+        if (!buffer.empty())
+        {
+            buffer.push_back(' ');
+        }
+        buffer += token;
+    }
+
+    bool ReadAndAppend()
+    {
+        std::string token;
+        if (!lexer.Next(token))
+        {
+            return false;
+        }
+        AppendToken(token);
+        return true;
+    }
+
+    bool MatchAndAppend(const char *match)
+    {
+        std::string token;
+        if (!lexer.Next(token) || token != match)
+        {
+            return false;
+        }
+        buffer += match;
+        return true;
+    }
+
+    bool ParseExpr()
+    {
+        std::string token;
+        if (!lexer.Next(token))
+        {
+            return false;
+        }
+        AppendToken(token);
+        const std::string lower = ToLowerAscii(token);
+        if (lower == "heightmap")
+        {
+            return MatchAndAppend("(") && ParseExpr() && MatchAndAppend(",") &&
+                   ReadAndAppend() && MatchAndAppend(")");
+        }
+        if (lower == "addnormals" || lower == "add")
+        {
+            return MatchAndAppend("(") && ParseExpr() && MatchAndAppend(",") &&
+                   ParseExpr() && MatchAndAppend(")");
+        }
+        if (lower == "smoothnormals")
+        {
+            return MatchAndAppend("(") && ParseExpr() && MatchAndAppend(")");
+        }
+        if (lower == "scale")
+        {
+            if (!MatchAndAppend("("))
+            {
+                return false;
+            }
+            ParseExpr();
+            for (int i = 0; i < 4; ++i)
+            {
+                if (!MatchAndAppend(",") || !ReadAndAppend())
+                {
+                    return false;
+                }
+            }
+            return MatchAndAppend(")");
+        }
+        if (lower == "invertalpha" || lower == "invertcolor" ||
+            lower == "makeintensity" || lower == "makealpha" ||
+            lower == "d3lumaalpha" || lower == "downsize")
+        {
+            if (!MatchAndAppend("("))
+            {
+                return false;
+            }
+            ParseExpr();
+            return MatchAndAppend(")");
+        }
+        return true;
+    }
+};
+
+std::string ConvertCanonicalImageProgramToDdsPath(const std::string &canonical)
+{
+    std::string out = "dds/";
+    int depth = 0;
+    for (const char ch : canonical)
+    {
+        if (ch == '/' || ch == '\\' || ch == '(')
+        {
+            if (depth < 4)
+            {
+                out.push_back('/');
+                ++depth;
+            }
+            else
+            {
+                out.push_back(' ');
+            }
+        }
+        else if (ch == '<' || ch == '>' || ch == ':' || ch == '|' || ch == '"' || ch == '.')
+        {
+            out.push_back('_');
+        }
+        else if (ch == ' ' && !out.empty() && out.back() == '/')
+        {
+            // Doom 3 ignores a space immediately after a slash.
+        }
+        else if (ch == ')' || ch == ',')
+        {
+            // Doom 3 always ignores ')' and ','.
+        }
+        else
+        {
+            out.push_back(ch);
+        }
+    }
+    out += ".dds";
+    return out;
+}
+
+std::string BuildD3CompressedImageProgramDdsPathInternal(const std::string &imageExpr)
+{
+    const std::string normalized = StripD3TgaAndNormalizeSlashes(imageExpr);
+    D3ImageProgramCanonicalizer canonicalizer(normalized);
+    if (!canonicalizer.ParseExpr() || canonicalizer.buffer.empty())
+    {
+        return {};
+    }
+    return ConvertCanonicalImageProgramToDdsPath(canonicalizer.buffer);
+}
+
 bool TryLoadSolidBuiltin(const std::string &lower, std::vector<uint8_t> &outRgba,
                          uint32_t &outWidth, uint32_t &outHeight, std::string &outResolvedPath)
 {
@@ -765,42 +1417,8 @@ bool TryLoadDirectImageFile(const EditorAssetSource *assets, const std::string &
                             std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                             std::string &outResolvedPath, bool *outIsRxgbNormal)
 {
-    const std::string norm = NormalizeD3RelativeImagePath(rawPath);
-    if (norm.empty())
-    {
-        return false;
-    }
-
-    const std::string lowerNorm = ToLowerAscii(norm);
-    const std::string stem = StripEditorImageExtension(norm);
-    std::string bareStem = stem;
-    if (ToLowerAscii(bareStem).rfind("dds/", 0) == 0)
-    {
-        bareStem = bareStem.substr(4);
-    }
-
     std::vector<std::string> candidates;
-    auto pushUnique = [&](const std::string &c)
-    {
-        if (!c.empty() && std::find(candidates.begin(), candidates.end(), c) == candidates.end())
-        {
-            candidates.push_back(c);
-        }
-    };
-
-    if (lowerNorm.size() >= 4 && lowerNorm.substr(lowerNorm.size() - 4) == ".dds")
-    {
-        pushUnique(norm);
-        pushUnique("dds/" + bareStem + ".dds");
-    }
-
-    pushUnique(norm);
-    pushUnique(bareStem + ".tga");
-    pushUnique(bareStem + ".png");
-    pushUnique(bareStem + ".jpg");
-    pushUnique(bareStem + ".bmp");
-    pushUnique(bareStem + ".dds");
-    pushUnique("dds/" + bareStem + ".dds");
+    BuildD3DirectCandidateList(rawPath, candidates);
 
     for (const std::string &cand : candidates)
     {
@@ -824,19 +1442,12 @@ bool TryLoadDirectImageFile(const EditorAssetSource *assets, const std::string &
 
 bool LoadD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr, int depth,
                          std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
-                         std::string &outResolvedPath, bool *outIsRxgbNormal)
+                         std::string &outResolvedPath, bool *outIsRxgbNormal);
+
+bool LoadD3ImageInternalBody(const EditorAssetSource *assets, const std::string &expr, int depth,
+                             std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
+                             std::string &outResolvedPath, bool *outIsRxgbNormal)
 {
-    if (!assets || depth > 16)
-    {
-        return false;
-    }
-
-    const std::string expr = TrimAscii(imageExpr);
-    if (expr.empty())
-    {
-        return false;
-    }
-
     const std::string lowerExpr = ToLowerAscii(expr);
     if (TryLoadSolidBuiltin(lowerExpr, outRgba, outWidth, outHeight, outResolvedPath))
     {
@@ -986,6 +1597,44 @@ bool LoadD3ImageInternal(const EditorAssetSource *assets, const std::string &ima
     }
 
     return TryLoadDirectImageFile(assets, expr, outRgba, outWidth, outHeight, outResolvedPath, outIsRxgbNormal);
+}
+
+bool LoadD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr, int depth,
+                         std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
+                         std::string &outResolvedPath, bool *outIsRxgbNormal)
+{
+    if (!assets || depth > 16)
+    {
+        return false;
+    }
+
+    const std::string expr = TrimAscii(imageExpr);
+    if (expr.empty())
+    {
+        return false;
+    }
+
+    if (LoadD3ImageInternalBody(assets, expr, depth, outRgba, outWidth, outHeight,
+                                outResolvedPath, outIsRxgbNormal))
+    {
+        return true;
+    }
+
+    // Precompressed Doom 3 image programs live under dds/addnormals/... and dds/heightmap/...
+    // and are used when the source .tga files are not shipped.
+    std::string fn;
+    std::vector<std::string> args;
+    if (ParseD3ImageProgramCall(expr, fn, args))
+    {
+        const std::string ddsPath = BuildD3CompressedImageProgramDdsPath(expr);
+        if (!ddsPath.empty() &&
+            TryLoadDirectImageFile(assets, ddsPath, outRgba, outWidth, outHeight,
+                                   outResolvedPath, outIsRxgbNormal))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -1276,4 +1925,20 @@ bool LoadD3ImageFromAssets(const EditorAssetSource *assets, const std::string &i
 {
     return LoadD3ImageInternal(assets, imageExpr, 0, outRgba, outWidth, outHeight,
                                outResolvedPath, outIsRxgbNormal);
+}
+
+std::string BuildD3CompressedImageProgramDdsPath(const std::string &imageExpr)
+{
+    return BuildD3CompressedImageProgramDdsPathInternal(imageExpr);
+}
+
+bool CanResolveD3ImageFromAssets(const EditorAssetSource *assets, const std::string &imageExpr)
+{
+    return CanResolveD3ImageInternal(assets, imageExpr, 0);
+}
+
+bool ExtractD3HeightmapPath(const std::string &bumpExpr, std::string &outHeightPath)
+{
+    outHeightPath.clear();
+    return ExtractD3HeightmapPathInternal(bumpExpr, 0, outHeightPath);
 }

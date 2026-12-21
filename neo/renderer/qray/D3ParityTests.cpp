@@ -6,9 +6,11 @@
 #include "D3Model.h"
 #include "D3Proc.h"
 #include "D3QrayParamRegistry.h"
+#include "QrayGpuContextCore.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
+#include "EditorSceneRuntime.h"
 #include "EditorSession.h"
 #include "EditorSettings.h"
 #include "QrayDecals.h"
@@ -34,6 +36,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -496,6 +499,799 @@ WindingStats AnalyzeMeshWinding(const std::vector<QrVertex> &verts,
     return st;
 }
 
+std::vector<uint8_t> BuildSyntheticDdsRgba32(uint32_t width, uint32_t height, uint8_t r, uint8_t g,
+                                             uint8_t b, uint8_t a)
+{
+    std::vector<uint8_t> dds(128u, 0u);
+    auto putLe32 = [&](size_t offset, uint32_t value) {
+        dds[offset + 0u] = static_cast<uint8_t>(value & 0xFFu);
+        dds[offset + 1u] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+        dds[offset + 2u] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+        dds[offset + 3u] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+    };
+    putLe32(0u, 0x20534444u); // "DDS "
+    putLe32(4u, 124u);        // header size
+    putLe32(8u, 0x1007u);     // flags
+    putLe32(12u, height);
+    putLe32(16u, width);
+    putLe32(20u, width * 4u);
+    putLe32(76u, 32u);          // pixel format size
+    putLe32(80u, 0x41u);        // DDPF_ALPHAPIXELS | DDPF_RGB
+    putLe32(88u, 32u);          // bits per pixel
+    putLe32(92u, 0x00FF0000u);  // R mask
+    putLe32(96u, 0x0000FF00u);  // G mask
+    putLe32(100u, 0x000000FFu); // B mask
+    putLe32(104u, 0xFF000000u); // A mask
+    dds.reserve(128u + static_cast<size_t>(width) * height * 4u);
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
+    {
+        dds.push_back(b);
+        dds.push_back(g);
+        dds.push_back(r);
+        dds.push_back(a);
+    }
+    return dds;
+}
+
+void CollectMtrShaderNames(const std::string &text, std::vector<std::string> &out)
+{
+    size_t i = 0;
+    const size_t n = text.size();
+    int depth = 0;
+    std::string pending;
+    while (i < n)
+    {
+        if (std::isspace(static_cast<unsigned char>(text[i])))
+        {
+            ++i;
+            continue;
+        }
+        if (i + 1u < n && text[i] == '/' && text[i + 1u] == '/')
+        {
+            i += 2u;
+            while (i < n && text[i] != '\n')
+            {
+                ++i;
+            }
+            continue;
+        }
+        if (i + 1u < n && text[i] == '/' && text[i + 1u] == '*')
+        {
+            i += 2u;
+            while (i + 1u < n && !(text[i] == '*' && text[i + 1u] == '/'))
+            {
+                ++i;
+            }
+            i = std::min(n, i + 2u);
+            continue;
+        }
+        if (text[i] == '{')
+        {
+            ++depth;
+            if (depth == 1 && pending.find('/') != std::string::npos)
+            {
+                out.push_back(pending);
+            }
+            pending.clear();
+            ++i;
+            continue;
+        }
+        if (text[i] == '}')
+        {
+            if (depth > 0)
+            {
+                --depth;
+            }
+            pending.clear();
+            ++i;
+            continue;
+        }
+        if (text[i] == '"')
+        {
+            ++i;
+            while (i < n && text[i] != '"')
+            {
+                i += (text[i] == '\\' && i + 1u < n) ? 2u : 1u;
+            }
+            if (i < n)
+            {
+                ++i;
+            }
+            continue;
+        }
+        const size_t start = i;
+        while (i < n && !std::isspace(static_cast<unsigned char>(text[i])) && text[i] != '{' &&
+               text[i] != '}' && text[i] != '"')
+        {
+            if (i + 1u < n && text[i] == '/' && (text[i + 1u] == '/' || text[i + 1u] == '*'))
+            {
+                break;
+            }
+            ++i;
+        }
+        if (i == start)
+        {
+            ++i;
+            continue;
+        }
+        const std::string tok = text.substr(start, i - start);
+        if (depth == 0)
+        {
+            if (tok != "table" && tok != "skin")
+            {
+                pending = tok;
+            }
+            else
+            {
+                pending.clear();
+            }
+        }
+    }
+}
+
+void CollectMd5MeshShaderNames(const std::string &text, std::vector<std::string> &out)
+{
+    size_t pos = 0;
+    const size_t n = text.size();
+    while ((pos = text.find("shader", pos)) != std::string::npos)
+    {
+        const bool leftOk =
+            pos == 0 || !(std::isalnum(static_cast<unsigned char>(text[pos - 1u])) ||
+                          text[pos - 1u] == '_');
+        size_t i = pos + 6u;
+        const bool rightOk =
+            i >= n || !(std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_');
+        if (!leftOk || !rightOk)
+        {
+            pos = i;
+            continue;
+        }
+        while (i < n && std::isspace(static_cast<unsigned char>(text[i])))
+        {
+            ++i;
+        }
+        if (i < n && text[i] == '"')
+        {
+            ++i;
+            const size_t start = i;
+            while (i < n && text[i] != '"')
+            {
+                ++i;
+            }
+            if (i > start)
+            {
+                out.push_back(text.substr(start, i - start));
+            }
+        }
+        pos = i;
+    }
+}
+
+void RunDdsProgramAndHeightmapTests(const std::filesystem::path &tmpDir)
+{
+    EditorAssetSource assets;
+    assets.AddDirectory(tmpDir.string());
+
+    Expect(BuildD3CompressedImageProgramDdsPath("heightmap(textures/test/ddsdemo_h.tga, 4)") ==
+               "dds/heightmap/textures/test/ddsdemo_h 4.dds",
+           "BuildD3CompressedImageProgramDdsPath canonical heightmap DDS path");
+    Expect(BuildD3CompressedImageProgramDdsPath(
+               "addnormals(textures/test/foo_local.tga, heightmap(textures/test/foo_h.tga, 3))") ==
+               "dds/addnormals/textures/test/foo_local heightmap/textures test foo_h 3.dds",
+           "BuildD3CompressedImageProgramDdsPath canonical addnormals DDS path");
+
+    const std::string heightExpr = "heightmap(textures/test/ddsdemo_h.tga, 4)";
+    const std::string heightDds = BuildD3CompressedImageProgramDdsPath(heightExpr);
+    const std::vector<uint8_t> heightDdsBytes =
+        BuildSyntheticDdsRgba32(4u, 4u, 12u, 34u, 56u, 255u);
+    Expect(WriteFileBytes(tmpDir / heightDds, heightDdsBytes.data(), heightDdsBytes.size()) &&
+               !assets.Exists("textures/test/ddsdemo_h.tga") &&
+               CanResolveD3ImageFromAssets(&assets, heightExpr),
+           "CanResolveD3ImageFromAssets falls back to precompressed heightmap DDS entry");
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    std::string resolved;
+    Expect(LoadD3ImageFromAssets(&assets, heightExpr, rgba, w, h, resolved) &&
+               w == 4u && h == 4u && resolved == heightDds && rgba.size() >= 64u &&
+               rgba[0] == 12u && rgba[1] == 34u && rgba[2] == 56u,
+           "LoadD3ImageFromAssets decodes DDS fallback when source .tga is missing");
+
+    const std::string addExpr =
+        "addnormals(textures/test/ddsadd_local.tga, heightmap(textures/test/ddsadd_h.tga, 3))";
+    const std::string addDds = BuildD3CompressedImageProgramDdsPath(addExpr);
+    const std::vector<uint8_t> addDdsBytes =
+        BuildSyntheticDdsRgba32(4u, 4u, 100u, 110u, 120u, 255u);
+    Expect(WriteFileBytes(tmpDir / addDds, addDdsBytes.data(), addDdsBytes.size()) &&
+               LoadD3ImageFromAssets(&assets, addExpr, rgba, w, h, resolved) &&
+               w == 4u && h == 4u && resolved == addDds,
+           "LoadD3ImageFromAssets decodes addnormals DDS fallback when leaves missing");
+
+    std::string hmPath;
+    Expect(ExtractD3HeightmapPath("heightmap(textures/test/foo_h.tga, 4)", hmPath) &&
+               hmPath == "textures/test/foo_h.tga",
+           "ExtractD3HeightmapPath extracts direct heightmap leaf");
+    Expect(ExtractD3HeightmapPath(
+               "addnormals(textures/test/foo_local.tga, heightmap(textures/test/foo_h.tga, 3))",
+               hmPath) && hmPath == "textures/test/foo_h.tga",
+           "ExtractD3HeightmapPath extracts nested addnormals heightmap leaf");
+    Expect(ExtractD3HeightmapPath(
+               "smoothnormals(addnormals(textures/test/foo_local.tga, heightmap(textures/test/foo_h.tga, 3)))",
+               hmPath) && hmPath == "textures/test/foo_h.tga",
+           "ExtractD3HeightmapPath descends through smoothnormals");
+    Expect(!ExtractD3HeightmapPath("heightmap(_flat, 4)", hmPath) &&
+               !ExtractD3HeightmapPath(
+                   "addnormals(textures/test/foo_local.tga, heightmap(_flat, 4))", hmPath) &&
+               !ExtractD3HeightmapPath("smoothnormals(textures/test/foo_local.tga)", hmPath),
+           "ExtractD3HeightmapPath ignores _flat and non-heightmap expressions");
+}
+
+void RunResolveDefaultPbrSyntheticTests(const std::filesystem::path &tmpDir)
+{
+    auto writeTga = [&](const char *relPath, uint8_t r, uint8_t g, uint8_t b) {
+        const std::vector<uint8_t> tga = BuildSyntheticSolidTga2x2(r, g, b);
+        WriteFileBytes(tmpDir / relPath, tga.data(), tga.size());
+    };
+    const std::vector<uint8_t> heightTgaFixed = BuildSyntheticHeightTga4x4();
+    writeTga("textures/test/pbr_std_d.tga", 180u, 180u, 180u);
+    writeTga("textures/test/pbr_std_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/pbr_std_s.tga", 10u, 220u, 10u);
+    WriteFileBytes(tmpDir / "textures/test/pbr_std_h.tga", heightTgaFixed.data(),
+                   heightTgaFixed.size());
+    writeTga("textures/test/pbr_direct_d.tga", 160u, 160u, 160u);
+    writeTga("textures/test/pbr_direct_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/pbr_direct_s.tga", 200u, 200u, 200u);
+    writeTga("textures/test/imp_d.tga", 150u, 150u, 150u);
+    writeTga("textures/test/imp_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/imp_s.tga", 210u, 210u, 210u);
+    WriteFileBytes(tmpDir / "textures/test/imp_h.tga", heightTgaFixed.data(),
+                   heightTgaFixed.size());
+    writeTga("textures/test/typo_d.tga", 140u, 140u, 140u);
+    writeTga("textures/test/typo_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/typo_d_s.tga", 230u, 230u, 230u);
+    writeTga("textures/test/broken_d.tga", 130u, 130u, 130u);
+    writeTga("textures/test/builtin_maps_d.tga", 135u, 135u, 135u);
+    writeTga("textures/test/emissive_d.tga", 145u, 145u, 145u);
+    writeTga("textures/test/emissive_glow.tga", 255u, 200u, 120u);
+    writeTga("textures/test/glass_panel_d.tga", 120u, 150u, 170u);
+    writeTga("textures/test/glass_panel_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/glass_panel_s.tga", 240u, 240u, 240u);
+    writeTga("textures/test/mirror_test_d.tga", 150u, 160u, 170u);
+    writeTga("textures/test/mirror_test_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/mirror_test_s.tga", 250u, 250u, 250u);
+    for (const char *stem : { "overlay_fx", "sky_test", "water_test", "nodraw_test" })
+    {
+        const std::string base = std::string("textures/test/") + stem;
+        writeTga((base + "_d.tga").c_str(), 150u, 150u, 150u);
+        writeTga((base + "_local.tga").c_str(), 128u, 128u, 255u);
+        writeTga((base + "_s.tga").c_str(), 230u, 230u, 230u);
+        WriteFileBytes(tmpDir / (base + "_h.tga"), heightTgaFixed.data(), heightTgaFixed.size());
+    }
+
+    const std::string mtrText = R"(
+textures/test/pbr_std
+{
+    diffusemap textures/test/pbr_std_d.tga
+    bumpmap addnormals(textures/test/pbr_std_local.tga, heightmap(textures/test/pbr_std_h.tga, 3))
+    specularmap textures/test/pbr_std_s.tga
+}
+
+textures/test/pbr_direct
+{
+    diffusemap textures/test/pbr_direct_d.tga
+    bumpmap textures/test/pbr_direct_local.tga
+    specularmap textures/test/pbr_direct_s.tga
+}
+
+textures/test/typo_mat
+{
+    diffusemap textures/test/typo_d.tga
+    bumpmap textures/test/nonexistent_bump.tga
+    specularmap textures/test/typo_d.tga_s.tga
+}
+
+textures/test/broken_mat
+{
+    diffusemap textures/test/broken_d.tga
+    bumpmap textures/test/broken_missing.tga
+    specularmap textures/test/broken_spec_missing.tga
+}
+
+textures/test/builtin_maps
+{
+    diffusemap textures/test/builtin_maps_d.tga
+    bumpmap _quadratic
+    specularmap _white
+}
+
+textures/test/emissive_mat
+{
+    diffusemap textures/test/emissive_d.tga
+    {
+        blend add
+        map textures/test/emissive_glow.tga
+    }
+}
+
+textures/test/glass_panel
+{
+    glass
+    translucent
+    diffusemap textures/test/glass_panel_d.tga
+    bumpmap textures/test/glass_panel_local.tga
+    specularmap textures/test/glass_panel_s.tga
+}
+
+textures/test/mirror_test
+{
+    mirror
+    diffusemap textures/test/mirror_test_d.tga
+    bumpmap textures/test/mirror_test_local.tga
+    specularmap textures/test/mirror_test_s.tga
+}
+
+textures/test/overlay_fx
+{
+    translucent
+    {
+        blend filter
+        map textures/test/overlay_fx_d.tga
+    }
+}
+
+textures/skies/pbr_sky
+{
+    diffusemap textures/test/sky_test_d.tga
+    bumpmap textures/test/sky_test_local.tga
+    specularmap textures/test/sky_test_s.tga
+}
+
+textures/test/water_pool
+{
+    water
+    diffusemap textures/test/water_test_d.tga
+    bumpmap textures/test/water_test_local.tga
+    specularmap textures/test/water_test_s.tga
+}
+
+textures/test/nodraw_test
+{
+    noDraw
+    diffusemap textures/test/nodraw_test_d.tga
+    bumpmap textures/test/nodraw_test_local.tga
+    specularmap textures/test/nodraw_test_s.tga
+}
+)";
+    WriteFileBytes(tmpDir / "materials/default_pbr.mtr", mtrText.data(), mtrText.size());
+
+    EditorAssetSource assets;
+    assets.AddDirectory(tmpDir.string());
+    D3MaterialLibrary matLib;
+    Expect(matLib.LoadFromAssets(&assets), "synthetic default PBR mtr library parsed");
+
+    auto expectAllResolvable = [&](const std::string &label, const std::string &n,
+                                   const std::string &h, const std::string &g) {
+        const bool ok = (n.empty() || CanResolveD3ImageFromAssets(&assets, n)) &&
+                        (h.empty() || CanResolveD3ImageFromAssets(&assets, h)) &&
+                        (g.empty() || CanResolveD3ImageFromAssets(&assets, g));
+        Expect(ok, label + " outputs only resolvable paths");
+    };
+
+    const D3MaterialDef *stdDef = matLib.Find("textures/test/pbr_std");
+    Expect(stdDef != nullptr, "synthetic standard PBR material parsed");
+    if (stdDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *stdDef, n, h, g);
+        Expect(n == "addnormals(textures/test/pbr_std_local.tga, heightmap(textures/test/pbr_std_h.tga, 3))" &&
+                   h == "textures/test/pbr_std_h.tga" && g == "textures/test/pbr_std_s.tga",
+               "ResolveD3DefaultPbrMaps resolves addnormals/heightmap/direct specular maps");
+        expectAllResolvable("pbr_std", n, h, g);
+
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, *stdDef, tex) && tex.width == 2u &&
+                   tex.height == 2u && tex.defaultNormalTexture == n &&
+                   tex.defaultHeightTexture == h && tex.defaultGlossTexture == g &&
+                   tex.roughnessMask.empty() && tex.metallicMask.empty(),
+               "BuildD3EditorTexture stores default PBR maps without legacy embedded masks");
+    }
+
+    const D3MaterialDef *directDef = matLib.Find("textures/test/pbr_direct");
+    if (directDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *directDef, n, h, g);
+        Expect(n == "textures/test/pbr_direct_local.tga" && h.empty() &&
+                   g == "textures/test/pbr_direct_s.tga",
+               "ResolveD3DefaultPbrMaps resolves direct _local + _s maps");
+        expectAllResolvable("pbr_direct", n, h, g);
+    }
+    else
+    {
+        Expect(false, "synthetic pbr_direct material parsed");
+    }
+
+    const D3MaterialDef implicitDef = matLib.ResolveOrImplicit("textures/test/imp_d");
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, implicitDef, n, h, g);
+        Expect(n == "textures/test/imp_local" && h == "textures/test/imp_h" &&
+                   g == "textures/test/imp_s",
+               "ResolveD3DefaultPbrMaps resolves implicit material <stem>_d + _local + _h + _s");
+        expectAllResolvable("implicit", n, h, g);
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, implicitDef, tex) && tex.width == 2u &&
+                   tex.defaultNormalTexture == "textures/test/imp_local" &&
+                   tex.defaultHeightTexture == "textures/test/imp_h" &&
+                   tex.defaultGlossTexture == "textures/test/imp_s",
+               "BuildD3EditorTexture resolves implicit material albedo and default PBR maps");
+    }
+
+    const D3MaterialDef *typoDef = matLib.Find("textures/test/typo_mat");
+    if (typoDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *typoDef, n, h, g);
+        Expect(n == "textures/test/typo_local" && h.empty() &&
+                   g == "textures/test/typo_d_s",
+               "ResolveD3DefaultPbrMaps falls back from broken bumpmap and repairs .tga_s.tga specular typo");
+        expectAllResolvable("typo_mat", n, h, g);
+    }
+    else
+    {
+        Expect(false, "synthetic typo_mat material parsed");
+    }
+
+    const D3MaterialDef *brokenDef = matLib.Find("textures/test/broken_mat");
+    if (brokenDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *brokenDef, n, h, g);
+        Expect(n.empty() && h.empty() && g.empty(),
+               "ResolveD3DefaultPbrMaps never returns nonexistent broken paths");
+    }
+    else
+    {
+        Expect(false, "synthetic broken_mat material parsed");
+    }
+
+    const D3MaterialDef *builtinDef = matLib.Find("textures/test/builtin_maps");
+    if (builtinDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *builtinDef, n, h, g);
+        Expect(n.empty() && h.empty() && g.empty(),
+               "ResolveD3DefaultPbrMaps rejects builtin _quadratic bump and _white specular");
+    }
+    else
+    {
+        Expect(false, "synthetic builtin_maps material parsed");
+    }
+
+    const D3MaterialDef *emissiveDef = matLib.Find("textures/test/emissive_mat");
+    if (emissiveDef)
+    {
+        EditorTexture builtTex;
+        EditorTexture defaultFields;
+        const bool built = BuildD3EditorTexture(&assets, *emissiveDef, builtTex);
+        const bool populated =
+            PopulateD3MaterialDefaults(&assets, "textures/test/emissive_mat", defaultFields);
+        Expect(built && populated && !builtTex.defaultEmissiveTexture.empty() &&
+                   builtTex.defaultEmissiveTexture == defaultFields.defaultEmissiveTexture &&
+                   builtTex.isEmissiveShader && defaultFields.isEmissiveShader,
+               "PopulateD3MaterialDefaults matches BuildD3EditorTexture defaultEmissiveTexture");
+    }
+    else
+    {
+        Expect(false, "synthetic emissive_mat material parsed");
+    }
+
+    const D3MaterialDef *glassDef = matLib.Find("textures/test/glass_panel");
+    if (glassDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *glassDef, n, h, g);
+        Expect(glassDef->isGlass && n == "textures/test/glass_panel_local.tga" &&
+                   h.empty() && g.empty(),
+               "ResolveD3DefaultPbrMaps glass keeps normal only and skips gloss");
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, *glassDef, tex) &&
+                   !tex.defaultNormalTexture.empty() && tex.defaultGlossTexture.empty(),
+               "BuildD3EditorTexture glass sets normal default and empty gloss");
+    }
+    else
+    {
+        Expect(false, "synthetic glass_panel material parsed");
+    }
+
+    const D3MaterialDef *mirrorDef = matLib.Find("textures/test/mirror_test");
+    if (mirrorDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *mirrorDef, n, h, g);
+        Expect(mirrorDef->isMirror && n == "textures/test/mirror_test_local.tga" &&
+                   g.empty(),
+               "ResolveD3DefaultPbrMaps mirror keeps normal and skips gloss");
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, *mirrorDef, tex) && tex.isMirrorShader &&
+                   !tex.defaultNormalTexture.empty() && tex.defaultGlossTexture.empty(),
+               "BuildD3EditorTexture mirror sets isMirrorShader and empty gloss");
+    }
+    else
+    {
+        Expect(false, "synthetic mirror_test material parsed");
+    }
+
+    struct SkipCase
+    {
+        const char *name;
+        const char *assetStem;
+    };
+    const SkipCase skipCases[] = {
+        { "textures/test/overlay_fx", "overlay_fx" },
+        { "textures/skies/pbr_sky", "sky_test" },
+        { "textures/test/water_pool", "water_test" },
+        { "textures/test/nodraw_test", "nodraw_test" },
+    };
+    for (const SkipCase &sc : skipCases)
+    {
+        const D3MaterialDef *def = matLib.Find(sc.name);
+        if (!def)
+        {
+            Expect(false, std::string("synthetic skip material parsed: ") + sc.name);
+            continue;
+        }
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *def, n, h, g);
+        const std::string localFile = std::string("textures/test/") + sc.assetStem + "_local";
+        Expect(n.empty() && h.empty() && g.empty() &&
+                   CanResolveD3ImageFromAssets(&assets, localFile),
+               std::string("ResolveD3DefaultPbrMaps skips ") + sc.name);
+    }
+
+    EditorTexture defaults;
+    Expect(PopulateD3MaterialDefaults(&assets, "textures/test/pbr_std", defaults) &&
+               defaults.defaultNormalTexture ==
+                   "addnormals(textures/test/pbr_std_local.tga, heightmap(textures/test/pbr_std_h.tga, 3))" &&
+               defaults.defaultHeightTexture == "textures/test/pbr_std_h.tga" &&
+               defaults.defaultGlossTexture == "textures/test/pbr_std_s.tga",
+           "PopulateD3MaterialDefaults fills standard material defaults without decoding albedo");
+    Expect(PopulateD3MaterialDefaults(&assets, "textures/test/mirror_test", defaults) &&
+               defaults.isMirrorShader && defaults.defaultGlossTexture.empty(),
+           "PopulateD3MaterialDefaults mirrors isMirrorShader and empty gloss");
+}
+
+void RunEditorRuntimeDefaultPbrTests(const std::filesystem::path &tmpDir)
+{
+    auto writeTga = [&](const char *relPath, uint8_t r, uint8_t g, uint8_t b) {
+        const std::vector<uint8_t> tga = BuildSyntheticSolidTga2x2(r, g, b);
+        WriteFileBytes(tmpDir / relPath, tga.data(), tga.size());
+    };
+    writeTga("textures/test/rt_absent_d.tga", 170u, 170u, 170u);
+    writeTga("textures/test/rt_absent_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/rt_absent_h.tga", 100u, 100u, 100u);
+    writeTga("textures/test/rt_absent_s.tga", 200u, 200u, 200u);
+    writeTga("textures/test/deferred_tex.tga", 190u, 190u, 190u);
+    writeTga("textures/test/rt_tex.tga", 180u, 180u, 180u);
+
+    EditorAssetSource assets;
+    assets.AddDirectory(tmpDir.string());
+
+    EditorSceneRuntime rt;
+    rt.scene.usesExternalLightingModel = true;
+    auto addSceneMaterial = [&](const std::string &name, const std::string &normal,
+                                const std::string &height, const std::string &gloss, bool mirror) {
+        EditorTexture tex;
+        tex.name = name;
+        tex.width = 2u;
+        tex.height = 2u;
+        tex.rgba.assign(16u, 255u);
+        tex.defaultNormalTexture = normal;
+        tex.defaultHeightTexture = height;
+        tex.defaultGlossTexture = gloss;
+        tex.isMirrorShader = mirror;
+        const int32_t idx = static_cast<int32_t>(rt.scene.textures.size());
+        rt.scene.textures.push_back(std::move(tex));
+        EditorSurface surf;
+        surf.textureName = name;
+        surf.texture = idx;
+        rt.scene.surfaces.push_back(std::move(surf));
+    };
+    addSceneMaterial("textures/test/std_mtr", "textures/test/n1", "textures/test/h1",
+                     "textures/test/g1", false);
+    addSceneMaterial("textures/test/cleared_mtr", "textures/test/n2", "textures/test/h2",
+                     "textures/test/g2", false);
+    addSceneMaterial("textures/test/gloss_off_mtr", "textures/test/n3", "textures/test/h3",
+                     "textures/test/g3", false);
+    addSceneMaterial("textures/test/mirror_mtr", "textures/test/n4", "textures/test/h4",
+                     "textures/test/g4", true);
+    rt.materials.Rebuild(rt.scene);
+
+    const EditorMaterialParams stdDefaults = rt.DefaultMaterialParamsFor("textures/test/std_mtr");
+    Expect(stdDefaults.normalTexture == "textures/test/n1" &&
+               stdDefaults.heightTexture == "textures/test/h1" &&
+               stdDefaults.glossTexture == "textures/test/g1" && stdDefaults.glossEnabled &&
+               stdDefaults.bumpScale == 1.0f && stdDefaults.parallaxScale == 0.0f,
+           "DefaultMaterialParamsFor seeds normal/height/gloss defaults from scene textures");
+    const EditorMaterialParams mirrorDefaults =
+        rt.DefaultMaterialParamsFor("textures/test/mirror_mtr");
+    Expect(mirrorDefaults.mirror, "DefaultMaterialParamsFor seeds mirror default from EditorTexture");
+
+    const EditorMaterialParams absentDefaults =
+        rt.DefaultMaterialParamsFor("textures/test/rt_absent_d", &assets);
+    Expect(absentDefaults.normalTexture == "textures/test/rt_absent_local" &&
+               absentDefaults.heightTexture == "textures/test/rt_absent_h" &&
+               absentDefaults.glossTexture == "textures/test/rt_absent_s" &&
+               absentDefaults.glossEnabled,
+           "DefaultMaterialParamsFor uses populateMaterialDefaults when material absent from scene.textures");
+    rt.scene.usesExternalLightingModel = false;
+    const EditorMaterialParams noExtDefaults =
+        rt.DefaultMaterialParamsFor("textures/test/rt_absent_d", &assets);
+    Expect(noExtDefaults.normalTexture == "textures/test/rt_absent_local" &&
+               noExtDefaults.heightTexture == "textures/test/rt_absent_h" &&
+               noExtDefaults.glossTexture == "textures/test/rt_absent_s",
+           "DefaultMaterialParamsFor applies adapter PBR defaults without external lighting model");
+    rt.scene.usesExternalLightingModel = true;
+
+    const std::string yaml = R"(qray_materials:
+  - name: textures/test/std_mtr
+    is_light: true
+  - name: textures/test/cleared_mtr
+    texture_normals: NONE
+    texture_height: NONE
+    texture_gloss: NONE
+  - name: textures/test/gloss_off_mtr
+    gloss_enabled: false
+  - name: textures/test/rt_absent_d
+    is_light: true
+)";
+    EditorMaterialsDocument doc;
+    Expect(doc.LoadFromText(yaml), "load synthetic default PBR qray_materials yaml");
+    rt.ApplyMaterialsDocuments(doc, nullptr, nullptr, nullptr, &assets);
+
+    const int32_t stdIdx = rt.materials.IndexOf("textures/test/std_mtr");
+    if (stdIdx >= 0)
+    {
+        const EditorMaterialParams &p = rt.materials.At(static_cast<size_t>(stdIdx));
+        Expect(p.luma && p.normalTexture == "textures/test/n1" &&
+                   p.heightTexture == "textures/test/h1" &&
+                   p.glossTexture == "textures/test/g1" && p.glossEnabled,
+               "ApplyMaterialsDocuments partial YAML is_light preserves default normal/height/gloss");
+    }
+    else
+    {
+        Expect(false, "std_mtr entry exists in runtime material table");
+    }
+
+    const int32_t clearedIdx = rt.materials.IndexOf("textures/test/cleared_mtr");
+    if (clearedIdx >= 0)
+    {
+        const EditorMaterialParams &p = rt.materials.At(static_cast<size_t>(clearedIdx));
+        Expect(p.normalTexture.empty() && p.heightTexture.empty() && p.glossTexture.empty() &&
+                   !p.glossEnabled,
+               "ApplyMaterialsDocuments texture_normals/height/gloss NONE clears defaults");
+    }
+    else
+    {
+        Expect(false, "cleared_mtr entry exists in runtime material table");
+    }
+
+    const int32_t glossOffIdx = rt.materials.IndexOf("textures/test/gloss_off_mtr");
+    if (glossOffIdx >= 0)
+    {
+        const EditorMaterialParams &p = rt.materials.At(static_cast<size_t>(glossOffIdx));
+        Expect(p.glossTexture == "textures/test/g3" && !p.glossEnabled,
+               "ApplyMaterialsDocuments explicit gloss_enabled: false disables default gloss");
+    }
+    else
+    {
+        Expect(false, "gloss_off_mtr entry exists in runtime material table");
+    }
+
+    EditorSceneRuntime dynRt;
+    dynRt.scene.usesExternalLightingModel = true;
+    const EditorDynamicMaterialResult dyn =
+        dynRt.ResolveDynamicMaterial(nullptr, assets, "textures/test/rt_absent_d", &doc, nullptr);
+    Expect(dyn.hasAuthoredOverride && dyn.params.luma &&
+               dyn.params.normalTexture == "textures/test/rt_absent_local" &&
+               dyn.params.heightTexture == "textures/test/rt_absent_h" &&
+               dyn.params.glossTexture == "textures/test/rt_absent_s" &&
+               dyn.params.glossEnabled,
+           "ResolveDynamicMaterial seeds absent material defaults before partial YAML override");
+
+    EditorSceneRuntime dynDefaultRt;
+    dynDefaultRt.scene.usesExternalLightingModel = true;
+    const EditorDynamicMaterialResult dynDefault = dynDefaultRt.ResolveDynamicMaterial(
+        nullptr, assets, "textures/test/rt_absent_d", nullptr, nullptr);
+    Expect(!dynDefault.hasAuthoredOverride &&
+               dynDefault.params.normalTexture == "textures/test/rt_absent_local" &&
+               dynDefault.params.heightTexture == "textures/test/rt_absent_h" &&
+               dynDefault.params.glossTexture == "textures/test/rt_absent_s",
+           "ResolveDynamicMaterial absent material inherits defaults via populateMaterialDefaults");
+
+    EditorSceneRuntime texRt;
+    const int32_t deferredIdx =
+        texRt.ResolveOrLoadTexture(nullptr, assets, "textures/test/deferred_tex", false);
+    Expect(deferredIdx >= 0 && static_cast<size_t>(deferredIdx) < texRt.scene.textures.size() &&
+               texRt.scene.textures[static_cast<size_t>(deferredIdx)].gpuPoolDeferred &&
+               static_cast<size_t>(deferredIdx) < texRt.textureMaterials.size() &&
+               texRt.textureMaterials[static_cast<size_t>(deferredIdx)] == QR_NO_MATERIAL,
+           "ResolveOrLoadTexture(..., false) loads pixels and defers GPU pool material");
+    const int32_t deferredAgain =
+        texRt.ResolveOrLoadTexture(nullptr, assets, "textures/test/deferred_tex", true);
+    Expect(deferredAgain == deferredIdx &&
+               texRt.scene.textures[static_cast<size_t>(deferredIdx)].gpuPoolDeferred,
+           "ResolveOrLoadTexture retry with null instance keeps deferred material safely");
+    const int32_t immediateIdx =
+        texRt.ResolveOrLoadTexture(nullptr, assets, "textures/test/rt_tex", true);
+    Expect(immediateIdx >= 0 &&
+               static_cast<size_t>(immediateIdx) < texRt.scene.textures.size() &&
+               !texRt.scene.textures[static_cast<size_t>(immediateIdx)].gpuPoolDeferred,
+           "ResolveOrLoadTexture(..., true) does not mark newly loaded texture deferred");
+}
+
+void RunDefaultPbrMaterialPolicyTests()
+{
+    std::cout << "=== Default PBR Material Pass-Through Policy Tests ===\n";
+    EditorMaterialParams defaultGloss{};
+    defaultGloss.glossEnabled = true;
+    defaultGloss.glossTexture = "textures/test/pbr_std_s.tga";
+    defaultGloss.metalnessFactor = 0.0f;
+    defaultGloss.roughnessOverride = -1.0f;
+    defaultGloss.mirror = false;
+
+    QrGeometryUploadInfo upload{};
+    ApplyEditorMaterial(defaultGloss, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE &&
+               (upload.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT) == 0u,
+           "ApplyEditorMaterial keeps Doom 3 default dielectric glossTexture opaque (no MIRROR promotion)");
+
+    EditorMaterialParams mirrorParams = defaultGloss;
+    mirrorParams.mirror = true;
+    upload = {};
+    ApplyEditorMaterial(mirrorParams, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR &&
+               (upload.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT) != 0u,
+           "ApplyEditorMaterial mirror=true promotes to MIRROR");
+
+    EditorMaterialParams lowRoughness = defaultGloss;
+    lowRoughness.roughnessOverride = 0.01f;
+    upload = {};
+    ApplyEditorMaterial(lowRoughness, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR,
+           "ApplyEditorMaterial authored roughness_override < 0.02 promotes to MIRROR");
+
+    EditorMaterialParams metallicGloss = defaultGloss;
+    metallicGloss.metalnessFactor = 0.5f;
+    upload = {};
+    ApplyEditorMaterial(metallicGloss, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR,
+           "ApplyEditorMaterial authored metallic gloss texture promotes to MIRROR");
+
+    EditorMaterialParams colorGloss = defaultGloss;
+    colorGloss.glossTexture.clear();
+    colorGloss.hasColorGloss = true;
+    colorGloss.glossBlocks.push_back(EditorGlossBlock{});
+    upload = {};
+    ApplyEditorMaterial(colorGloss, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR,
+           "ApplyEditorMaterial authored color-gloss block promotes to MIRROR");
+}
+
+void RunDefaultPbrSyntheticSuite()
+{
+    std::cout << "=== Default PBR Map & DDS Fallback Synthetic Tests ===\n";
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "qray_d3_default_pbr_synth_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    RunDdsProgramAndHeightmapTests(tmpDir);
+    RunResolveDefaultPbrSyntheticTests(tmpDir);
+    RunEditorRuntimeDefaultPbrTests(tmpDir);
+    std::filesystem::remove_all(tmpDir, ec);
+    RunDefaultPbrMaterialPolicyTests();
+}
+
 void RunSyntheticTests()
 {
     std::cout << "=== Synthetic Parity Tests ===\n";
@@ -691,21 +1487,11 @@ nodes { 1
     Expect(caulk.IsHelperNoDraw(), "caulk classified as helper noDraw");
     {
         EditorTexture metalTex;
-        bool hasNonZeroMetal = false;
-        if (BuildD3EditorTexture(&assets, metal, metalTex) &&
-            metalTex.metallicMask.size() == size_t(metalTex.width) * metalTex.height &&
-            metalTex.roughnessMask.size() == size_t(metalTex.width) * metalTex.height)
-        {
-            for (uint8_t m : metalTex.metallicMask)
-            {
-                if (m > 0u)
-                {
-                    hasNonZeroMetal = true;
-                    break;
-                }
-            }
-        }
-        Expect(hasNonZeroMetal, "BuildD3EditorTexture populates roughnessMask & metallicMask from specularMap");
+        const bool built = BuildD3EditorTexture(&assets, metal, metalTex);
+        Expect(built && !metalTex.defaultGlossTexture.empty() &&
+                   metalTex.roughnessMask.empty() && metalTex.metallicMask.empty() &&
+                   CanResolveD3ImageFromAssets(&assets, metalTex.defaultGlossTexture),
+               "BuildD3EditorTexture populates defaultGlossTexture from specularMap without embedded masks");
     }
 
     // Test preview models via SDK entry point
@@ -1993,6 +2779,364 @@ void RunRealSuitWindingChecks(const EditorAssetSource &assets)
            "real #12 suit.md5mesh backSided & twoSided preserve consistent manifold volumes");
 }
 
+void RunRealDefaultPbrMapChecks(EditorAssetSource &assets, const D3MaterialLibrary &matLib)
+{
+    std::cout << "\n=== Real Doom 3 Default PBR Map Checks ===\n";
+
+    const std::string betrugerExpr =
+        "addnormals(models/characters/betruger/betruger_local.tga, heightmap(models/characters/betruger/betruger_h.tga, 3))";
+    const std::string betrugerDds = BuildD3CompressedImageProgramDdsPath(betrugerExpr);
+    Expect(betrugerDds ==
+                   "dds/addnormals/models/characters/betruger/betruger_local heightmap  models characters betruger betruger_h 3.dds" &&
+               assets.Exists(betrugerDds),
+           "BuildD3CompressedImageProgramDdsPath matches real pk4 dds/addnormals entry");
+    const std::string heightmapExpr = "heightmap(textures/base_floor/conc_panel02_h.tga, 4)";
+    const std::string heightmapDds = BuildD3CompressedImageProgramDdsPath(heightmapExpr);
+    Expect(heightmapDds == "dds/heightmap/textures/base_floor/conc_panel02_h 4.dds" &&
+               assets.Exists(heightmapDds),
+           "BuildD3CompressedImageProgramDdsPath matches real pk4 dds/heightmap entry");
+
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    std::string resolved;
+    Expect(LoadD3ImageFromAssets(&assets, betrugerDds, rgba, w, h, resolved) && w > 0u &&
+               h > 0u,
+           "LoadD3ImageFromAssets decodes real pk4 dds/addnormals DDS");
+    Expect(LoadD3ImageFromAssets(&assets, heightmapDds, rgba, w, h, resolved) && w > 0u &&
+               h > 0u,
+           "LoadD3ImageFromAssets decodes real pk4 dds/heightmap DDS");
+
+    std::string extractedHeight;
+    Expect(ExtractD3HeightmapPath(betrugerExpr, extractedHeight) &&
+               extractedHeight == "models/characters/betruger/betruger_h.tga",
+           "ExtractD3HeightmapPath extracts real betruger heightmap leaf");
+    Expect(!ExtractD3HeightmapPath("heightmap(_flat, 4)", extractedHeight),
+           "ExtractD3HeightmapPath ignores real _flat heightmap");
+
+    auto allResolvable = [&](const std::string &n, const std::string &ht, const std::string &g) {
+        return (n.empty() || CanResolveD3ImageFromAssets(&assets, n)) &&
+               (ht.empty() || CanResolveD3ImageFromAssets(&assets, ht)) &&
+               (g.empty() || CanResolveD3ImageFromAssets(&assets, g));
+    };
+
+    const D3MaterialDef *betruger = matLib.Find("models/characters/betruger/betruger");
+    Expect(betruger != nullptr, "real character material betruger parsed");
+    if (betruger)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *betruger, n, ht, g);
+        Expect(n.find("betruger_local") != std::string::npos &&
+                   ht.find("betruger_h") != std::string::npos &&
+                   g.find("betruger_s") != std::string::npos && allResolvable(n, ht, g),
+               "real betruger resolves normal/height/gloss default PBR maps");
+    }
+
+    const D3MaterialDef *lfwall = matLib.Find("textures/alphalabs/a_lfwall21b");
+    Expect(lfwall != nullptr, "real wall material a_lfwall21b parsed");
+    if (lfwall)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *lfwall, n, ht, g);
+        Expect(n == "textures/base_wall/lfwall21_local" &&
+                   g == "textures/alphalabs/a_lfwall21b_s" && allResolvable(n, ht, g),
+               "real a_lfwall21b resolves explicit local + companion specular map");
+    }
+
+    const D3MaterialDef mirrorDef = matLib.ResolveOrImplicit("textures/common/mirror");
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, mirrorDef, n, ht, g);
+        Expect(mirrorDef.isMirror && g.empty() && allResolvable(n, ht, g),
+               "real textures/common/mirror skips gloss default");
+    }
+
+    const D3MaterialDef cacoDef = matLib.ResolveOrImplicit("models/monsters/cacodemon/cacodemon");
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, cacoDef, n, ht, g);
+        Expect(!n.empty() && !ht.empty() && !g.empty() && allResolvable(n, ht, g),
+               "real cacodemon character resolves normal/height/gloss defaults");
+    }
+
+    const D3MaterialDef *typoDef = matLib.Find("textures/base_floor/floorpgratedirt");
+    if (typoDef)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *typoDef, n, ht, g);
+        Expect(g != "textures/base_floor/floorpgratedirt.tga_s.tga" && allResolvable(n, ht, g),
+               "real floorpgratedirt typo path never returns nonexistent texture");
+    }
+    else
+    {
+        Expect(false, "real floorpgratedirt material parsed");
+    }
+
+    const D3MaterialDef *monkeyDef = matLib.Find("models/mapobjects/filler/monkeywrench");
+    if (monkeyDef)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *monkeyDef, n, ht, g);
+        Expect(g.empty() && ht.empty() && n.find("monkeywrench_local") != std::string::npos &&
+                   allResolvable(n, ht, g),
+               "real monkeywrench rejects builtin _white specular and keeps local normal only");
+    }
+    else
+    {
+        Expect(false, "real monkeywrench material parsed");
+    }
+
+    for (const char *skipName :
+         { "textures/skies/marssky", "textures/common/caulk", "textures/common/nodraw" })
+    {
+        const D3MaterialDef *def = matLib.Find(skipName);
+        if (!def)
+        {
+            continue;
+        }
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *def, n, ht, g);
+        Expect(n.empty() && ht.empty() && g.empty(),
+               std::string("real material skips default PBR maps: ") + skipName);
+    }
+
+    EditorTexture defaultFields;
+    Expect(PopulateD3MaterialDefaults(&assets, "models/characters/betruger/betruger",
+                                      defaultFields) &&
+               defaultFields.defaultNormalTexture.find("betruger_local") != std::string::npos &&
+               defaultFields.defaultHeightTexture.find("betruger_h") != std::string::npos &&
+               defaultFields.defaultGlossTexture.find("betruger_s") != std::string::npos,
+           "PopulateD3MaterialDefaults resolves real betruger defaults");
+
+    const D3MaterialDef *realEmissiveDef = matLib.Find("textures/base_light/sterlightdecal");
+    if (realEmissiveDef)
+    {
+        EditorTexture builtEmissive;
+        EditorTexture defaultEmissive;
+        Expect(BuildD3EditorTexture(&assets, *realEmissiveDef, builtEmissive) &&
+                   PopulateD3MaterialDefaults(&assets, "textures/base_light/sterlightdecal",
+                                              defaultEmissive) &&
+                   !builtEmissive.defaultEmissiveTexture.empty() &&
+                   builtEmissive.defaultEmissiveTexture == defaultEmissive.defaultEmissiveTexture &&
+                   builtEmissive.isEmissiveShader == defaultEmissive.isEmissiveShader &&
+                   builtEmissive.isMirrorShader == defaultEmissive.isMirrorShader,
+               "PopulateD3MaterialDefaults matches BuildD3EditorTexture on real emissive material");
+    }
+    else
+    {
+        Expect(false, "real emissive material sterlightdecal parsed");
+    }
+
+    std::vector<EditorAssetCatalogEntry> mtrFiles;
+    assets.ListFilesWithPrefixAndExtension("materials/", ".mtr", mtrFiles);
+    std::unordered_set<std::string> seenNames;
+    std::vector<std::string> shaderNames;
+    for (const EditorAssetCatalogEntry &entry : mtrFiles)
+    {
+        std::vector<uint8_t> bytes;
+        if (!assets.ReadFile(entry.path, bytes) || bytes.empty())
+        {
+            continue;
+        }
+        const std::string text(bytes.begin(), bytes.end());
+        std::vector<std::string> found;
+        CollectMtrShaderNames(text, found);
+        for (const std::string &name : found)
+        {
+            const std::string lower = ToLowerAsciiStr(name);
+            if (seenNames.insert(lower).second)
+            {
+                shaderNames.push_back(lower);
+            }
+        }
+    }
+
+    size_t checked = 0;
+    size_t eligible = 0;
+    size_t withNormal = 0;
+    size_t withHeight = 0;
+    size_t withGloss = 0;
+    size_t invalid = 0;
+    std::string firstInvalid;
+    for (const std::string &name : shaderNames)
+    {
+        const D3MaterialDef *def = matLib.Find(name);
+        if (!def)
+        {
+            continue;
+        }
+        ++checked;
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *def, n, ht, g);
+        auto checkOutput = [&](const std::string &path) {
+            if (!path.empty() && !CanResolveD3ImageFromAssets(&assets, path))
+            {
+                ++invalid;
+                if (firstInvalid.empty())
+                {
+                    firstInvalid = name + " -> " + path;
+                }
+            }
+        };
+        checkOutput(n);
+        checkOutput(ht);
+        checkOutput(g);
+        const bool skipped = def->IsOverlayOnly() || def->IsHelperNoDraw() || def->isSky ||
+                             def->isWater || def->isFogLight || def->isBlendLight ||
+                             def->isAmbientLight;
+        if (skipped)
+        {
+            continue;
+        }
+        ++eligible;
+        if (!n.empty())
+        {
+            ++withNormal;
+        }
+        if (!ht.empty())
+        {
+            ++withHeight;
+        }
+        if (!g.empty() && !def->isGlass && !def->isMirror)
+        {
+            ++withGloss;
+        }
+    }
+    std::cout << "  Real MTR shaders: total=" << shaderNames.size() << " parsed=" << checked
+              << " eligible=" << eligible << " normal=" << withNormal
+              << " height=" << withHeight << " gloss=" << withGloss
+              << " invalid=" << invalid;
+    if (!firstInvalid.empty())
+    {
+        std::cout << " firstInvalid=" << firstInvalid;
+    }
+    std::cout << "\n";
+    Expect(checked > 1000u && eligible > 500u && invalid == 0u,
+           "real all-mtr ResolveD3DefaultPbrMaps returns only resolvable paths");
+
+    const D3MaterialDef bulbDef = matLib.ResolveOrImplicit("models/items/flashlight/bulb");
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, bulbDef, n, ht, g);
+        Expect(bulbDef.isImplicitFallback && n.empty() && ht.empty() && g.empty() &&
+                   CanResolveD3ImageFromAssets(&assets, "models/items/flashlight/bulb"),
+               "real implicit md5mesh material without .mtr resolves albedo and leaves N/H/G empty");
+    }
+
+    std::unordered_set<std::string> coverageNamesSet;
+    std::vector<std::string> coverageNames;
+    auto addCoverageName = [&](const std::string &raw) {
+        const std::string norm = NormalizeD3MaterialName(raw);
+        if (!norm.empty() && coverageNamesSet.insert(norm).second)
+        {
+            coverageNames.push_back(norm);
+        }
+    };
+
+    std::vector<uint8_t> marsBytes;
+    EditorScene marsScene;
+    EditorSceneLoadOptions marsOpts;
+    marsOpts.assets = &assets;
+    marsOpts.includeInlineSubmodels = false;
+    marsOpts.parseBspLights = false;
+    std::string marsErr;
+    const bool marsLoaded =
+        assets.ReadFile("maps/game/mars_city1.proc", marsBytes) &&
+        LoadD3ProcSceneMemory(marsBytes, "maps/game/mars_city1.proc", marsScene, marsErr,
+                              marsOpts);
+    Expect(marsLoaded && !marsScene.surfaces.empty(),
+           "real mars_city1 scene loaded for default PBR coverage");
+    if (marsLoaded)
+    {
+        for (const EditorSurface &surf : marsScene.surfaces)
+        {
+            addCoverageName(surf.textureName);
+        }
+    }
+
+    std::vector<EditorAssetCatalogEntry> md5Files;
+    assets.ListFilesWithPrefixAndExtension("models/", ".md5mesh", md5Files);
+    for (const EditorAssetCatalogEntry &entry : md5Files)
+    {
+        std::vector<uint8_t> bytes;
+        if (!assets.ReadFile(entry.path, bytes) || bytes.empty())
+        {
+            continue;
+        }
+        std::vector<std::string> meshShaders;
+        CollectMd5MeshShaderNames(std::string(bytes.begin(), bytes.end()), meshShaders);
+        for (const std::string &name : meshShaders)
+        {
+            addCoverageName(name);
+        }
+    }
+
+    size_t covEligible = 0;
+    size_t covNormal = 0;
+    size_t covHeight = 0;
+    size_t covGlossEligible = 0;
+    size_t covGloss = 0;
+    size_t covInvalid = 0;
+    std::string covFirstInvalid;
+    for (const std::string &name : coverageNames)
+    {
+        const D3MaterialDef def = matLib.ResolveOrImplicit(name);
+        const bool skipped = def.IsOverlayOnly() || def.IsHelperNoDraw() || def.isSky ||
+                             def.isWater || def.isFogLight || def.isBlendLight ||
+                             def.isAmbientLight;
+        if (skipped)
+        {
+            continue;
+        }
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, def, n, ht, g);
+        auto checkOutput = [&](const std::string &path) {
+            if (!path.empty() && !CanResolveD3ImageFromAssets(&assets, path))
+            {
+                ++covInvalid;
+                if (covFirstInvalid.empty())
+                {
+                    covFirstInvalid = name + " -> " + path;
+                }
+            }
+        };
+        checkOutput(n);
+        checkOutput(ht);
+        checkOutput(g);
+        ++covEligible;
+        if (!n.empty())
+        {
+            ++covNormal;
+        }
+        if (!ht.empty())
+        {
+            ++covHeight;
+        }
+        if (!def.isGlass && !def.isMirror)
+        {
+            ++covGlossEligible;
+            if (!g.empty())
+            {
+                ++covGloss;
+            }
+        }
+    }
+    std::cout << "  Real map+md5mesh materials: names=" << coverageNames.size()
+              << " eligible=" << covEligible << " normal=" << covNormal
+              << " height=" << covHeight << " gloss=" << covGloss << "/"
+              << covGlossEligible << " invalid=" << covInvalid;
+    if (!covFirstInvalid.empty())
+    {
+        std::cout << " firstInvalid=" << covFirstInvalid;
+    }
+    std::cout << "\n";
+    Expect(covEligible > 300u && covInvalid == 0u,
+           "real mars_city1+md5mesh ResolveD3DefaultPbrMaps outputs all pass CanResolveD3ImageFromAssets");
+    Expect(covEligible > 300u && covNormal * 100u >= covEligible * 85u,
+           "real mars_city1+md5mesh normal map coverage >= 85% of eligible materials");
+    Expect(covGlossEligible > 300u && covGloss * 100u >= covGlossEligible * 85u,
+           "real mars_city1+md5mesh gloss map coverage >= 85% of eligible materials");
+}
+
 void RunRealDoom3Checks()
 {
     const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
@@ -2066,6 +3210,7 @@ void RunRealDoom3Checks()
                "Doom 3 real textures/hell/lava1 and textures/hell/slime stay classified as liquids");
         RunRealMirrorAndGlassMaterialChecks(*matLib);
         RunRealBurnawayFanventBioscannerChecks(assets, *matLib);
+        RunRealDefaultPbrMapChecks(assets, *matLib);
     }
 
     std::vector<EditorAssetCatalogEntry> lwoModels, aseModels;
@@ -5816,6 +6961,414 @@ textures/liquid/erebus5_slime
     }
 }
 
+QrResult QRCONV TestFeatureChainCallback(VkPhysicalDevice, VkBaseOutStructure **ppChain, void *pUserData)
+{
+    if (ppChain == nullptr || pUserData == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *ppChain = static_cast<VkBaseOutStructure *>(pUserData);
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV TestFeatureChainFailCallback(VkPhysicalDevice, VkBaseOutStructure **ppChain, void *)
+{
+    if (ppChain != nullptr)
+    {
+        *ppChain = nullptr;
+    }
+    return QR_FEATURE_UNAVAILABLE;
+}
+
+void TestFrameListenerCallback(const qray::QrayGpuFrameCallbackInfo *pInfo, void *pUserData)
+{
+    auto *counter = static_cast<int *>(pUserData);
+    if (pInfo != nullptr && counter != nullptr)
+    {
+        (*counter)++;
+    }
+}
+
+void TestGpuContractRequirements(const qray::QrayGpuContractInfo &contractInfo,
+                                 d3gpu::D3GpuRequirementsStorage &storage)
+{
+    d3gpu::D3GpuRequirementsConfig cfg;
+    cfg.minFramesInFlight = 2;
+    qray::QrayContractDiagnostic diag = {};
+    std::string buildError;
+    const bool buildOk = d3gpu::BuildD3GpuRequirements(cfg, contractInfo, storage, &diag, buildError);
+    Expect(buildOk && diag.result == QR_SUCCESS,
+           "BuildD3GpuRequirements constructs and validates default QrayGpuRequirements");
+    Expect(storage.descriptor.header.size == sizeof(qray::QrayGpuRequirements),
+           "QrayGpuRequirements header size is populated");
+    Expect(storage.descriptor.header.version == qray::kGpuContextContractVersion,
+           "QrayGpuRequirements header version matches contract version");
+    Expect(storage.descriptor.minVulkanApiVersion >= VK_API_VERSION_1_3,
+           "QrayGpuRequirements minimum Vulkan 1.3 version is populated");
+    Expect(storage.descriptor.minimumFramesInFlight >= 1u,
+           "QrayGpuRequirements minimumFramesInFlight is at least 1");
+    Expect(storage.descriptor.minimumFramesInFlight <= contractInfo.maximumFramesInFlight,
+           "QrayGpuRequirements minimumFramesInFlight is within SDK contract range");
+    Expect(storage.descriptor.requiredInstanceExtensions.count >= 1u,
+           "QrayGpuRequirements populates required instance extensions");
+    Expect(storage.descriptor.requiredDeviceExtensions.count >= 1u,
+           "QrayGpuRequirements populates required device extensions");
+    Expect(storage.descriptor.requiredNvrhiFeatures.count >= 5u,
+           "QrayGpuRequirements populates required NVRHI features");
+    Expect(storage.descriptor.requiredFormats.count >= 2u,
+           "QrayGpuRequirements populates required image formats");
+    Expect(storage.descriptor.queues.graphicsQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 graphics queue");
+    Expect(storage.descriptor.queues.computeQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 compute queue");
+    Expect(storage.descriptor.queues.transferQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 transfer queue");
+    Expect(storage.descriptor.queues.flags == 0u,
+           "QrayGpuRequirements defaults to no dedicated queue flags");
+    Expect(storage.descriptor.pfnValidateDevice == &d3gpu::D3ValidatePhysicalDeviceCallback,
+           "QrayGpuRequirements wires host physical-device validation callback");
+    Expect(storage.descriptor.pfnGetVulkanFeatureChain == &d3gpu::D3GetVulkanFeatureChainCallback,
+           "QrayGpuRequirements wires Vulkan feature-chain callback");
+    Expect(storage.descriptor.pUserData == &storage,
+           "QrayGpuRequirements points pUserData at requirement storage");
+    Expect(qray::qrayValidateGpuRequirements(&storage.descriptor) == QR_SUCCESS,
+           "qrayValidateGpuRequirements accepts the built descriptor");
+}
+
+void TestGpuClampedRequirements(const qray::QrayGpuContractInfo &contractInfo)
+{
+    d3gpu::D3GpuRequirementsConfig clampCfg;
+    clampCfg.minFramesInFlight = 999u;
+    clampCfg.extraGraphicsQueues = 999u;
+    clampCfg.extraComputeQueues = 999u;
+    clampCfg.requireDedicatedCompute = true;
+    clampCfg.requireDedicatedTransfer = true;
+    d3gpu::D3GpuRequirementsStorage clampStorage;
+    std::string clampError;
+    const bool clampOk = d3gpu::BuildD3GpuRequirements(clampCfg, contractInfo, clampStorage, nullptr, clampError);
+    Expect(clampOk, "BuildD3GpuRequirements clamps oversized frames/queues to contract limits");
+    Expect(clampStorage.descriptor.minimumFramesInFlight == contractInfo.maximumFramesInFlight,
+           "BuildD3GpuRequirements clamps minimumFramesInFlight to maximumFramesInFlight");
+    Expect(clampStorage.descriptor.queues.graphicsQueueCount == contractInfo.maximumQueuesPerFamily,
+           "BuildD3GpuRequirements clamps graphicsQueueCount to maximumQueuesPerFamily");
+    Expect(clampStorage.descriptor.queues.computeQueueCount == contractInfo.maximumQueuesPerFamily,
+           "BuildD3GpuRequirements clamps computeQueueCount to maximumQueuesPerFamily");
+    Expect((clampStorage.descriptor.queues.flags & qray::QRAY_GPU_QUEUE_REQUIRE_DEDICATED_COMPUTE) != 0u,
+           "BuildD3GpuRequirements propagates dedicated compute queue flag");
+    Expect((clampStorage.descriptor.queues.flags & qray::QRAY_GPU_QUEUE_REQUIRE_DEDICATED_TRANSFER) != 0u,
+           "BuildD3GpuRequirements propagates dedicated transfer queue flag");
+}
+
+void TestGpuPhysicalDeviceValidation()
+{
+    d3gpu::D3GpuRequirementsConfig devCfg;
+    VkPhysicalDeviceProperties props = {};
+    props.apiVersion = VK_API_VERSION_1_3;
+    props.limits.maxImageDimension2D = 8192;
+    props.limits.maxStorageBufferRange = 128u * 1024u * 1024u;
+    std::snprintf(props.deviceName, sizeof(props.deviceName), "Test RTX RTX-4090");
+    std::string reason;
+    Expect(d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties accepts a conforming Vulkan 1.3 RT GPU");
+    props.apiVersion = VK_API_VERSION_1_2;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects Vulkan 1.2 device");
+    props.apiVersion = VK_API_VERSION_1_3;
+    props.limits.maxImageDimension2D = 2048;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects low maxImageDimension2D");
+    props.limits.maxImageDimension2D = 8192;
+    props.limits.maxStorageBufferRange = 1024u * 1024u;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects low maxStorageBufferRange");
+    props.limits.maxStorageBufferRange = 128u * 1024u * 1024u;
+    devCfg.preferredDeviceSubstring = "rtx-4090";
+    Expect(d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties matches deviceName filter case-insensitively");
+    devCfg.preferredDeviceSubstring = "AMD-Not-Present";
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects non-matching deviceName filter");
+    Expect(d3gpu::D3ValidatePhysicalDeviceCallback(VK_NULL_HANDLE, nullptr) == QR_WRONG_ARGUMENT,
+           "D3ValidatePhysicalDeviceCallback rejects null device/userData safely");
+}
+
+void TestGpuFeatureChainAndMemory(const d3gpu::D3GpuRequirementsStorage &storage)
+{
+    VkBaseOutStructure *chain = reinterpret_cast<VkBaseOutStructure *>(0x1000);
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, nullptr, const_cast<d3gpu::D3GpuRequirementsStorage *>(&storage)) ==
+               QR_WRONG_ARGUMENT,
+           "D3GetVulkanFeatureChainCallback rejects null ppChain");
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, nullptr) == QR_WRONG_ARGUMENT &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback rejects null userData and clears output chain");
+    chain = reinterpret_cast<VkBaseOutStructure *>(0x1000);
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(
+               VK_NULL_HANDLE, &chain, const_cast<d3gpu::D3GpuRequirementsStorage *>(&storage)) == QR_SUCCESS &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback returns empty chain when no custom callback is set");
+    VkBaseOutStructure dummyNode = {};
+    d3gpu::D3GpuRequirementsStorage customStorage;
+    customStorage.customFeatureChainCallback = &TestFeatureChainCallback;
+    customStorage.customFeatureChainUserData = &dummyNode;
+    chain = nullptr;
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, &customStorage) == QR_SUCCESS &&
+               chain == &dummyNode,
+           "D3GetVulkanFeatureChainCallback forwards custom host feature chain");
+    customStorage.customFeatureChainCallback = &TestFeatureChainFailCallback;
+    chain = &dummyNode;
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, &customStorage) ==
+                   QR_FEATURE_UNAVAILABLE &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback propagates custom callback failure");
+
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    memProps.memoryHeapCount = 2;
+    memProps.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    memProps.memoryHeaps[0].size = 4ull * 1024ull * 1024ull * 1024ull;
+    memProps.memoryHeaps[1].flags = 0;
+    memProps.memoryHeaps[1].size = 2ull * 1024ull * 1024ull * 1024ull;
+    memProps.memoryTypeCount = 2;
+    memProps.memoryTypes[0].heapIndex = 0;
+    memProps.memoryTypes[1].heapIndex = 1;
+    memProps.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const d3gpu::D3GpuMemorySummary memSummary = d3gpu::SummarizeD3GpuMemory(memProps);
+    Expect(memSummary.deviceLocalBytes == memProps.memoryHeaps[0].size &&
+               memSummary.hostVisibleBytes == memProps.memoryHeaps[1].size &&
+               memSummary.deviceLocalHeapCount == 1u &&
+               memSummary.hostVisibleHeapCount == 1u,
+           "SummarizeD3GpuMemory aggregates device-local and host-visible heap bytes");
+    Expect(std::string(d3gpu::ResolveVulkanVendorName(0x10DEu)) == "NVIDIA" &&
+               d3gpu::FormatVulkanApiVersion(VK_API_VERSION_1_3) == "1.3.0",
+           "Vulkan vendor and API version formatters return expected strings");
+}
+
+void TestGpuFormatDecoders()
+{
+    const uint8_t bgraRow[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const uint8_t expectedBgra[8] = { 3, 2, 1, 4, 7, 6, 5, 8 };
+    uint8_t rgbaOut[8] = {};
+    const bool bgraDecoded =
+        d3gpu::DecodeNvrhiTextureRowToRgba8(nvrhi::Format::BGRA8_UNORM, 2, bgraRow, sizeof(bgraRow), rgbaOut);
+    Expect(bgraDecoded, "DecodeNvrhiTextureRowToRgba8 decodes BGRA8_UNORM row");
+    Expect(bgraDecoded && std::memcmp(rgbaOut, expectedBgra, sizeof(expectedBgra)) == 0,
+           "DecodeNvrhiTextureRowToRgba8 converts BGRA8_UNORM to RGBA8");
+
+    uint8_t halfRow[8] = {};
+    auto writeU16 = [](uint8_t *dst, uint16_t v) { std::memcpy(dst, &v, sizeof(v)); };
+    writeU16(halfRow + 0, 0x3C00u); // 1.0 R
+    writeU16(halfRow + 2, 0x3800u); // 0.5 G
+    writeU16(halfRow + 4, 0x3400u); // 0.25 B
+    writeU16(halfRow + 6, 0x3C00u); // 1.0 A
+    uint8_t hdrOut[4] = {};
+    const bool halfDecoded = d3gpu::DecodeNvrhiTextureRowToRgba8(
+        nvrhi::Format::RGBA16_FLOAT, 1, halfRow, sizeof(halfRow), hdrOut);
+    Expect(halfDecoded, "DecodeNvrhiTextureRowToRgba8 decodes RGBA16_FLOAT row");
+    Expect(halfDecoded && hdrOut[0] > 100 && hdrOut[0] < 255,
+           "DecodeNvrhiTextureRowToRgba8 linearizes and compresses RGBA16_FLOAT red");
+    Expect(halfDecoded && hdrOut[3] == 255,
+           "DecodeNvrhiTextureRowToRgba8 preserves RGBA16_FLOAT alpha");
+
+    uint32_t r11 = (15u << 6) | 0u; // exp=15 mant=0 -> 1.0
+    uint32_t packedR11 = (r11 & 0x7FFu);
+    uint8_t r11Row[4] = {};
+    std::memcpy(r11Row, &packedR11, sizeof(packedR11));
+    uint8_t r11Out[4] = {};
+    const bool r11Decoded = d3gpu::DecodeNvrhiTextureRowToRgba8(
+        nvrhi::Format::R11G11B10_FLOAT, 1, r11Row, sizeof(r11Row), r11Out);
+    Expect(r11Decoded, "DecodeNvrhiTextureRowToRgba8 decodes R11G11B10_FLOAT row");
+    Expect(r11Decoded && r11Out[0] > 0 && r11Out[1] == 0 && r11Out[2] == 0 && r11Out[3] == 255,
+           "DecodeNvrhiTextureRowToRgba8 decodes R11G11B10_FLOAT channels");
+}
+
+void TestGpuSurfaceConversion()
+{
+    std::vector<uint8_t> surface = {
+        10, 20, 30, 255,  40, 50, 60, 255,
+        70, 80, 90, 255,  100, 110, 120, 255,
+    };
+    d3gpu::D3CapturedSurfaceView view;
+    view.format = nvrhi::Format::RGBA8_UNORM;
+    view.width = 2;
+    view.height = 2;
+    view.rowPitch = 8;
+    view.data = surface.data();
+    std::vector<uint8_t> noFlip;
+    std::vector<uint8_t> flipped;
+    std::vector<uint8_t> resized;
+    const d3gpu::D3TargetExtent sameExtent{ 2, 2 };
+    const d3gpu::D3TargetExtent resizedExtent{ 4, 4 };
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, sameExtent, noFlip) && noFlip == surface,
+           "ConvertCapturedSurfaceToRgba8 preserves top-down RGBA8 rows without flip");
+    view.flipVertical = true;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, sameExtent, flipped) &&
+               flipped[0] == 70 && flipped[8] == 10,
+           "ConvertCapturedSurfaceToRgba8 flips vertical rows when flipVertical=true");
+    view.flipVertical = false;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, resizedExtent, resized) &&
+               resized.size() == 64u,
+           "ConvertCapturedSurfaceToRgba8 resamples captured surface to target dimensions");
+
+    // 4K-style downscale with BGRA8_UNORM (top-down and vertically flipped).
+    constexpr uint32_t kWideW = 64u;
+    constexpr uint32_t kWideH = 32u;
+    std::vector<uint8_t> bgraWide(size_t(kWideW) * size_t(kWideH) * 4u, 0u);
+    for (uint32_t y = 0; y < kWideH; ++y)
+    {
+        for (uint32_t x = 0; x < kWideW; ++x)
+        {
+            uint8_t *px = bgraWide.data() + (size_t(y) * kWideW + size_t(x)) * 4u;
+            px[0] = 20u;                                  // B
+            px[1] = static_cast<uint8_t>((y * 255u) / (kWideH - 1u)); // G gradient top->bottom
+            px[2] = static_cast<uint8_t>((x * 255u) / (kWideW - 1u)); // R gradient left->right
+            px[3] = 255u;                                 // A
+        }
+    }
+    d3gpu::D3CapturedSurfaceView wideView;
+    wideView.format = nvrhi::Format::BGRA8_UNORM;
+    wideView.width = kWideW;
+    wideView.height = kWideH;
+    wideView.rowPitch = size_t(kWideW) * 4u;
+    wideView.data = bgraWide.data();
+    wideView.flipVertical = false;
+    const d3gpu::D3TargetExtent downExtent{ 8, 4 };
+    std::vector<uint8_t> downNoFlip;
+    std::vector<uint8_t> downFlip;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(wideView, downExtent, downNoFlip) &&
+               downNoFlip.size() == 8u * 4u * 4u,
+           "ConvertCapturedSurfaceToRgba8 downscales BGRA8_UNORM without full intermediate buffer");
+    Expect(downNoFlip[1] < downNoFlip[(3u * 8u) * 4u + 1u] &&
+               downNoFlip[0] < downNoFlip[7u * 4u + 0u] &&
+               downNoFlip[2] == 20u && downNoFlip[3] == 255u,
+           "ConvertCapturedSurfaceToRgba8 BGRA8_UNORM downscale preserves channel order and gradients");
+    wideView.flipVertical = true;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(wideView, downExtent, downFlip) &&
+               downFlip[1] > downFlip[(3u * 8u) * 4u + 1u],
+           "ConvertCapturedSurfaceToRgba8 BGRA8_UNORM flipped downscale reverses vertical gradient");
+}
+
+void TestGpuControllerStateMachine()
+{
+    d3gpu::D3SharedGpuContextController controller;
+    qray::QrayGpuContext mockCtx = {};
+    mockCtx.header = { sizeof(qray::QrayGpuContext), qray::kGpuContextContractVersion };
+    mockCtx.capabilities.header = { sizeof(qray::QrayGpuCapabilities), qray::kGpuContextContractVersion };
+    mockCtx.capabilities.flags = qray::QRAY_GPU_CAP_SHARED_NVRHI_DEVICE | qray::QRAY_GPU_CAP_NATIVE_VULKAN;
+    mockCtx.capabilities.framesInFlight = 2;
+    mockCtx.nativeVulkan.header = { sizeof(qray::QrayNativeVulkanInfo), qray::kGpuContextContractVersion };
+
+    std::string ctrlErr;
+    Expect(controller.Init(mockCtx, false, ctrlErr) &&
+               controller.IsInitialized() &&
+               controller.GetFramesInFlight() == 2u,
+           "D3SharedGpuContextController initializes with configured framesInFlight slots");
+
+    QrInstance fakeInstance = reinterpret_cast<QrInstance>(0x1);
+    Expect(!controller.SyncFrameHooksOutsideFrame(fakeInstance, /*frameActive=*/true, true),
+           "SyncFrameHooksOutsideFrame refuses changes during active qrStartFrame/qrDrawFrame");
+    const uint64_t rejectsBeforeThreadTest = controller.HookSyncRejectCount();
+    bool crossThreadResult = true;
+    std::thread hookThread([&]() {
+        crossThreadResult = controller.SyncFrameHooksOutsideFrame(fakeInstance, false, true);
+    });
+    hookThread.join();
+    Expect(!crossThreadResult && controller.HookSyncRejectCount() > rejectsBeforeThreadTest,
+           "SyncFrameHooksOutsideFrame refuses changes from a non-owner thread");
+
+    qray::QrayGpuFrameCallbackInfo badInfo = {};
+    badInfo.header = { 0, qray::kGpuContextContractVersion };
+    badInfo.phase = qray::QrayGpuFramePhase::BeforeRenderer;
+    badInfo.frameIndex = 0;
+    controller.InvokeCallbacksForTest(badInfo);
+    Expect(controller.BeforeRendererCalls() == 0u,
+           "FrameCallback ignores descriptors with undersized header");
+
+    qray::QrayGpuFrameCallbackInfo info = {};
+    info.header = { sizeof(qray::QrayGpuFrameCallbackInfo), qray::kGpuContextContractVersion };
+    info.phase = qray::QrayGpuFramePhase::BeforeRenderer;
+    info.frameIndex = 7;
+    controller.InvokeCallbacksForTest(info);
+    Expect(controller.BeforeRendererCalls() == 0u,
+           "FrameCallback ignores out-of-range frameIndex slot");
+
+    int listenerCalls = 0;
+    const uint64_t listenerId = controller.AddFrameHookListener(&TestFrameListenerCallback, &listenerCalls);
+    Expect(listenerId != 0u && controller.AddFrameHookListener(nullptr, nullptr) == 0u,
+           "AddFrameHookListener validates callback and returns non-zero id");
+
+    info.frameIndex = 0;
+    controller.InvokeCallbacksForTest(info);
+    Expect(controller.BeforeRendererCalls() == 1u &&
+               controller.LastObservedFrameIndex() == 0u &&
+               listenerCalls == 1,
+           "BeforeRenderer tracks slot index and invokes host listener");
+
+    qray::QrayGpuFrameCallbackInfo presentInfo = info;
+    presentInfo.phase = qray::QrayGpuFramePhase::BeforePresent;
+    presentInfo.pOutputColor = nullptr;
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.BeforePresentCalls() == 1u &&
+               controller.NullOutputColorCalls() == 1u &&
+               listenerCalls == 2,
+           "BeforePresent handles null pOutputColor safely and notifies listener");
+
+    controller.QueueCopyRender("_scratch", 256, 128);
+    controller.QueueCopyRender("_accum", 512, 512);
+    Expect(controller.PendingCaptureRequestCount() == 2u,
+           "QueueCopyRender accumulates pending RC_COPY_RENDER targets");
+
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.PendingCaptureRequestCount() == 2u && controller.NullOutputColorCalls() == 2u,
+           "Null pOutputColor preserves pending capture requests for the next valid frame");
+
+    presentInfo.pOutputColor = reinterpret_cast<nvrhi::ITexture *>(0x1000);
+    presentInfo.pCommandList = nullptr;
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.PendingCaptureRequestCount() == 0u &&
+               controller.CaptureRecordedCount() == 2u &&
+               controller.LastStartedFrameHadCapture(),
+           "BeforePresent claims pending capture requests for the current in-flight slot");
+
+    // Reusing slot 0 retires the in-flight capture into CPU drain state.
+    controller.InvokeCallbacksForTest(info);
+    controller.DrainCompletedCaptures(nullptr, true);
+    Expect(!controller.LastStartedFrameHadCapture(),
+           "BeforeRenderer slot reuse and drain complete without requiring vkDeviceWaitIdle");
+
+    Expect(controller.RemoveFrameHookListener(listenerId) && !controller.RemoveFrameHookListener(listenerId),
+           "RemoveFrameHookListener removes listener once and rejects unknown ids");
+
+    controller.Shutdown(fakeInstance);
+    Expect(!controller.IsInitialized() && controller.HasCrashSafeInvalidHandles() && !controller.IsHooked(),
+           "Shutdown releases host resources, unhooks, and invalidates borrowed GPU context handles");
+}
+
+void RunGpuContextContractTests()
+{
+    const qray::QrayGpuContractInfo *contractInfo = nullptr;
+    std::string compatError;
+    const bool compatOk = d3gpu::CheckD3GpuContractCompatibility(&contractInfo, compatError);
+    Expect(compatOk && contractInfo != nullptr,
+           "CheckD3GpuContractCompatibility succeeds and exposes contract info");
+    Expect(contractInfo != nullptr &&
+               contractInfo->contractVersion == qray::qrayGetGpuContextContractVersion() &&
+               contractInfo->minimumVulkanApiVersion >= VK_API_VERSION_1_3 &&
+               contractInfo->maximumFramesInFlight >= 1u &&
+               contractInfo->maximumQueuesPerFamily >= 1u,
+           "QrayGpuContractInfo reports contract version, Vulkan 1.3+, frames and queue limits");
+
+    if (contractInfo != nullptr)
+    {
+        d3gpu::D3GpuRequirementsStorage storage;
+        TestGpuContractRequirements(*contractInfo, storage);
+        TestGpuClampedRequirements(*contractInfo);
+        TestGpuPhysicalDeviceValidation();
+        TestGpuFeatureChainAndMemory(storage);
+        TestGpuFormatDecoders();
+        TestGpuSurfaceConversion();
+        TestGpuControllerStateMachine();
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -5826,6 +7379,7 @@ int main(int argc, char **argv)
         return ExportLightsYamlCli(argv[2], argv[3], argv[4]);
     }
     RunSyntheticTests();
+    RunDefaultPbrSyntheticSuite();
     RunSyntheticBugRegressionSuite();
     RunRealDoom3Checks();
     RunPlayerReflectionHelperChecks();
@@ -5842,6 +7396,7 @@ int main(int argc, char **argv)
     RunEyeballAndDecalSpectrumBugTests();
     RunParticlesFxAndDecalsParityTests();
     RunSingleSlotWorkerTests();
+    RunGpuContextContractTests();
 
     if (gFailures == 0)
     {

@@ -273,18 +273,18 @@ bool IsPlaceholderTexture4x4(const EditorTexture &tex)
            tex.rgba[0] == 192u && tex.rgba[1] == 192u && tex.rgba[2] == 192u;
 }
 
-bool LoadDynamicNormalMap(EditorAssetSource &assets, const D3MaterialDef &def,
-                          std::vector<uint8_t> &outRgba, uint32_t &outW, uint32_t &outH)
+bool LoadDynamicTextureMap(EditorAssetSource &assets, const std::string &imageExpr,
+                           std::vector<uint8_t> &outRgba, uint32_t &outW, uint32_t &outH)
 {
     outRgba.clear();
     outW = 0u;
     outH = 0u;
-    if (def.bumpMap.empty() || def.bumpMap == "_flat")
+    if (imageExpr.empty() || imageExpr == "_flat")
     {
         return false;
     }
     std::string normPath;
-    if (!LoadD3ImageFromAssets(&assets, def.bumpMap, outRgba, outW, outH, normPath, nullptr) ||
+    if (!LoadD3ImageFromAssets(&assets, imageExpr, outRgba, outW, outH, normPath, nullptr) ||
         outW == 0u || outH == 0u)
     {
         outRgba.clear();
@@ -293,6 +293,51 @@ bool LoadDynamicNormalMap(EditorAssetSource &assets, const D3MaterialDef &def,
         return false;
     }
     return outRgba.size() >= static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u;
+}
+
+uint8_t DynamicGlossRoughnessFromPixel(const uint8_t *glossPixel)
+{
+    // Matches EditorMaterial.cpp SampleBakeRoughnessMetallic: max(R,G,B)/255 gloss -> 1-gloss roughness.
+    const uint8_t peak = std::max({ glossPixel[0], glossPixel[1], glossPixel[2] });
+    const float glossVal = static_cast<float>(peak) / 255.0f;
+    const float roughness = std::clamp(1.0f - glossVal, 0.0f, 1.0f);
+    return static_cast<uint8_t>(std::clamp(roughness * 255.0f, 0.0f, 255.0f));
+}
+
+bool BuildDynamicGlossRoughnessMask(EditorAssetSource &assets, const std::string &glossExpr,
+                                    uint32_t targetW, uint32_t targetH,
+                                    std::vector<uint8_t> &outRoughness)
+{
+    outRoughness.clear();
+    if (glossExpr.empty() || targetW == 0u || targetH == 0u)
+    {
+        return false;
+    }
+    std::vector<uint8_t> glossRgba;
+    uint32_t glossW = 0u;
+    uint32_t glossH = 0u;
+    if (!LoadDynamicTextureMap(assets, glossExpr, glossRgba, glossW, glossH))
+    {
+        return false;
+    }
+    if (glossW != targetW || glossH != targetH)
+    {
+        std::vector<uint8_t> resampled;
+        ResampleD3Rgba8(glossRgba, static_cast<int>(glossW), static_cast<int>(glossH),
+                        static_cast<int>(targetW), static_cast<int>(targetH), resampled);
+        glossRgba = std::move(resampled);
+    }
+    const size_t pixelCount = static_cast<size_t>(targetW) * static_cast<size_t>(targetH);
+    if (glossRgba.size() < pixelCount * 4u)
+    {
+        return false;
+    }
+    outRoughness.resize(pixelCount);
+    for (size_t i = 0; i < pixelCount; ++i)
+    {
+        outRoughness[i] = DynamicGlossRoughnessFromPixel(&glossRgba[i * 4u]);
+    }
+    return true;
 }
 
 void BakeGlassNormalAlpha(std::vector<uint8_t> &normRgba, bool &hasNorm, size_t pixelCount,
@@ -337,11 +382,13 @@ QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
                           tex.rgba.size() ==
                               static_cast<size_t>(tex.width) * static_cast<size_t>(tex.height) * 4u;
     const bool missingAlbedo = (!builtTex || IsPlaceholderTexture4x4(tex));
+    const std::string glossExpr =
+        (!def.isGlass && !def.isMirror) ? tex.defaultGlossTexture : std::string();
 
     std::vector<uint8_t> normRgba;
     uint32_t normW = 0u;
     uint32_t normH = 0u;
-    bool hasNorm = LoadDynamicNormalMap(assets, def, normRgba, normW, normH);
+    bool hasNorm = LoadDynamicTextureMap(assets, tex.defaultNormalTexture, normRgba, normW, normH);
 
     if (missingAlbedo)
     {
@@ -365,6 +412,20 @@ QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
         hasNorm = (normRgba.size() >= pixelCount * 4u);
     }
 
+    if (!glossExpr.empty())
+    {
+        std::vector<uint8_t> roughMask;
+        if (BuildDynamicGlossRoughnessMask(assets, glossExpr, tex.width, tex.height, roughMask))
+        {
+            tex.roughnessMask = std::move(roughMask);
+        }
+        else
+        {
+            tex.roughnessMask.clear();
+        }
+    }
+    tex.metallicMask.clear();
+
     if (def.isGlass || glassTransparency >= 0.0f)
     {
         const float effectiveTransparency =
@@ -373,8 +434,7 @@ QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
     }
 
     const bool isMirrorOnly = (def.isMirror && !def.isGlass && !def.isWater);
-    const bool needsRme = !tex.roughnessMask.empty() || !tex.metallicMask.empty() ||
-                          !tex.fullbright.empty() || isMirrorOnly;
+    const bool needsRme = !tex.roughnessMask.empty() || !tex.fullbright.empty() || isMirrorOnly;
     std::vector<uint8_t> rme;
     if (needsRme)
     {
@@ -385,7 +445,7 @@ QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
             const uint8_t roughVal =
                 (tex.roughnessMask.size() == pixelCount) ? tex.roughnessMask[i] : defaultRough;
             rme[i * 4u + 0u] = isMirrorOnly ? 0u : roughVal;
-            rme[i * 4u + 1u] = (tex.metallicMask.size() == pixelCount) ? tex.metallicMask[i] : 0u;
+            rme[i * 4u + 1u] = 0u; // Metallic stays 0 for Doom 3 default PBR maps.
             rme[i * 4u + 2u] = (tex.fullbright.size() == pixelCount) ? tex.fullbright[i] : 0u;
             rme[i * 4u + 3u] = 0u;
         }
@@ -470,7 +530,7 @@ QrMaterial LookupStaticWorldGpuMaterial(QrInstance inst, EditorSceneRuntime &run
                                         const EditorMaterialParams &tableParams)
 {
     const auto resolve = [&](const std::string &texName) {
-        return runtime.ResolveOrLoadTexture(inst, assets, texName);
+        return runtime.ResolveOrLoadTexture(inst, assets, texName, false);
     };
     const QrMaterial baked =
         runtime.materialBakes.Get(inst, normName, tableParams, runtime.scene,
@@ -482,11 +542,19 @@ QrMaterial LookupStaticWorldGpuMaterial(QrInstance inst, EditorSceneRuntime &run
     int32_t texIdx = -1;
     if (!tableParams.baseTexture.empty())
     {
-        texIdx = runtime.TextureIndexByName(tableParams.baseTexture);
+        texIdx = runtime.ResolveOrLoadTexture(inst, assets, tableParams.baseTexture, true);
     }
     if (texIdx < 0)
     {
         texIdx = runtime.TextureIndexByName(normName);
+    }
+    if (texIdx >= 0 && static_cast<size_t>(texIdx) < runtime.scene.textures.size() &&
+        (static_cast<size_t>(texIdx) >= runtime.textureMaterials.size() ||
+         runtime.textureMaterials[static_cast<size_t>(texIdx)] == QR_NO_MATERIAL) &&
+        inst != nullptr)
+    {
+        texIdx = runtime.ResolveOrLoadTexture(
+            inst, assets, runtime.scene.textures[static_cast<size_t>(texIdx)].name, true);
     }
     if (texIdx >= 0 && static_cast<size_t>(texIdx) < runtime.textureMaterials.size() &&
         runtime.textureMaterials[static_cast<size_t>(texIdx)] != QR_NO_MATERIAL)
@@ -644,14 +712,28 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
             return out;
         }
 
-        if (def)
+        D3MaterialDef implicitDef;
+        const D3MaterialDef *effectiveDef = def;
+        if (!effectiveDef && !normName.empty())
+        {
+            if (const std::shared_ptr<const D3MaterialLibrary> matLib =
+                    GetCachedD3MaterialLibrary(&assets))
+            {
+                implicitDef = matLib->ResolveOrImplicit(normName);
+                if (!implicitDef.IsOverlayOnly() && !implicitDef.IsHelperNoDraw())
+                {
+                    effectiveDef = &implicitDef;
+                }
+            }
+        }
+        if (effectiveDef)
         {
             float glassTransparency = -1.0f;
             if (out.hasEditorParams && out.editorParams.type == EditorMaterialType::Glass)
             {
                 glassTransparency = out.editorParams.transparency;
             }
-            else if (def->isGlass)
+            else if (effectiveDef->isGlass)
             {
                 glassTransparency = kDefaultDynamicGlassTransparency;
             }
@@ -659,14 +741,14 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
             QrMaterial pbrMat = QR_NO_MATERIAL;
             if (suppressColoredEmission)
             {
-                D3MaterialDef offDef = *def;
+                D3MaterialDef offDef = *effectiveDef;
                 offDef.emissiveMap.clear();
                 offDef.emissiveScale = 0.0f;
                 pbrMat = CreateDynamicPbrMaterial(inst, assets, offDef, glassTransparency);
             }
             else
             {
-                pbrMat = CreateDynamicPbrMaterial(inst, assets, *def, glassTransparency);
+                pbrMat = CreateDynamicPbrMaterial(inst, assets, *effectiveDef, glassTransparency);
             }
             if (pbrMat != QR_NO_MATERIAL)
             {

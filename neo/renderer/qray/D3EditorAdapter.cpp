@@ -333,6 +333,7 @@ void RegisterD3EditorFormatAdapter()
 {
     EditorFormatAdapter adapter;
     adapter.extraArchiveExtensions = { ".pk4" };
+    adapter.extraMapExtensions = { ".proc" };
     adapter.extraModelExtensions = { ".lwo", ".ase", ".md5mesh" };
     adapter.extraMapExtensions = { ".proc" };
     adapter.extraBaseGameDirs = { "base", "d3xp" };
@@ -345,6 +346,7 @@ void RegisterD3EditorFormatAdapter()
     adapter.canLoadPreviewModel = &CanLoadD3PreviewModel;
     adapter.loadPreviewModel = &LoadD3PreviewModel;
     adapter.loadExternalImageRgba = &LoadD3ImageRgba;
+    adapter.populateMaterialDefaults = &PopulateD3MaterialDefaults;
     adapter.buildPlayLevelCommand = &BuildD3PlayLevelCommand;
     adapter.findDefaultGameDir = &FindD3DefaultGameDir;
     RegisterEditorFormatAdapter(adapter);
