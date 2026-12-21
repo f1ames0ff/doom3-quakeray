@@ -57,7 +57,7 @@ jobs:
         mkdir -p debug-syms/$PKGDIR
         # Copy release assets
         cd build/RelWithDebInfo
-        cp dhewm3.exe dhewm3ded.exe base.dll d3xp.dll ../../publish/$PKGDIR/
+        cp d3qray.exe d3qrayded.exe base.dll d3xp.dll ../../publish/$PKGDIR/
         cp -r *.pdb ../../debug-syms/$PKGDIR/
         cd ../..
         # Copy misc assets
@@ -129,7 +129,7 @@ jobs:
         mkdir -p debug-syms/$PKGDIR
         # Copy release assets
         cd build/RelWithDebInfo
-        cp dhewm3.exe dhewm3ded.exe base.dll d3xp.dll ../../publish/$PKGDIR/
+        cp d3qray.exe d3qrayded.exe base.dll d3xp.dll ../../publish/$PKGDIR/
         cp -r *.pdb ../../debug-syms/$PKGDIR/
         cd ../..
         # Copy misc assets

@@ -45,7 +45,7 @@ jobs:
         mkdir publish/$PKGDIR/d3xp
         # Copy release assets
         cd build
-        cp -r dhewm3.app ../publish/$PKGDIR/
+        cp -r d3qray.app ../publish/$PKGDIR/
         cp base.dylib d3xp.dylib ../publish/$PKGDIR/
         cd ..
         # Copy misc assets

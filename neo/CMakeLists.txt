@@ -52,7 +52,7 @@ else()
 	set(CMAKE_SKIP_RPATH ON CACHE BOOL "Skip RPATH" FORCE)
 endif()
 
-set(DHEWM3BINARY "dhewm3")
+set(DHEWM3BINARY "d3qray")
 
 include(CheckCXXCompilerFlag)
 include(GNUInstallDirs OPTIONAL RESULT_VARIABLE GNUINSTALLDIRS)
@@ -240,6 +240,18 @@ if(QUAKERAY)
 	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 
 	if(NOT TARGET nvrhi)
+		set(_d3_nvrhi_header "${QR_NVRHI_SOURCE_DIR}/include/nvrhi/nvrhi.h")
+		if(EXISTS "${_d3_nvrhi_header}")
+			file(READ "${_d3_nvrhi_header}" _d3_nvrhi_header_text)
+			if(_d3_nvrhi_header_text MATCHES
+				"c_MaxBindingLayouts[ \t\r\n]*=[ \t\r\n]*([0-9]+)")
+				if(CMAKE_MATCH_1 LESS 13)
+					message(FATAL_ERROR "QuakeRaySDK requires NVRHI c_MaxBindingLayouts >= 13 (found ${CMAKE_MATCH_1}).")
+				endif()
+			else()
+				message(FATAL_ERROR "Could not read nvrhi::c_MaxBindingLayouts from ${_d3_nvrhi_header}.")
+			endif()
+		endif()
 		set(NVRHI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 		set(NVRHI_INSTALL OFF CACHE BOOL "" FORCE)
 		set(NVRHI_WITH_VULKAN ON CACHE BOOL "" FORCE)
@@ -1470,6 +1482,7 @@ endif()
 		add_executable(qray_d3_parity_tests
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ParityTests.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3QrayParamRegistry.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGpuContextCore.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/EditorDecorations.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/EditorDtalPipeline.cpp"
@@ -1485,6 +1498,11 @@ endif()
 			"${QUAKERAY_SDK_DIR}/Source/Stb/stb_image.cpp"
 		)
 		target_compile_features(qray_d3_parity_tests PRIVATE cxx_std_20)
+		if(WIN32)
+			target_compile_definitions(qray_d3_parity_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32)
+		else()
+			target_compile_definitions(qray_d3_parity_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+		endif()
 		target_include_directories(qray_d3_parity_tests PRIVATE
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray"
 			"${QUAKERAY_SDK_DIR}/editor"
@@ -1503,6 +1521,64 @@ endif()
 			target_compile_options(qray_d3_parity_tests PRIVATE -fno-finite-math-only)
 		endif()
 
+		add_executable(qray_d3_gpu_context_test
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3GpuContextLiveTest.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGpuContextCore.cpp"
+		)
+		target_compile_features(qray_d3_gpu_context_test PRIVATE cxx_std_20)
+		target_include_directories(qray_d3_gpu_context_test PRIVATE
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray"
+			"${QUAKERAY_SDK_DIR}/Include"
+		)
+		if(WIN32)
+			target_compile_definitions(qray_d3_gpu_context_test PRIVATE QR_STATIC QR_USE_SURFACE_WIN32)
+			target_link_libraries(qray_d3_gpu_context_test PRIVATE
+				qray::renderer
+				nvrhi_vk
+				nvrhi
+				user32
+			)
+		else()
+			target_compile_definitions(qray_d3_gpu_context_test PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+			target_link_libraries(qray_d3_gpu_context_test PRIVATE
+				qray::renderer
+				nvrhi_vk
+				nvrhi
+				X11::X11
+			)
+		endif()
+		if(QR_EDITOR_SHADER_DIR AND EXISTS "${QR_EDITOR_SHADER_DIR}")
+			target_compile_definitions(qray_d3_gpu_context_test PRIVATE
+				D3_QUAKERAY_SHADER_DIR="${QR_EDITOR_SHADER_DIR}")
+		endif()
+		if(EXISTS "${QUAKERAY_SDK_DIR}/Assets/textures/BlueNoise_LDR_RGBA_128.png")
+			target_compile_definitions(qray_d3_gpu_context_test PRIVATE
+				D3_QUAKERAY_BLUENOISE_PATH="${QUAKERAY_SDK_DIR}/Assets/textures/BlueNoise_LDR_RGBA_128.png")
+		endif()
+		if(EXISTS "${QUAKERAY_SDK_DIR}/Assets/textures/WaterNormal_n.png")
+			target_compile_definitions(qray_d3_gpu_context_test PRIVATE
+				D3_QUAKERAY_WATERNORMAL_PATH="${QUAKERAY_SDK_DIR}/Assets/textures/WaterNormal_n.png")
+		endif()
+		if(D3_COMPILER_IS_GCC_OR_CLANG)
+			target_compile_options(qray_d3_gpu_context_test PRIVATE -fno-finite-math-only)
+		endif()
+		set(_qray_test_deploy_cmds)
+		if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+			list(APPEND _qray_test_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:qray_d3_gpu_context_test>/ffx"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_VK_SO}" "$<TARGET_FILE_DIR:qray_d3_gpu_context_test>/libamd_fidelityfx_vk.so"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_VK_SO}" "$<TARGET_FILE_DIR:qray_d3_gpu_context_test>/ffx/libamd_fidelityfx_vk.so")
+		endif()
+		if(QR_FFX_FSR4_VK_SO AND EXISTS "${QR_FFX_FSR4_VK_SO}")
+			list(APPEND _qray_test_deploy_cmds
+				COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:qray_d3_gpu_context_test>/ffx"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_FSR4_VK_SO}" "$<TARGET_FILE_DIR:qray_d3_gpu_context_test>/amd_fidelityfx_upscaler_vk.so"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different "${QR_FFX_FSR4_VK_SO}" "$<TARGET_FILE_DIR:qray_d3_gpu_context_test>/ffx/amd_fidelityfx_upscaler_vk.so")
+		endif()
+		if(_qray_test_deploy_cmds)
+			add_custom_command(TARGET qray_d3_gpu_context_test POST_BUILD ${_qray_test_deploy_cmds})
+		endif()
+
 		add_library(d3_qray_runtime STATIC
 			"${QUAKERAY_SDK_DIR}/editor/EditorSession.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/EditorMaterial.cpp"
@@ -1518,12 +1594,15 @@ endif()
 			"${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayAudio.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayBackend.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGpuContextCore.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGpuContext.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayConsole.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3QrayParamRegistry.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayScene.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayDynamics.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayEffects.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayLights.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayProfiler.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayPhysics.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayUi.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/sys/qray_surface_x11.cpp"
@@ -1552,6 +1631,7 @@ endif()
 		endif()
 		target_link_libraries(d3_qray_runtime PRIVATE
 			qray::renderer
+			qray::profiler_overlay
 			qray::audio
 			qray::dismember
 			qray::physics
