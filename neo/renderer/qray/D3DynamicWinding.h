@@ -361,6 +361,107 @@ inline void ConsiderD3FpvShadowIgnoreLight(D3FpvShadowIgnoreCandidate &best,
     }
 }
 
+// Mirrors Doom 3 tr_light.cpp viewID filtering: suppress if suppressLightInViewID matches
+// viewId (including viewId == 0 in third-person / cutscenes), or if allowLightInViewID is
+// non-zero and does not match viewId. Required for FPV weapon lights (muzzleFlash, guiLight,
+// nozzleGlow, d3xp weapon_light) in both base and d3xp.
+inline bool ShouldUploadD3LightInView(int allowLightInViewID,
+                                      int suppressLightInViewID,
+                                      int viewId)
+{
+    if (suppressLightInViewID != 0 && suppressLightInViewID == viewId)
+    {
+        return false;
+    }
+    if (allowLightInViewID != 0 && allowLightInViewID != viewId)
+    {
+        return false;
+    }
+    return true;
+}
+
+// Transforms a local-space direction/offset by the rigid Doom 3 modelMatrix (idMat3 row basis).
+inline void TransformD3LocalVector(const float modelMatrix[16], const float v[3], float out[3])
+{
+    out[0] = modelMatrix[0] * v[0] + modelMatrix[4] * v[1] + modelMatrix[8] * v[2];
+    out[1] = modelMatrix[1] * v[0] + modelMatrix[5] * v[1] + modelMatrix[9] * v[2];
+    out[2] = modelMatrix[2] * v[0] + modelMatrix[6] * v[1] + modelMatrix[10] * v[2];
+}
+
+// Computes world-space direction, half-angle inner/outer cone angles (radians), and reach
+// (in Quake/game units) for a Doom 3 projected spotlight from local parms.{target,right,up,start,end}
+// and modelMatrix (rotation + translation).
+inline void ComputeD3ProjectedSpotParams(const float modelMatrix[16],
+                                         const float target[3],
+                                         const float right[3],
+                                         const float up[3],
+                                         const float start[3],
+                                         const float end[3],
+                                         float outDir[3],
+                                         float &outInnerRad,
+                                         float &outOuterRad,
+                                         float &outReachUnits)
+{
+    float worldTarget[3]{};
+    TransformD3LocalVector(modelMatrix, target, worldTarget);
+    float worldRight[3]{};
+    TransformD3LocalVector(modelMatrix, right, worldRight);
+    float worldUp[3]{};
+    TransformD3LocalVector(modelMatrix, up, worldUp);
+
+    const auto length3 = [](const float v[3]) -> float {
+        return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    };
+    const float targetLen = length3(worldTarget);
+    if (targetLen > 1e-6f && std::isfinite(targetLen))
+    {
+        const float inv = 1.0f / targetLen;
+        outDir[0] = worldTarget[0] * inv;
+        outDir[1] = worldTarget[1] * inv;
+        outDir[2] = worldTarget[2] * inv;
+    }
+    else
+    {
+        outDir[0] = 1.0f;
+        outDir[1] = 0.0f;
+        outDir[2] = 0.0f;
+    }
+
+    const float rLen = length3(worldRight);
+    const float uLen = length3(worldUp);
+    const float coneExtent = std::max(rLen, uLen);
+    outOuterRad = std::clamp(
+        std::atan2(std::max(1.0f, coneExtent), std::max(1.0f, targetLen)), 0.08f, 1.45f);
+    outInnerRad = outOuterRad * 0.65f;
+
+    const float spanLocal[3] = {
+        end[0] - start[0],
+        end[1] - start[1],
+        end[2] - start[2],
+    };
+    float worldSpan[3]{};
+    TransformD3LocalVector(modelMatrix, spanLocal, worldSpan);
+    const float spanLen = length3(worldSpan);
+    const float effectiveSpan = (spanLen > 1.0f && std::isfinite(spanLen)) ? spanLen : targetLen;
+    outReachUnits = std::max(64.0f, effectiveSpan);
+}
+
+// Returns the index of the last primary 3D view in a command list (or (size_t)-1 if none).
+// Used to skip intermediate capture views (such as d3xp portalSky) so static/dynamic world,
+// lights, DTAL, particles and physics upload exactly once per qrStartFrame.
+inline size_t FindLastPrimary3DViewIndex(const std::vector<bool> &isPrimary3DView)
+{
+    size_t last = static_cast<size_t>(-1);
+    for (size_t i = 0; i < isPrimary3DView.size(); ++i)
+    {
+        if (isPrimary3DView[i])
+        {
+            last = i;
+        }
+    }
+    return last;
+}
+
 inline uint64_t ComputeD3DynamicSurfaceUid(uint32_t entityIndex, uint32_t surfaceIndex)
 {
     return 0x4000000000000000ull |
@@ -370,9 +471,11 @@ inline uint64_t ComputeD3DynamicSurfaceUid(uint32_t entityIndex, uint32_t surfac
 
 inline uint64_t ComputeD3DynamicDtalUid(uint32_t entityIndex, uint32_t surfaceIndex)
 {
+    // 1024 DTAL polygon IDs per surface (supports qray_dtal_model_maxpolys up to 512 without
+    // colliding into neighboring surfaces) and 2^20 entity slots.
     return 0x6000000000000000ull |
-           (static_cast<uint64_t>(entityIndex) << 24) |
-           (static_cast<uint64_t>(surfaceIndex & 0xFFFFu) << 8);
+           (static_cast<uint64_t>(entityIndex & 0xFFFFFu) << 26) |
+           (static_cast<uint64_t>(surfaceIndex & 0xFFFFu) << 10);
 }
 
 struct D3DynamicEmissionPolicyInput

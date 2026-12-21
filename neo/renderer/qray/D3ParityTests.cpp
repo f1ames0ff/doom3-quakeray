@@ -3285,6 +3285,11 @@ void RunRealDoom3Checks()
         Expect(scene.lights.empty(), std::string(mapRel) + " parseBspLights=false -> 0 lights");
         Expect(scene.hasCamera, std::string(mapRel) + " has spawn camera");
 
+        const size_t clusterCount = scene.worldClusters.mins.size();
+        const size_t expectedSkyVisBytes = (clusterCount + 7u) / 8u;
+        Expect(scene.worldClusters.skyVis.size() == expectedSkyVisBytes,
+               std::string(mapRel) + " skyVis packed as 1-bit-per-cluster bitset ((N+7)/8 bytes)");
+
         if (std::string(mapRel) == "maps/game/admin.proc")
         {
             const bool zeroSkyVis = std::all_of(scene.worldClusters.skyVis.begin(),
@@ -3302,17 +3307,27 @@ void RunRealDoom3Checks()
                 (spawnLeaf > 0 && static_cast<size_t>(spawnLeaf) < scene.worldClusters.leafCluster.size())
                     ? scene.worldClusters.leafCluster[static_cast<size_t>(spawnLeaf)]
                     : 0u;
-            const size_t skyClusterCount = static_cast<size_t>(std::count_if(
-                scene.worldClusters.skyVis.begin(), scene.worldClusters.skyVis.end(),
-                [](uint8_t v) { return v != 0u; }));
+            size_t skyClusterCount = 0u;
+            for (uint32_t c = 0u; c < clusterCount; ++c)
+            {
+                if (D3ClusterSkyVisBit(scene.worldClusters.skyVis, c))
+                {
+                    ++skyClusterCount;
+                }
+            }
+            const std::vector<EditorLocalLightVolume> localVols =
+                GenerateEditorLocalLightVolumes(scene);
             Expect(!scene.skyboxName.empty(),
                    "maps/game/mars_city2.proc keeps legitimate outdoor commoutside skybox");
-            Expect(spawnCluster != 0u &&
-                       spawnCluster < scene.worldClusters.skyVis.size() &&
-                       scene.worldClusters.skyVis[spawnCluster] == 0u,
+            Expect(D3ClusterSkyVisBit(scene.worldClusters.skyVis, 0u),
+                   "maps/game/mars_city2.proc outdoor map sets cluster-0 fallback skyVis bit");
+            Expect(spawnCluster != 0u && spawnCluster < clusterCount &&
+                       !D3ClusterSkyVisBit(scene.worldClusters.skyVis, spawnCluster),
                    "maps/game/mars_city2.proc indoor spawn cluster has skyVis == 0");
-            Expect(skyClusterCount < scene.worldClusters.skyVis.size() / 4u,
-                   "maps/game/mars_city2.proc indoor rooms not polluted with skyVis");
+            Expect(skyClusterCount > 0u && skyClusterCount < clusterCount / 4u,
+                   "maps/game/mars_city2.proc outdoor sky bitset populated without polluting indoor rooms");
+            Expect(!localVols.empty(),
+                   "maps/game/mars_city2.proc GenerateEditorLocalLightVolumes populates local volumes");
         }
 
         bool hasToolSurface = false;
@@ -3706,6 +3721,185 @@ void RunPlayerReflectionHelperChecks()
     ConsiderD3FpvShadowIgnoreLight(cand, true, true, 40.0f, 3002ull);
     Expect(cand.uniqueID == 3002ull,
            "brighter spotlight overrides dimmer spotlight");
+
+    // Doom 3 light viewID filtering (base & d3xp): matches tr_light.cpp:904-915 including viewId == 0.
+    Expect(ShouldUploadD3LightInView(0, 0, 1),
+           "world light (allow=0, suppress=0) uploads in first-person viewId=1");
+    Expect(ShouldUploadD3LightInView(0, 0, 0),
+           "world light uploads in third-person/cutscene viewId=0");
+    Expect(ShouldUploadD3LightInView(1, 0, 1),
+           "FPV weapon light (allow=1) uploads when viewId==1");
+    Expect(!ShouldUploadD3LightInView(1, 0, 0),
+           "FPV weapon light (allow=1) suppressed in third-person/cutscene viewId=0 (base & d3xp)");
+    Expect(!ShouldUploadD3LightInView(1, 0, 2),
+           "other player's FPV light (allow=1) suppressed when viewId==2");
+    Expect(!ShouldUploadD3LightInView(0, 1, 1),
+           "worldMuzzleFlash (suppress=1) suppressed in first-person viewId=1");
+    Expect(ShouldUploadD3LightInView(0, 1, 0),
+           "worldMuzzleFlash (suppress=1) uploads in third-person/cutscene viewId=0");
+    Expect(!ShouldUploadD3LightInView(1, 1, 1),
+           "suppressLightInViewID wins over allowLightInViewID when both match viewId");
+
+    // Projected spotlight transform + parms.end reach + radians clamp.
+    {
+        // 90-degree yaw matrix (local +X -> world +Y) + origin shift (100, 200, 300)
+        // Row-major idMat3: axisX=(0,1,0), axisY=(-1,0,0), axisZ=(0,0,1)
+        const float mm[16] = {
+            0.0f, 1.0f, 0.0f, 0.0f,
+            -1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            100.0f, 200.0f, 300.0f, 1.0f,
+        };
+        const float target[3] = { 200.0f, 0.0f, 0.0f };
+        const float right[3] = { 0.0f, 50.0f, 0.0f };
+        const float up[3] = { 0.0f, 0.0f, 25.0f };
+        const float start[3] = { 0.0f, 0.0f, 0.0f };
+        const float end[3] = { 512.0f, 0.0f, 0.0f };
+        float dir[3] = {};
+        float innerRad = 0.0f;
+        float outerRad = 0.0f;
+        float reachUnits = 0.0f;
+        ComputeD3ProjectedSpotParams(mm, target, right, up, start, end, dir, innerRad, outerRad,
+                                     reachUnits);
+        const float expectedOuter = std::atan2(50.0f, 200.0f);
+        Expect(std::fabs(dir[0]) < 1e-4f && std::fabs(dir[1] - 1.0f) < 1e-4f &&
+                   std::fabs(dir[2]) < 1e-4f,
+               "ComputeD3ProjectedSpotParams rotates target by modelMatrix (local +X -> world +Y)");
+        Expect(std::fabs(outerRad - expectedOuter) < 1e-4f &&
+                   std::fabs(innerRad - expectedOuter * 0.65f) < 1e-4f,
+               "ComputeD3ProjectedSpotParams derives inner/outer half-angle radians from right/up");
+        Expect(std::fabs(reachUnits - 512.0f) < 1e-2f,
+               "ComputeD3ProjectedSpotParams honors parms.end-start projection reach (512u)");
+    }
+
+    // d3xp portalSky single-upload view selection.
+    Expect(FindLastPrimary3DViewIndex({ true, true }) == 1u,
+           "d3xp portalSky double 3D view selects last (main) view index 1");
+    Expect(FindLastPrimary3DViewIndex({ true }) == 0u, "single 3D view selects index 0");
+    Expect(FindLastPrimary3DViewIndex({ false, true, false }) == 1u,
+           "mixed UI/3D command list selects the 3D view index 1");
+    Expect(FindLastPrimary3DViewIndex({ false, false }) == static_cast<size_t>(-1),
+           "UI-only command list returns -1");
+
+    // GI & Denoiser debug draw flag parser/formatter + second-bounce override.
+    {
+        bool ok = false;
+        Expect(ParseQrayDebugDrawFlags("spec_history_len", ok) ==
+                       QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT && ok,
+               "ParseQrayDebugDrawFlags parses spec_history_len bit (1u << 20)");
+        Expect(ParseQrayDebugDrawFlags("spec_gradient", ok) ==
+                       QR_DEBUG_DRAW_SPEC_GRADIENT_BIT && ok,
+               "ParseQrayDebugDrawFlags parses spec_gradient bit (1u << 21)");
+        const uint32_t combined = ParseQrayDebugDrawFlags("direct+indirect+spec_history_len", ok);
+        Expect(ok && combined == (QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT |
+                                  QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT |
+                                  QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT),
+               "ParseQrayDebugDrawFlags combines multiple GI/denoiser flags");
+        Expect(ParseQrayDebugDrawFlags("off", ok) == 0u && ok,
+               "ParseQrayDebugDrawFlags maps off -> 0");
+        Expect(ParseQrayDebugDrawFlags("0x300000", ok) ==
+                       (QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT | QR_DEBUG_DRAW_SPEC_GRADIENT_BIT) && ok,
+               "ParseQrayDebugDrawFlags parses hex bitmask 0x300000");
+        ParseQrayDebugDrawFlags("bogus_flag", ok);
+        Expect(!ok, "ParseQrayDebugDrawFlags rejects unknown tokens");
+        const std::string formatted = FormatQrayDebugDrawFlags(combined);
+        Expect(ParseQrayDebugDrawFlags(formatted.c_str(), ok) == combined && ok,
+               "FormatQrayDebugDrawFlags -> ParseQrayDebugDrawFlags round-trips");
+        Expect(FormatQrayDebugDrawFlags(0u) == "off",
+               "FormatQrayDebugDrawFlags formats 0 as off");
+    }
+
+    // Illumination frame defaults & unit conversion invariants (docs/gi-and-denoiser.md).
+    {
+        EditorRenderSettings s{};
+        const float sunDir[3] = { 0.0f, 0.0f, -1.0f };
+        const float moonDir[3] = { 0.0f, 0.0f, 1.0f };
+        const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+        EditorFrameParams fp{};
+        BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, fp);
+        const QrDrawFrameIlluminationParams &ill = fp.illumination;
+        Expect(ill.idTech8Configured == QR_TRUE && ill.restirEnabled == 1u &&
+                   ill.restirCandidates == 8u && ill.restirAdaptive == 1u &&
+                   ill.lightGridEnabled == 1u && ill.lightVolumeEnabled == 1u &&
+                   ill.radianceCacheEnabled == 1u && ill.radianceCacheSplitEnabled == 1u &&
+                   ill.finalGatherEnabled == 1u && ill.ssdoEnabled == 1u &&
+                   ill.asyncComputeEnabled == 1u && ill.transparencyFroxelEnabled == 1u,
+               "BuildEditorFrameParams sets all Wave 3 idTech8 fields explicitly ON");
+        Expect(std::fabs(ill.cellWorldSize * 0.025f - 2.0f) < 1e-4f &&
+                   std::fabs(ill.sunBounceRange * 0.025f - 50.0f) < 1e-4f &&
+                   std::fabs(ill.radianceCacheCellSize * 0.025f - 0.25f) < 1e-4f &&
+                   std::fabs(ill.radianceCacheLodDistance * 0.025f - 25.6f) < 1e-4f &&
+                   std::fabs(ill.ssdoRadius * 0.025f - 0.45f) < 1e-4f,
+               "Illumination host-unit fields convert to documented metric defaults (40 u/m)");
+        Expect(ill.q2DepthGradMode == 1u && ill.denoiserEnabled != 0 &&
+                   fp.textures.emissionMaxScreenColor > 0.0f &&
+                   fp.textures.emissionMaxScreenColor <= 4.0f &&
+                   std::fabs(fp.tonemap.chromaPreservation - 0.8f) < 1e-4f,
+               "Denoiser & color-fidelity invariants hold (q2DepthGradMode=1, bounded emissionMaxScreenColor in (0,4.0], chromaPreservation=0.8)");
+    }
+}
+
+void RunRealD3xpParityChecks()
+{
+    std::cout << "\n=== Real Doom 3: RoE (d3xp) Map Parity Tests ===\n";
+    const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
+    const std::filesystem::path d3Exp = "/home/user/Games/Doom 3/d3xp";
+    if (!std::filesystem::exists(d3Base / "pak000.pk4") ||
+        !std::filesystem::exists(d3Exp / "pak000.pk4"))
+    {
+        std::cout << "[SKIP] Doom 3 base/d3xp pak000.pk4 not found\n";
+        return;
+    }
+    EditorAssetSource assets;
+    MountEditorGameDirectory(assets, d3Base.string());
+    MountEditorGameDirectory(assets, d3Exp.string());
+
+    for (const char *mapRel : { "maps/game/erebus1.proc", "maps/game/deltax.proc" })
+    {
+        std::vector<uint8_t> bytes;
+        if (!assets.ReadFile(mapRel, bytes))
+        {
+            Expect(false, std::string("ReadFile(d3xp) ") + mapRel);
+            continue;
+        }
+        EditorScene scene;
+        EditorSceneLoadOptions opt;
+        opt.assets = &assets;
+        opt.parseBspLights = false;
+        std::string err;
+        const bool ok = LoadEditorSceneBspMemory(bytes, mapRel, nullptr, scene, err, opt);
+        const size_t clusterCount = scene.worldClusters.mins.size();
+        const size_t expectedSkyVisBytes = (clusterCount + 7u) / 8u;
+        size_t skyBits = 0u;
+        for (uint32_t c = 0u; c < clusterCount; ++c)
+        {
+            if (D3ClusterSkyVisBit(scene.worldClusters.skyVis, c))
+            {
+                ++skyBits;
+            }
+        }
+        const std::vector<EditorLocalLightVolume> localVols =
+            GenerateEditorLocalLightVolumes(scene);
+        std::cout << mapRel << ": ok=" << ok << " surfs=" << scene.surfaces.size()
+                  << " clusters=" << clusterCount << " skyVisBytes="
+                  << scene.worldClusters.skyVis.size() << " skyBits=" << skyBits
+                  << " localVols=" << localVols.size()
+                  << " skybox=" << scene.skyboxName << "\n";
+        Expect(ok && scene.surfaces.size() > 50u,
+               std::string("d3xp ") + mapRel + " loads with traced surfaces > 50");
+        Expect(clusterCount > 1u && clusterCount <= 8192u,
+               std::string("d3xp ") + mapRel + " clusters within <= 8192");
+        Expect(scene.worldClusters.skyVis.size() == expectedSkyVisBytes,
+               std::string("d3xp ") + mapRel + " skyVis packed as 1-bit-per-cluster bitset");
+        Expect(!localVols.empty(),
+               std::string("d3xp ") + mapRel + " local light volumes generated");
+        if (std::string(mapRel).find("deltax.proc") != std::string::npos)
+        {
+            Expect(!scene.skyboxName.empty() && skyBits > 0u &&
+                       D3ClusterSkyVisBit(scene.worldClusters.skyVis, 0u),
+                   "d3xp deltax.proc outdoor sky surface sets cluster-0 and skyVis bits");
+        }
+    }
 }
 
 std::vector<EditorLevelLight> ConvertEditorLightsToLevelLights(const std::vector<EditorLight> &lights)
@@ -5400,6 +5594,33 @@ void RunDynamicUidAndFireflyPolicyTests()
                ComputeD3DynamicDtalUid(10u, 3u) == d0,
            "Dynamic surface & DTAL UIDs are deterministic and collision-free across entity/surface");
 
+    {
+        std::unordered_set<uint64_t> dtalUids;
+        bool dtalUnique = true;
+        for (uint32_t poly = 0u; poly < 512u; ++poly)
+        {
+            if (!dtalUids.insert(ComputeD3DynamicDtalUid(10u, poly)).second)
+            {
+                dtalUnique = false;
+            }
+        }
+        Expect(dtalUnique && dtalUids.count(ComputeD3DynamicDtalUid(11u, 0u)) == 0u &&
+                   dtalUids.count(ComputeD3DynamicDtalUid(10u, 0u)) == 1u,
+               "ComputeD3DynamicDtalUid fits 512 polys/surface (qray_dtal_model_maxpolys=512) without collision");
+    }
+
+    {
+        std::vector<uint8_t> bits((12u + 7u) / 8u, 0u);
+        SetD3ClusterSkyVisBit(bits, 0u);
+        SetD3ClusterSkyVisBit(bits, 9u);
+        SetD3ClusterSkyVisBit(bits, 11u);
+        Expect(bits.size() == 2u && D3ClusterSkyVisBit(bits, 0u) &&
+                   !D3ClusterSkyVisBit(bits, 1u) && !D3ClusterSkyVisBit(bits, 8u) &&
+                   D3ClusterSkyVisBit(bits, 9u) && D3ClusterSkyVisBit(bits, 11u) &&
+                   !D3ClusterSkyVisBit(bits, 12u),
+               "D3ClusterSkyVisBit/SetD3ClusterSkyVisBit pack 1 bit per cluster across byte boundary");
+    }
+
     D3DynamicEmissionPolicyInput base{};
     base.emitDynamicDtal = false;
     base.surfDtalEnabled = true;
@@ -5551,7 +5772,9 @@ void RunQrayParamRegistryCompletenessTests()
             probe = (defStr == "0.25 0.50 0.75") ? "0.15 0.35 0.55" : "0.25 0.50 0.75";
             break;
         case QrayParamType::String:
-            probe = "verify_profile";
+            probe = (std::strcmp(desc.cvarName, "qray_debug_view") == 0)
+                        ? "spec_history_len+spec_gradient"
+                        : "verify_profile";
             break;
         }
 
@@ -5576,6 +5799,11 @@ void RunQrayParamRegistryCompletenessTests()
     Expect(allRoundTripsOk,
            allRoundTripsOk ? "All QrayParamDesc entries pass default + mutated round-trips"
                            : ("Round-trip failure: " + roundTripFailure));
+    const QrayParamDesc *debugViewDesc = FindQrayParamByName("qray_debug_view");
+    const QrayParamDesc *secondBounceDesc = FindQrayParamByName("qray_second_bounce");
+    Expect(debugViewDesc != nullptr && debugViewDesc->group == QrayParamGroup::Debug &&
+               secondBounceDesc != nullptr && secondBounceDesc->group == QrayParamGroup::Gi,
+           "Registry includes qray_debug_view (Debug) and qray_second_bounce (Gi)");
 
     // Config serialization -> SDK ApplyEditorConfigText parity across groups
     EditorRenderSettings srcSet;
@@ -7766,6 +7994,7 @@ int main(int argc, char **argv)
     RunDefaultPbrSyntheticSuite();
     RunSyntheticBugRegressionSuite();
     RunRealDoom3Checks();
+    RunRealD3xpParityChecks();
     RunPlayerReflectionHelperChecks();
     RunEditorStandardLightBindingTests();
     RunFakeLightFlareFilterTests();

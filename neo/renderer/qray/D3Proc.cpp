@@ -1381,7 +1381,7 @@ void BuildWorldClustersFromProc(const ProcParsedData &proc, EditorScene &scene)
     wc.flags.assign(cappedClusterCount, 0u);
     wc.contents.assign(rawLeafCount, -1); // CONTENTS_EMPTY
     wc.leafCluster.resize(rawLeafCount);
-    wc.skyVis.assign(cappedClusterCount, 0u);
+    wc.skyVis.assign((cappedClusterCount + 7u) / 8u, 0u);
 
     wc.contents[0] = -2; // CONTENTS_SOLID
     wc.leafCluster[0] = 0u;
@@ -1453,12 +1453,14 @@ void FinalizeSkyClusterVisibility(const ProcParsedData &proc, const std::vector<
     {
         return;
     }
+    bool anySky = false;
     for (size_t i = 1; i < areaSkyFlags.size() && i < wc.leafCluster.size(); ++i)
     {
         if (areaSkyFlags[i])
         {
             const uint32_t c = wc.leafCluster[i];
-            wc.skyVis[c] = 1u;
+            SetD3ClusterSkyVisBit(wc.skyVis, c);
+            anySky = true;
             const size_t areaIdx = i - 1u;
             if (areaIdx < proc.areaAdjacency.size())
             {
@@ -1466,11 +1468,19 @@ void FinalizeSkyClusterVisibility(const ProcParsedData &proc, const std::vector<
                 {
                     if (adjArea >= 0 && static_cast<size_t>(adjArea + 1) < wc.leafCluster.size())
                     {
-                        wc.skyVis[wc.leafCluster[static_cast<size_t>(adjArea + 1)]] = 1u;
+                        SetD3ClusterSkyVisBit(wc.skyVis,
+                                              wc.leafCluster[static_cast<size_t>(adjArea + 1)]);
                     }
                 }
             }
         }
+    }
+    // Cluster 0 holds fallback/unclustered geometry; on maps with sky surfaces it keeps sky
+    // visibility so unclustered outdoor geometry still sees the sky, while completely indoor
+    // maps stay all-zero.
+    if (anySky)
+    {
+        SetD3ClusterSkyVisBit(wc.skyVis, 0u);
     }
 }
 

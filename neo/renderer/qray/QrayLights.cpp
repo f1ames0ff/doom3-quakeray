@@ -11,6 +11,8 @@
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayScene.h"
 
+#include <EditorSceneRuntime.h>
+#include <EditorSettings.h>
 #include <Scene.h>
 #include <qray/qray.h>
 
@@ -136,13 +138,6 @@ void EvaluateDoom3LightColor(const idMaterial *shader, const float *regs,
     outRgb[2] = std::max(0.0f, parms.shaderParms[SHADERPARM_BLUE]);
 }
 
-void TransformVectorByModelMatrix(const float mm[16], const idVec3 &v, float out[3])
-{
-    out[0] = mm[0] * v.x + mm[4] * v.y + mm[8] * v.z;
-    out[1] = mm[1] * v.x + mm[5] * v.y + mm[9] * v.z;
-    out[2] = mm[2] * v.x + mm[6] * v.y + mm[10] * v.z;
-}
-
 bool Normalize3(float v[3])
 {
     const float lenSq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
@@ -192,7 +187,10 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         return;
     }
 
-    const float lightScale = std::max(0.0f, r_qrayLightScale.GetFloat());
+    const float rawLightScale = std::max(0.0f, r_qrayLightScale.GetFloat());
+    const float globalLightScale =
+        ComputeEditorGlobalLightScale(QrayScene_GetRuntime().settings);
+    const float lightScale = rawLightScale * globalLightScale;
     const bool uploadRegularLights = (lightScale > 0.0f);
 
     static std::unordered_map<const idRenderLightLocal *, const viewLight_t *> visibleLightMap;
@@ -264,9 +262,8 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
 
         const renderLight_t &parms = lightDef->parms;
         const int viewId = vd->renderView.viewID;
-        if (viewId != 0 &&
-            ((parms.suppressLightInViewID != 0 && parms.suppressLightInViewID == viewId) ||
-             (parms.allowLightInViewID != 0 && parms.allowLightInViewID != viewId)))
+        if (!ShouldUploadD3LightInView(parms.allowLightInViewID, parms.suppressLightInViewID,
+                                       viewId))
         {
             continue;
         }
@@ -459,24 +456,16 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         }
         else
         {
-            // Projected frustum spotlight: target/right/up are in local light coords, transformed by modelMatrix.
+            // Projected frustum spotlight: target/right/up/start/end are in local light coords,
+            // transformed by modelMatrix (matches R_SetLightProject in tr_lightrun.cpp).
             float worldDir[3]{};
-            TransformVectorByModelMatrix(lightDef->modelMatrix, parms.target, worldDir);
-            const float targetLen = std::sqrt(worldDir[0] * worldDir[0] +
-                                              worldDir[1] * worldDir[1] +
-                                              worldDir[2] * worldDir[2]);
-            if (!Normalize3(worldDir))
-            {
-                worldDir[0] = 1.0f;
-                worldDir[1] = 0.0f;
-                worldDir[2] = 0.0f;
-            }
-
-            const float coneExtent = std::max(parms.right.Length(), parms.up.Length());
-            const float outerRad = std::clamp(
-                std::atan2(std::max(1.0f, coneExtent), std::max(1.0f, targetLen)), 0.08f, 1.45f);
-            const float innerRad = outerRad * 0.65f;
-            const float reachM = std::max(64.0f, targetLen) / kEditorUnitsPerMeter;
+            float outerRad = 1.45f;
+            float innerRad = 0.94f;
+            float reachUnits = 64.0f;
+            ComputeD3ProjectedSpotParams(lightDef->modelMatrix, &parms.target.x, &parms.right.x,
+                                         &parms.up.x, &parms.start.x, &parms.end.x,
+                                         worldDir, innerRad, outerRad, reachUnits);
+            const float reachM = reachUnits / kEditorUnitsPerMeter;
 
             const float powerScale = 0.60f * reachM * reachM * texTransmittance * lightScale;
             const float c0 = rgb[0] * powerScale;

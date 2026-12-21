@@ -468,6 +468,241 @@ bool ParseHostSmokeWind(const char *text, QrayRuntimeBridgeState &s)
     return true;
 }
 
+} // namespace
+
+uint32_t ParseQrayDebugDrawFlags(const char *text, bool &outValid)
+{
+    outValid = false;
+    if (!text)
+    {
+        return 0u;
+    }
+    const std::string lower = ToLowerAsciiLocal(text);
+    size_t begin = 0;
+    while (begin < lower.size() && std::isspace(static_cast<unsigned char>(lower[begin])))
+    {
+        ++begin;
+    }
+    size_t end = lower.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(lower[end - 1u])))
+    {
+        --end;
+    }
+    if (begin == end)
+    {
+        return 0u;
+    }
+    const std::string expr = lower.substr(begin, end - begin);
+    if (expr == "off" || expr == "none" || expr == "0")
+    {
+        outValid = true;
+        return 0u;
+    }
+
+    uint32_t flags = 0u;
+    size_t pos = 0u;
+    while (pos < expr.size())
+    {
+        while (pos < expr.size() &&
+               (std::isspace(static_cast<unsigned char>(expr[pos])) || expr[pos] == ',' ||
+                expr[pos] == '+' || expr[pos] == '|'))
+        {
+            ++pos;
+        }
+        if (pos >= expr.size())
+        {
+            break;
+        }
+        size_t tokEnd = pos;
+        while (tokEnd < expr.size() && !std::isspace(static_cast<unsigned char>(expr[tokEnd])) &&
+               expr[tokEnd] != ',' && expr[tokEnd] != '+' && expr[tokEnd] != '|')
+        {
+            ++tokEnd;
+        }
+        const std::string_view tok(expr.data() + pos, tokEnd - pos);
+        pos = tokEnd;
+
+        if (tok.rfind("0x", 0) == 0 || tok.rfind("0X", 0) == 0)
+        {
+            const std::string tokenStr(tok);
+            char *parseEnd = nullptr;
+            const unsigned long long v = std::strtoull(tokenStr.c_str(), &parseEnd, 16);
+            if (parseEnd == tokenStr.c_str() || parseEnd != tokenStr.c_str() + tokenStr.size())
+            {
+                return 0u;
+            }
+            flags |= static_cast<uint32_t>(v);
+            continue;
+        }
+        if (tok == "off" || tok == "none")
+        {
+            continue;
+        }
+        if (tok == "direct" || tok == "diffuse_direct" || tok == "only_direct" ||
+            tok == "only_diffuse_direct")
+        {
+            flags |= QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT;
+        }
+        else if (tok == "indirect" || tok == "diffuse_indirect" || tok == "only_indirect" ||
+                 tok == "only_diffuse_indirect")
+        {
+            flags |= QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT;
+        }
+        else if (tok == "specular" || tok == "only_specular")
+        {
+            flags |= QR_DEBUG_DRAW_ONLY_SPECULAR_BIT;
+        }
+        else if (tok == "unfiltered_direct" || tok == "unfiltered_diffuse_direct")
+        {
+            flags |= QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT;
+        }
+        else if (tok == "unfiltered_indirect" || tok == "unfiltered_diffuse_indirect")
+        {
+            flags |= QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_INDIRECT_BIT;
+        }
+        else if (tok == "unfiltered_specular")
+        {
+            flags |= QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT;
+        }
+        else if (tok == "albedo_white" || tok == "white_albedo")
+        {
+            flags |= QR_DEBUG_DRAW_ALBEDO_WHITE_BIT;
+        }
+        else if (tok == "motion_vectors" || tok == "motion")
+        {
+            flags |= QR_DEBUG_DRAW_MOTION_VECTORS_BIT;
+        }
+        else if (tok == "gradients")
+        {
+            flags |= QR_DEBUG_DRAW_GRADIENTS_BIT;
+        }
+        else if (tok == "q2rtx_core" || tok == "core")
+        {
+            flags |= QR_DEBUG_DRAW_Q2RTX_CORE_BIT;
+        }
+        else if (tok == "god_rays" || tok == "godrays")
+        {
+            flags |= QR_DEBUG_DRAW_GOD_RAYS_BIT;
+        }
+        else if (tok == "stats" || tok == "ray_stats")
+        {
+            flags |= QR_DEBUG_DRAW_STATS_BIT;
+        }
+        else if (tok == "luma")
+        {
+            flags |= QR_DEBUG_DRAW_LUMA_BIT;
+        }
+        else if (tok == "pass_stats")
+        {
+            flags |= QR_DEBUG_DRAW_PASS_STATS_BIT;
+        }
+        else if (tok == "spec_history_len" || tok == "spec_history" ||
+                 tok == "specular_history_len")
+        {
+            flags |= QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT;
+        }
+        else if (tok == "spec_gradient" || tok == "specular_gradient")
+        {
+            flags |= QR_DEBUG_DRAW_SPEC_GRADIENT_BIT;
+        }
+        else
+        {
+            bool allDigits = true;
+            for (char ch : tok)
+            {
+                if (!std::isdigit(static_cast<unsigned char>(ch)))
+                {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (!allDigits)
+            {
+                return 0u;
+            }
+            char *parseEnd = nullptr;
+            const unsigned long long v = std::strtoull(std::string(tok).c_str(), &parseEnd, 10);
+            flags |= static_cast<uint32_t>(v);
+        }
+    }
+    outValid = true;
+    return flags;
+}
+
+std::string FormatQrayDebugDrawFlags(uint32_t flags)
+{
+    if (flags == 0u)
+    {
+        return "off";
+    }
+    struct FlagName
+    {
+        uint32_t bit;
+        const char *name;
+    };
+    static constexpr FlagName kFlags[] = {
+        { QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT, "direct" },
+        { QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "indirect" },
+        { QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, "specular" },
+        { QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT, "unfiltered_direct" },
+        { QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_INDIRECT_BIT, "unfiltered_indirect" },
+        { QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT, "unfiltered_specular" },
+        { QR_DEBUG_DRAW_ALBEDO_WHITE_BIT, "albedo_white" },
+        { QR_DEBUG_DRAW_MOTION_VECTORS_BIT, "motion_vectors" },
+        { QR_DEBUG_DRAW_GRADIENTS_BIT, "gradients" },
+        { QR_DEBUG_DRAW_Q2RTX_CORE_BIT, "q2rtx_core" },
+        { QR_DEBUG_DRAW_GOD_RAYS_BIT, "god_rays" },
+        { QR_DEBUG_DRAW_STATS_BIT, "stats" },
+        { QR_DEBUG_DRAW_LUMA_BIT, "luma" },
+        { QR_DEBUG_DRAW_PASS_STATS_BIT, "pass_stats" },
+        { QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT, "spec_history_len" },
+        { QR_DEBUG_DRAW_SPEC_GRADIENT_BIT, "spec_gradient" },
+    };
+    std::string out;
+    uint32_t remaining = flags;
+    for (const FlagName &f : kFlags)
+    {
+        if ((remaining & f.bit) != 0u)
+        {
+            if (!out.empty())
+            {
+                out.push_back('+');
+            }
+            out += f.name;
+            remaining &= ~f.bit;
+        }
+    }
+    if (remaining != 0u)
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%x", static_cast<unsigned>(remaining));
+        if (!out.empty())
+        {
+            out.push_back('+');
+        }
+        out += buf;
+    }
+    return out;
+}
+
+namespace {
+
+std::string FmtDebugDrawFlags(const QrayRuntimeBridgeState &s)
+{
+    return FormatQrayDebugDrawFlags(s.host.debugDrawFlags);
+}
+bool ParseDebugDrawFlags(const char *text, QrayRuntimeBridgeState &s)
+{
+    bool valid = false;
+    const uint32_t flags = ParseQrayDebugDrawFlags(text, valid);
+    if (!valid)
+    {
+        return false;
+    }
+    s.host.debugDrawFlags = flags;
+    return true;
+}
+
 #define QRAY_BOOL(cvar, edKey, grp, field, dtal, stRebuild, desc) \
     { cvar, edKey, QrayParamGroup::grp, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", desc, dtal, stRebuild, &FmtSettingsBool<&EditorRenderSettings::field>, &ParseSettingsBool<&EditorRenderSettings::field> }
 
@@ -511,7 +746,8 @@ std::vector<QrayParamDesc> BuildParamRegistry()
 
         // 2. GI & Denoiser
         QRAY_FLOAT("qray_denoiser", "rt_denoiser", Gi, denoiser, 0.0, 1.0, false, false, "Enable spatial/temporal path-traced denoiser"),
-        QRAY_FLOAT("qray_gi_level", "rt_gi_level", Gi, giLevel, 0.0, 2.0, false, false, "Global illumination bounce level (0=off, 1=1-bounce, 2=2-bounce)"),
+        QRAY_FLOAT("qray_gi_level", "rt_gi_level", Gi, giLevel, 0.0, 2.0, false, false, "Global illumination bounce level (0=off, 0.5=half-res, 1=1-bounce, 2=2-bounce)"),
+        { "qray_second_bounce", nullptr, QrayParamGroup::Gi, QrayParamType::Int, -1.0f, 1.0f, "-1=auto,0=off,1=on", "Override second indirect bounce independently (at gi_level=2; -1=auto from gi_level>=1.5)", false, false, &FmtHostInt<&QrayHostExtras::secondBounceOverride>, &ParseHostInt<&QrayHostExtras::secondBounceOverride, -1, 1> },
         QRAY_BOOL("qray_restir_gi", "rt_restir_gi", Gi, restirGi, false, false, "Enable ReSTIR GI spatiotemporal indirect resampling"),
         QRAY_BOOL("qray_light_volume", "rt_light_volume", Gi, lightVolume, false, false, "Enable idTech 8 LightVolume irradiance cache"),
         QRAY_FLOAT("qray_light_volume_weight", "rt_light_volume_weight", Gi, lightVolumeWeight, 0.0, 1.0, false, false, "Blend weight of LightVolume indirect lighting contribution"),
@@ -754,6 +990,7 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         // 12. Debug
         QRAY_FLOAT("qray_no_textures", "rt_no_textures", Debug, noTextures, 0.0, 1.0, false, false, "Gray lighting diagnostic mode (1=flat white albedo without textures)"),
         QRAY_BOOL("qray_pause_world", "rt_pause_world", Debug, pauseWorld, false, false, "Freeze animated world effects/textures for inspection"),
+        { "qray_debug_view", nullptr, QrayParamGroup::Debug, QrayParamType::String, 0.0f, 0.0f, nullptr, "GI/denoiser/specular debug draw flags (off, direct, indirect, specular, unfiltered_*, albedo_white, motion_vectors, gradients, stats, luma, pass_stats, spec_history_len, spec_gradient)", false, false, &FmtDebugDrawFlags, &ParseDebugDrawFlags },
     };
 }
 
@@ -825,7 +1062,7 @@ const std::vector<QrayParamGroupMeta> &GetQrayParamGroupMetas()
         { QrayParamGroup::Water, "water", "qray_water", "Water ripples, water/acid absorption tint, caustics" },
         { QrayParamGroup::Materials, "materials", "qray_materials", "Normal strength, emission boost/cap, min roughness, flares" },
         { QrayParamGroup::Physics, "physics", "qray_physics_cfg", "Jolt physics, collision wireframe overlay, ray acoustics/HRTF" },
-        { QrayParamGroup::Debug, "debug", "qray_debug", "Diagnostic gray mode (no textures) and pause world" },
+        { QrayParamGroup::Debug, "debug", "qray_debug", "Diagnostic gray mode, pause world, and GI/denoiser debug draw probes" },
     };
     return kGroups;
 }

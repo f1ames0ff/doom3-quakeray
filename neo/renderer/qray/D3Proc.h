@@ -12,6 +12,28 @@
 
 bool IsDoom3ProcMemory(const std::vector<uint8_t> &bytes);
 
+// 1-bit-per-cluster sky-visibility bitset helpers matching qrUploadClusterSkyVisibility /
+// qrGenerateLocalLightVolumes and LightManager::SetClusterSkyVisibility.
+inline bool D3ClusterSkyVisBit(const std::vector<uint8_t> &skyVis, uint32_t cluster)
+{
+    const size_t byteIdx = static_cast<size_t>(cluster >> 3u);
+    if (byteIdx >= skyVis.size())
+    {
+        return false;
+    }
+    return (skyVis[byteIdx] & static_cast<uint8_t>(1u << (cluster & 7u))) != 0u;
+}
+
+inline void SetD3ClusterSkyVisBit(std::vector<uint8_t> &skyVis, uint32_t cluster)
+{
+    const size_t byteIdx = static_cast<size_t>(cluster >> 3u);
+    if (byteIdx >= skyVis.size())
+    {
+        return;
+    }
+    skyVis[byteIdx] |= static_cast<uint8_t>(1u << (cluster & 7u));
+}
+
 bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
                            EditorScene &scene, std::string &error,
                            const EditorSceneLoadOptions &options);
