@@ -97,9 +97,11 @@ void idRenderWorldLocal::FreeWorld() {
 	interactionAllocator.Shutdown();
 	areaNumRefAllocator.Shutdown();
 
+#ifdef D3_QUAKERAY
 	if ( R_UseQuakeRay() ) {
 		QrayScene_OnWorldFreed( this );
 	}
+#endif
 
 	mapName = "<FREED>";
 }
@@ -517,9 +519,11 @@ bool idRenderWorldLocal::InitFromMap( const char *name ) {
 			TouchWorldModels();
 			AddWorldModelEntities();
 			ClearPortalStates();
+#ifdef D3_QUAKERAY
 			if ( R_UseQuakeRay() ) {
 				QrayScene_OnWorldLoaded( this, filename.c_str() );
 			}
+#endif
 			return true;
 		}
 		common->Printf( "idRenderWorldLocal::InitFromMap: timestamp has changed, reloading.\n" );
@@ -602,9 +606,11 @@ bool idRenderWorldLocal::InitFromMap( const char *name ) {
 
 	AddWorldModelEntities();
 	ClearPortalStates();
+#ifdef D3_QUAKERAY
 	if ( R_UseQuakeRay() ) {
 		QrayScene_OnWorldLoaded( this, filename.c_str() );
 	}
+#endif
 
 	// done!
 	return true;

@@ -38,7 +38,7 @@ jobs:
       run: |
         mkdir build
         cd build
-        cmake -G Ninja -DDEDICATED=ON ../neo/
+        cmake -G Ninja -DDEDICATED=ON -DQUAKERAY=OFF ../neo/
         ninja
     - name: Create testbuild package
       run: |

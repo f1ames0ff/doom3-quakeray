@@ -34,7 +34,7 @@ jobs:
       run: |
         mkdir build
         # Note: not building dedicated server because it's not supported on Macs
-        cmake -DOPENAL_LIBRARY="/opt/homebrew/opt/openal-soft/lib/libopenal.dylib" -DOPENAL_INCLUDE_DIR="/opt/homebrew/opt/openal-soft/include" -S neo/ -B build
+        cmake -DOPENAL_LIBRARY="/opt/homebrew/opt/openal-soft/lib/libopenal.dylib" -DOPENAL_INCLUDE_DIR="/opt/homebrew/opt/openal-soft/include" -DQUAKERAY=OFF -S neo/ -B build
         cmake --build build
     - name: Create testbuild package
       run: |

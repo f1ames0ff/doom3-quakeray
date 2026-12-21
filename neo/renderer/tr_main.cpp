@@ -1137,9 +1137,11 @@ void R_RenderView( viewDef_t *parms ) {
 	// lists
 	R_AddModelSurfaces();
 
+#ifdef D3_QUAKERAY
 	if ( R_UseQuakeRay() ) {
 		QrayDynamics_PrepareOffscreenDynamicModels( tr.viewDef );
 	}
+#endif
 
 	// any viewLight that didn't have visible surfaces can have it's shadows removed
 	R_RemoveUnecessaryViewLights();
