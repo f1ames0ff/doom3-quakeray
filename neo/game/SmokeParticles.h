@@ -82,7 +82,7 @@ public:
 
 	// spits out a particle, returning false if the system will not emit any more particles in the future
 	bool						EmitSmoke( const idDeclParticle *smoke, const int startTime, const float diversity,
-											const idVec3 &origin, const idMat3 &axis );
+											const idVec3 &origin, const idMat3 &axis, const char *sourceEntity = NULL, const char *sourceClass = NULL );
 
 	// free old smokes
 	void						FreeSmokes( void );

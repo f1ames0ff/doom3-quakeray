@@ -43,6 +43,7 @@
 
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayProfiler.h"
 #endif
 
 extern void Com_DrawDhewm3SettingsMenu(); // in framework/dhewm3SettingsMenu.cpp
@@ -368,7 +369,12 @@ void NewFrame()
 	// so ImGui also recognizes internally that all windows are closed
 	// and e.g. ImGuiCond_Appearing works as intended
 	static int framesAfterAllWindowsClosed = 0;
-	if ( openImguiWindows == 0 ) {
+#ifdef D3_QUAKERAY
+	const bool profilerOverlayActive = R_UseQuakeRay() && QrayProfiler_IsOverlayEnabled();
+#else
+	const bool profilerOverlayActive = false;
+#endif
+	if ( openImguiWindows == 0 && !profilerOverlayActive ) {
 		if ( framesAfterAllWindowsClosed > 1 )
 			return;
 		else
@@ -425,6 +431,40 @@ bool keybindModeEnabled = false;
 // returns true if ImGui has handled the event (so it shouldn't be handled by D3)
 bool ProcessEvent(const void* sdlEvent)
 {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() && sdlEvent != nullptr ) {
+		const SDL_Event* qev = (const SDL_Event*)sdlEvent;
+		if ( qev->type == SDL_KEYDOWN ) {
+#if SDL_VERSION_ATLEAST(3, 0, 0)
+			const SDL_Keycode key = qev->key.key;
+			const SDL_Keymod mod = qev->key.mod;
+			const bool ctrlShift = ( mod & ( SDL_KMOD_CTRL | SDL_KMOD_SHIFT ) ) == ( SDL_KMOD_CTRL | SDL_KMOD_SHIFT );
+#else
+			const SDL_Keycode key = qev->key.keysym.sym;
+			const Uint16 mod = qev->key.keysym.mod;
+			const bool ctrlShift = ( mod & ( KMOD_CTRL | KMOD_SHIFT ) ) == ( KMOD_CTRL | KMOD_SHIFT );
+#endif
+			if ( ctrlShift && key == SDLK_p ) {
+				QrayProfiler_ToggleOverlay();
+				return true;
+			}
+			if ( QrayProfiler_IsOverlayEnabled() ) {
+				if ( ctrlShift && key == SDLK_LEFT ) {
+					QrayProfiler_CycleTab( -1 );
+					return true;
+				}
+				if ( ctrlShift && key == SDLK_RIGHT ) {
+					QrayProfiler_CycleTab( 1 );
+					return true;
+				}
+				if ( key >= SDLK_1 && key <= SDLK_6 ) {
+					QrayProfiler_SetTab( (int)( key - SDLK_1 ) );
+					return true;
+				}
+			}
+		}
+	}
+#endif
 	if (openImguiWindows == 0)
 		return false;
 
@@ -572,6 +612,11 @@ void EndFrame()
 		NewFrame();
 	}
 	haveNewFrame = false;
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayProfiler_DrawImGuiOverlay();
+	}
+#endif
 	ImGui::Render();
 
 #ifdef D3_QUAKERAY

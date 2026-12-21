@@ -335,6 +335,7 @@ void RegisterD3EditorFormatAdapter()
     adapter.extraArchiveExtensions = { ".pk4" };
     adapter.extraMapExtensions = { ".proc" };
     adapter.extraModelExtensions = { ".lwo", ".ase", ".md5mesh" };
+    adapter.extraMapExtensions = { ".proc" };
     adapter.extraBaseGameDirs = { "base", "d3xp" };
     adapter.extraModSubdirs = { "d3xp", "materials", "models", "textures" };
     adapter.modDirectoryDescription =

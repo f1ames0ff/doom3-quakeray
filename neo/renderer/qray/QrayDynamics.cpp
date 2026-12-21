@@ -1292,8 +1292,18 @@ void FinalizeDynamicSurfaceEmissionAndFlags(const EditorSceneRuntime &runtime,
     }
     else if (upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
     {
-        upload.flags |= QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT;
-        upload.stainObjectId = entIdx + 1u;
+        const idRenderModel *hModel = entDef ? entDef->parms.hModel : nullptr;
+        const dynamicModel_t dm = hModel ? hModel->IsDynamicModel() : DM_STATIC;
+        const bool isStaticModel = (hModel != nullptr && dm == DM_STATIC);
+        const bool isSkinnedOrCached = (hModel != nullptr && (dm == DM_CONTINUOUS || dm == DM_CACHED));
+        if (QrayDynamics_ShouldReceiveDecals(isStaticModel, isSkinnedOrCached,
+                                             entDef ? entDef->parms.allowSurfaceInViewID : 0,
+                                             entDef ? entDef->parms.weaponDepthHack : false) &&
+            upload.visibilityType == QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0)
+        {
+            upload.flags |= QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT;
+            upload.stainObjectId = entIdx + 1u;
+        }
     }
 }
 
@@ -1307,6 +1317,12 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     if (!mat || !geo || !geo->verts || !geo->indexes || geo->numVerts <= 0 || geo->numIndexes < 3 ||
         !mat->IsDrawn() || mat->IsFogLight() || mat->IsBlendLight() || mat->HasGui() ||
         mat->Spectrum() != 0)
+    {
+        return false;
+    }
+    // FX-01: sprites, beams, flares and particle cards must stay on the raster FX path and
+    // never enter qrUploadGeometry.
+    if (QrayDynamics_IsNonTracedFxDeform(static_cast<int>(mat->Deform())))
     {
         return false;
     }
@@ -1712,30 +1728,6 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     return true;
 }
 
-bool EndsWithInsensitiveAscii(const char *str, const char *suffix)
-{
-    if (!str || !suffix)
-    {
-        return false;
-    }
-    const size_t slen = std::strlen(str);
-    const size_t tlen = std::strlen(suffix);
-    if (slen < tlen)
-    {
-        return false;
-    }
-    const char *tail = str + (slen - tlen);
-    for (size_t i = 0; i < tlen; ++i)
-    {
-        if (std::tolower(static_cast<unsigned char>(tail[i])) !=
-            std::tolower(static_cast<unsigned char>(suffix[i])))
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool IsNonTracedFxModel(const idRenderModel *model)
 {
     if (!model)
@@ -1751,10 +1743,7 @@ bool IsNonTracedFxModel(const idRenderModel *model)
     {
         return false;
     }
-    return idStr::Icmp(name, "_beam") == 0 ||
-           idStr::Icmp(name, "_sprite") == 0 ||
-           idStr::Icmp(name, "_trail") == 0 ||
-           EndsWithInsensitiveAscii(name, ".prt");
+    return QrayDynamics_IsNonTracedFxModelName(name);
 }
 
 bool EntityTouchesConnectedArea(const viewDef_t *vd, const idRenderEntityLocal *entDef)

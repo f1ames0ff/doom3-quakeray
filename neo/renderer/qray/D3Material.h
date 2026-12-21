@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Scene.h"
+#include "EditorMaterial.h"
 
 #include <memory>
 #include <string>
@@ -61,8 +62,11 @@ struct D3MaterialDef
     bool forceOpaque = false;
     bool isDecal = false;
     bool isMirror = false;
+    bool hasCurrentRenderStage = false;
     bool isSky = false;
     bool isWater = false;
+    bool isSlime = false;
+    bool isLava = false;
     bool hasGlassKeyword = false;
     bool isGlass = false;
     bool isLightFixtureNoShadow = false;
@@ -80,6 +84,7 @@ struct D3MaterialDef
     std::vector<D3MaterialStage> stages;
 
     bool HasZeroRenderStages() const;
+    bool IsCurrentRenderDistortionOnly() const;
     bool IsHelperNoDraw() const;
     bool IsFakeLightFlare() const;
     bool IsNonLightDecal() const;
@@ -87,6 +92,24 @@ struct D3MaterialDef
     bool IsOverlayOnly() const;
     std::string PreferredAlbedoExpr() const;
 };
+
+// FX-09: map D3MaterialDef liquid classification to the editor particle medium enum.
+inline EditorParticleMediumType D3MaterialLiquidMedium(const D3MaterialDef &def)
+{
+    if (def.isLava)
+    {
+        return EditorParticleMediumType::Lava;
+    }
+    if (def.isSlime)
+    {
+        return EditorParticleMediumType::Slime;
+    }
+    if (def.isWater)
+    {
+        return EditorParticleMediumType::Water;
+    }
+    return EditorParticleMediumType::None;
+}
 
 class D3MaterialLibrary
 {

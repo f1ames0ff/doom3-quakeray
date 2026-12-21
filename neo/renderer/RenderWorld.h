@@ -428,6 +428,21 @@ public:
 
 	// Text drawing for debug visualization.
 	virtual void			DrawText( const char *text, const idVec3 &origin, float scale, const idVec4 &color, const idMat3 &viewAxis, const int align = 1, const int lifetime = 0, bool depthTest = false ) = 0;
+
+	//-------------- QuakeRay gameplay FX bridge -----------------
+
+	// Emits GPU particles for a Doom 3 particle declaration via the editor-authored binding table.
+	virtual void			QrayGameplayFx_EmitParticleDecl( const char *declName, int startTime,
+														 const char *targetEntity,
+														 const char *targetClass,
+														 const idVec3 &origin, const idMat3 &axis,
+														 bool oneShot, float scale = 1.0f ) = 0;
+
+	// Emits a semantic gameplay event (weapon.muzzleflash, damage.blood, ...).
+	virtual void			QrayGameplayFx_Event( const char *eventName, const char *assetName,
+												  const char *targetEntity, const char *targetClass,
+												  const idVec3 &origin, const idMat3 &axis,
+												  float scale = 1.0f ) = 0;
 };
 
 #endif /* !__RENDERWORLD_H__ */
