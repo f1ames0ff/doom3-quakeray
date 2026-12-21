@@ -52,6 +52,8 @@ struct QrayHostExtras
     int32_t audioAcoustics = 1;
     bool audioAcousticsOverride = false;
     std::array<float, 3> smokeWindDir = { 0.45f, 0.20f, 0.87f };
+    uint32_t debugDrawFlags = 0u;
+    int32_t secondBounceOverride = -1;
 
     bool operator==(const QrayHostExtras &) const = default;
 };
@@ -96,6 +98,10 @@ std::vector<const QrayParamDesc *> GetQrayParamsInGroup(QrayParamGroup group);
 std::string FormatQrayParamDefaultValue(const QrayParamDesc &desc);
 bool ValuesEqualForQrayParam(const QrayParamDesc &desc, const QrayRuntimeBridgeState &a,
                              const QrayRuntimeBridgeState &b);
+
+// Parses and formats QrDebugDrawFlagBits expressions (e.g. "spec_history_len+spec_gradient").
+uint32_t ParseQrayDebugDrawFlags(const char *text, bool &outValid);
+std::string FormatQrayDebugDrawFlags(uint32_t flags);
 
 // Serializes settings into QuakeRay editor config.cfg format (`rt_*` keys).
 std::string SerializeEditorSettingsToConfigText(const EditorRenderSettings &settings,

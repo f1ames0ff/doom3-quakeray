@@ -939,7 +939,7 @@ bool QrayScene_HasAuthoredSky(void)
 bool QrayScene_HasActiveSun(void)
 {
     return g_hasStaticScene &&
-           (g_hasAuthoredSky || g_runtime.sun.enabled ||
+           (g_runtime.sun.enabled ||
             (g_runtime.settings.skyType == QR_SKY_TYPE_PROCEDURAL &&
              g_runtime.settings.timeOfDayEnable));
 }
@@ -1130,6 +1130,11 @@ void QrayScene_ReloadConfigAndSkyFromDisk(void)
     ClearLiveSettingCvarModifiedFlags();
     QrayConsole_SyncCvarsFromRuntime(g_runtime, false);
     QrayGameplayFx_ReloadConfig();
+    if (g_runtime.localLightVolumes.empty())
+    {
+        g_runtime.localLightVolumes = GenerateEditorLocalLightVolumes(g_runtime.scene);
+        g_runtime.hasSavedLocalVolumes = !g_runtime.localLightVolumes.empty();
+    }
     QrayScene_RebuildDtalAndLights(true);
 }
 

@@ -92,9 +92,9 @@ struct Main3DViewSnapshot
 
 Main3DViewSnapshot g_main3DView;
 
-EditorRenderSettings g_editorSettings;
-EditorSunState g_editorSun;
 EditorFrameParams g_frameParams;
+float g_prevFrameTime = -1.0f;
+int g_prevViewId = -1;
 
 // Persistent host readback buffer kept alive strictly longer than QrInstance (Pitfall 27).
 std::vector<uint8_t> g_readbackPixels;
@@ -172,20 +172,35 @@ void Cmd_QrayStats_f(const idCmdArgs &args)
     {
         common->Printf("  LightGrid: enabled=%u sources=%u occupied=%u/%u fast=%u tail=%u build=%.2fms\n",
                        lg.enabled, lg.sources, lg.occupiedCells, lg.cells, lg.fastEntries,
-                       lg.tailEntries, lg.buildMs);
+                       lg.tailEntries, static_cast<double>(lg.buildMs));
     }
 
     QrIdTech8GpuTimings t8{};
     if (qrGetIdTech8GpuTimings(g_instance, &t8) == QR_SUCCESS && t8.valid)
     {
-        common->Printf("  GPU(idTech8): total=%.2fms async=%u lg=%.2fms lv(trace=%.2fms shade=%.2fms integ=%.2fms) wrc=%.2fms fg=%.2fms giDen=%.2fms giUp=%.2fms indSpec(hiz=%.2fms trace=%.2fms up=%.2fms) ssdo(trace=%.2fms den=%.2fms) froxels=%.2fms direct=%.2fms compose=%.2fms fbMB=%.1f\n",
-                       t8.frameTotalMs, static_cast<unsigned>(t8.asyncComputeActive),
-                       t8.lightGridMs, t8.lightVolumeTraceMs, t8.lightVolumeShadeMs,
-                       t8.lightVolumeIntegrateMs, t8.wrcWarmupMs, t8.finalGatherMs,
-                       t8.giDenoiseMs, t8.giUpscaleMs, t8.indSpecHiZMs, t8.indSpecTraceMs,
-                       t8.indSpecUpscaleMs, t8.ssdoTraceMs, t8.ssdoDenoiseMs, t8.froxelsMs,
-                       t8.directRestirMs, t8.streamlinedComposeMs,
+        common->Printf("  GPU(idTech8): total=%.2fms async=%u debugFlags=0x%x fbMB=%.1f\n",
+                       static_cast<double>(t8.frameTotalMs),
+                       static_cast<unsigned>(t8.asyncComputeActive),
+                       static_cast<unsigned>(QrayConsole_GetDebugDrawFlags()),
                        static_cast<double>(t8.framebufferAllocatedBytes) / (1024.0 * 1024.0));
+        common->Printf("    LG=%.2fms LV(trace=%.2f shade=%.2f integ=%.2f) WRC=%.2fms FG=%.2fms GIDen=%.2fms GIUp=%.2fms\n",
+                       static_cast<double>(t8.lightGridMs),
+                       static_cast<double>(t8.lightVolumeTraceMs),
+                       static_cast<double>(t8.lightVolumeShadeMs),
+                       static_cast<double>(t8.lightVolumeIntegrateMs),
+                       static_cast<double>(t8.wrcWarmupMs),
+                       static_cast<double>(t8.finalGatherMs),
+                       static_cast<double>(t8.giDenoiseMs),
+                       static_cast<double>(t8.giUpscaleMs));
+        common->Printf("    IndSpec(hiz=%.2f trace=%.2f up=%.2f) SSDO(trace=%.2f den=%.2f) Frox=%.2fms Direct=%.2fms Compose=%.2fms\n",
+                       static_cast<double>(t8.indSpecHiZMs),
+                       static_cast<double>(t8.indSpecTraceMs),
+                       static_cast<double>(t8.indSpecUpscaleMs),
+                       static_cast<double>(t8.ssdoTraceMs),
+                       static_cast<double>(t8.ssdoDenoiseMs),
+                       static_cast<double>(t8.froxelsMs),
+                       static_cast<double>(t8.directRestirMs),
+                       static_cast<double>(t8.streamlinedComposeMs));
     }
 
     if (fs.gpuTimingValid)
@@ -296,6 +311,48 @@ void Cmd_QrayProbe_f(const idCmdArgs &)
             common->Printf("  LightGrid: enabled=%u sources=%u occupied=%u/%u fast=%u tail=%u\n",
                            lg.enabled, lg.sources, lg.occupiedCells, lg.cells,
                            lg.fastEntries, lg.tailEntries);
+            if (lg.enabled && lg.cells > 0u && lg.occupiedCells > 0u)
+            {
+                uint64_t listIds[32] = {};
+                uint32_t listCount = 0u;
+                uint32_t probeCell = 0u;
+                bool foundCell = false;
+                const uint32_t scanLimit = std::min<uint32_t>(lg.cells, 4096u);
+                for (uint32_t c = 0u; c < scanLimit && !foundCell; ++c)
+                {
+                    listCount = 0u;
+                    if (qrGetLightGridList(g_instance, c, listIds, 32u, &listCount) == QR_SUCCESS &&
+                        listCount > 0u)
+                    {
+                        probeCell = c;
+                        foundCell = true;
+                    }
+                }
+                if (!foundCell)
+                {
+                    listCount = 0u;
+                    qrGetLightGridList(g_instance, 0u, listIds, 32u, &listCount);
+                    probeCell = 0u;
+                }
+                QrLightGridTailEntry tailEntries[16] = {};
+                float tailBeta = 0.0f;
+                uint32_t tailCount = 0u;
+                qrGetLightGridTail(g_instance, probeCell, tailEntries, &tailBeta, 16u, &tailCount);
+                common->Printf("  LightGridSample: cell=%u fast=%u tail=%u beta=%.4f",
+                               probeCell, listCount, tailCount,
+                               static_cast<double>(tailBeta));
+                if (listCount > 0u)
+                {
+                    common->Printf(" ids=[");
+                    for (uint32_t k = 0u; k < std::min<uint32_t>(listCount, 4u); ++k)
+                    {
+                        common->Printf("%s0x%llx", k ? "," : "",
+                                       static_cast<unsigned long long>(listIds[k]));
+                    }
+                    common->Printf("]");
+                }
+                common->Printf("\n");
+            }
         }
     }
 }
@@ -569,6 +626,11 @@ void EndQrayFrameUiOnly()
     BuildEditorFrameParams(uiSettings, sunDir, moonDir, 0.0f, 0.0f, viewerPos, nullptr,
                            g_frameParams);
     RebindFrameParamPointers(uiSettings);
+    float customMinLum = 0.0f;
+    if (QrayScene_HasCustomMinLuminance(&customMinLum))
+    {
+        g_frameParams.tonemap.minAdaptedLuminance = customMinLum;
+    }
 
     const uint32_t evenWidth = static_cast<uint32_t>(std::max(2, glConfig.vidWidth & ~1));
     const uint32_t height = static_cast<uint32_t>(std::max(1, glConfig.vidHeight));
@@ -690,6 +752,20 @@ void EndQrayFrameWorld3D()
     if (QrayScene_HasCustomMinLuminance(&customMinLum))
     {
         g_frameParams.tonemap.minAdaptedLuminance = customMinLum;
+    }
+    const int32_t secondBounceOverride = QrayConsole_GetSecondBounceOverride();
+    if (secondBounceOverride >= 0)
+    {
+        g_frameParams.illumination.enableSecondBounceForIndirect =
+            (secondBounceOverride != 0) ? QR_TRUE : QR_FALSE;
+    }
+
+    QrDrawFrameDebugParams debugParams{};
+    const uint32_t debugDrawFlags = QrayConsole_GetDebugDrawFlags();
+    if (debugDrawFlags != 0u)
+    {
+        debugParams.drawFlags = debugDrawFlags;
+        drawInfo.pDebugParams = &debugParams;
     }
 
     uint64_t ignoreFpvShadowLightId = 0ull;
@@ -1082,6 +1158,8 @@ void QrayBackend_Shutdown(void)
 {
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
+    g_prevFrameTime = -1.0f;
+    g_prevViewId = -1;
     QrayPhysics_Shutdown();
     if (!g_instance)
     {
@@ -1152,6 +1230,8 @@ void QrayBackend_ClearViewPose(void)
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
     g_main3DViewUploadedThisFrame = false;
+    g_prevFrameTime = -1.0f;
+    g_prevViewId = -1;
 }
 
 void QrayBackend_SetSmokeWindDirection(const float dir[3])
@@ -1414,11 +1494,14 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const float rayEnvelopeQu = ComputeD3SceneRayEnvelopeUnits(
                         runtime.scene.boundsMin, runtime.scene.boundsMax, hasSceneBounds,
                         g_main3DView.origin, kEditorUnitsPerMeter);
-                    static float s_prevFrameTime = -1.0f;
-                    const float frameDt = (s_prevFrameTime >= 0.0f && vd->floatTime >= s_prevFrameTime)
-                                              ? std::clamp(vd->floatTime - s_prevFrameTime, 0.001f, 0.05f)
-                                              : (1.0f / 60.0f);
-                    s_prevFrameTime = vd->floatTime;
+                    const int currentViewId = vd->renderView.viewID;
+                    const bool viewIdChanged = (currentViewId != g_prevViewId);
+                    const float frameDt =
+                        (!viewIdChanged && g_prevFrameTime >= 0.0f && vd->floatTime >= g_prevFrameTime)
+                            ? std::clamp(vd->floatTime - g_prevFrameTime, 0.001f, 0.05f)
+                            : (1.0f / 60.0f);
+                    g_prevFrameTime = vd->floatTime;
+                    g_prevViewId = currentViewId;
 
                     const auto t0 = std::chrono::steady_clock::now();
                     runtime.AdvanceCelestialClock(frameDt);

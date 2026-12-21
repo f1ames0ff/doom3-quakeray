@@ -30,6 +30,8 @@ namespace
 bool g_initialized = false;
 bool g_preLoadCaptured = false;
 bool g_hasMapBaseline = false;
+uint32_t g_debugDrawFlags = 0u;
+int32_t g_secondBounceOverride = -1;
 
 std::vector<std::unique_ptr<idCVar>> g_ownedCvars;
 std::deque<std::string> g_cvarDefaultStrings;
@@ -73,6 +75,20 @@ void ArgCompletion_SkyType(const idCmdArgs &args, void (*callback)(const char *s
     }
 }
 
+void ArgCompletion_DebugView(const idCmdArgs &args, void (*callback)(const char *s))
+{
+    static constexpr const char *kViews[] = {
+        "off", "direct", "indirect", "specular", "unfiltered_direct",
+        "unfiltered_indirect", "unfiltered_specular", "albedo_white",
+        "motion_vectors", "gradients", "god_rays", "stats", "luma",
+        "pass_stats", "spec_history_len", "spec_gradient",
+    };
+    for (const char *v : kViews)
+    {
+        callback(va("%s %s", args.Argv(0), v));
+    }
+}
+
 argCompletion_t CompletionForParam(const QrayParamDesc &desc)
 {
     if (std::strcmp(desc.cvarName, "qray_tonemap") == 0)
@@ -82,6 +98,10 @@ argCompletion_t CompletionForParam(const QrayParamDesc &desc)
     if (std::strcmp(desc.cvarName, "qray_sky_type") == 0)
     {
         return ArgCompletion_SkyType;
+    }
+    if (std::strcmp(desc.cvarName, "qray_debug_view") == 0)
+    {
+        return ArgCompletion_DebugView;
     }
     return nullptr;
 }
@@ -163,6 +183,8 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
         host.audioAcousticsOverride = c->GetBool();
     }
     QrayBackend_GetSmokeWindDirection(host.smokeWindDir.data());
+    host.debugDrawFlags = g_debugDrawFlags;
+    host.secondBounceOverride = g_secondBounceOverride;
     return host;
 }
 
@@ -1190,6 +1212,9 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
         runtime.sun = state.sun;
     }
 
+    g_debugDrawFlags = state.host.debugDrawFlags;
+    g_secondBounceOverride = state.host.secondBounceOverride;
+
     const bool syncLegacyUpscaler = QrayScene_HasAuthoredConfig();
     SyncAllQrayCvarsFromState(state);
     PushStateToLegacyCvars(state, syncLegacyUpscaler);
@@ -1263,6 +1288,8 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
 
     runtime.settings = state.settings;
     runtime.sun = state.sun;
+    g_debugDrawFlags = state.host.debugDrawFlags;
+    g_secondBounceOverride = state.host.secondBounceOverride;
     SyncAllQrayCvarsFromState(state);
     PushStateToLegacyCvars(state, upscalerChanged);
 
@@ -1270,4 +1297,14 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
     {
         QrayScene_RebuildDtalAndLights(needStaticRebuild);
     }
+}
+
+uint32_t QrayConsole_GetDebugDrawFlags(void)
+{
+    return g_debugDrawFlags;
+}
+
+int32_t QrayConsole_GetSecondBounceOverride(void)
+{
+    return g_secondBounceOverride;
 }
