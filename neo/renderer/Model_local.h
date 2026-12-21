@@ -316,6 +316,8 @@ public:
 	virtual float				DepthHack() const;
 	virtual int					Memory() const;
 
+	const idDeclParticle *		GetParticleSystem( void ) const { return particleSystem; }
+
 	float						SofteningRadius( const int stage ) const;	// #3878 soft particles
 
 private:

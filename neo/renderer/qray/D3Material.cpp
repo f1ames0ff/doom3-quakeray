@@ -370,6 +370,76 @@ D3MaterialStage::BlendMode ClassifyBlendPair(const std::string &srcLower, const 
     return D3MaterialStage::BlendMode::Custom;
 }
 
+bool IsSolidOrFxMaterialForLiquidHeuristic(const D3MaterialDef &def, const std::string &lowerName)
+{
+    if (def.isDecal || def.noDraw || def.isMirror || def.forceOpaque || def.isSky ||
+        def.isGlass || def.isFogLight || def.isBlendLight || def.isAmbientLight)
+    {
+        return true;
+    }
+    if (lowerName.rfind("textures/decals/", 0) == 0 || lowerName.rfind("decals/", 0) == 0 ||
+        lowerName.rfind("textures/particles/", 0) == 0 || lowerName.rfind("models/", 0) == 0 ||
+        lowerName.rfind("gui/", 0) == 0 || lowerName.rfind("guis/", 0) == 0 ||
+        lowerName.rfind("fogs/", 0) == 0 ||
+        (lowerName.rfind("textures/sfx/", 0) == 0 && lowerName != "textures/sfx/water"))
+    {
+        return true;
+    }
+    static constexpr const char *kSolidKeywords[] = {
+        "rock", "wall", "sign", "trim", "stain", "splat", "spark", "smoke", "particle",
+        "flare", "light", "lamp", "bulb", "pipe", "barrel", "crate", "door", "panel",
+        "metal", "brick", "concrete", "stone", "flesh", "gore", "blood", "burn",
+        "scorch", "explosion", "dust", "steam", "mist", "fog", "cloud", "muzzle",
+        "beam", "trail", "sprite", "blend", "boney", "sharpy", "cracked", "fungus",
+        "moss", "plant", "ivy"
+    };
+    for (const char *kw : kSolidKeywords)
+    {
+        if (ContainsAsciiInsensitive(lowerName, kw))
+        {
+            return true;
+        }
+    }
+    // Solid opaque PBR walls with slime textures (e.g. textures/hell/slime_d05b) are not liquid.
+    if (lowerName.rfind("textures/hell/slime_d", 0) == 0)
+    {
+        return true;
+    }
+    const bool hasExplicitLiquidPath =
+        lowerName.rfind("textures/liquid", 0) == 0 ||
+        lowerName.rfind("textures/pat/slime", 0) == 0 ||
+        lowerName.rfind("textures/pat/patlava", 0) == 0 ||
+        lowerName.rfind("textures/phook/dm3_slime", 0) == 0 ||
+        lowerName.rfind("textures/hell/lava", 0) == 0 ||
+        lowerName.rfind("textures/hell/slime", 0) == 0 ||
+        lowerName.rfind("textures/hell/dirtywater", 0) == 0 ||
+        lowerName.rfind("textures/helld3xp/lava", 0) == 0 ||
+        lowerName.rfind("textures/david/lava", 0) == 0 ||
+        ContainsAsciiInsensitive(lowerName, "/magma") ||
+        lowerName == "textures/sfx/water";
+    if (!hasExplicitLiquidPath)
+    {
+        bool hasLiquidBlend = def.isWater || def.translucent;
+        if (!hasLiquidBlend)
+        {
+            for (const D3MaterialStage &s : def.stages)
+            {
+                if (s.blend == D3MaterialStage::BlendMode::Filter ||
+                    s.blend == D3MaterialStage::BlendMode::Blend)
+                {
+                    hasLiquidBlend = true;
+                    break;
+                }
+            }
+        }
+        if (!hasLiquidBlend)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ApplySurfaceKeywordClassification(D3MaterialDef &def)
 {
     const std::string lowerName = ToLowerAscii(def.name);
@@ -390,11 +460,26 @@ void ApplySurfaceKeywordClassification(D3MaterialDef &def)
     {
         def.isFogLight = true;
     }
-    if (!def.isSky && (ContainsAsciiInsensitive(lowerName, "/water") ||
-                       ContainsAsciiInsensitive(lowerName, "slime") ||
-                       ContainsAsciiInsensitive(lowerName, "liquid")))
+    if (!IsSolidOrFxMaterialForLiquidHeuristic(def, lowerName))
     {
-        def.isWater = true;
+        if (ContainsAsciiInsensitive(lowerName, "lava") ||
+            ContainsAsciiInsensitive(lowerName, "magma"))
+        {
+            def.isLava = true;
+            def.isWater = true;
+        }
+        else if (ContainsAsciiInsensitive(lowerName, "slime") ||
+                 ContainsAsciiInsensitive(lowerName, "acid") ||
+                 ContainsAsciiInsensitive(lowerName, "toxic"))
+        {
+            def.isSlime = true;
+            def.isWater = true;
+        }
+        else if (ContainsAsciiInsensitive(lowerName, "/water") ||
+                 ContainsAsciiInsensitive(lowerName, "liquid"))
+        {
+            def.isWater = true;
+        }
     }
     const bool isGlassExcluded =
         def.isSky || def.isDecal || def.isWater || def.isMirror || def.forceOpaque ||
@@ -621,6 +706,10 @@ void ParseStageBlock(TokenCursor &cur, D3MaterialDef &def)
         }
     }
 
+    if (stage.usesCurrentRender)
+    {
+        def.hasCurrentRenderStage = true;
+    }
     if (skipCondition || stage.usesCurrentRender)
     {
         return;
@@ -1196,10 +1285,39 @@ bool IsDoom3ToolNoDrawMaterialName(const std::string &normName)
 
 bool D3MaterialDef::HasZeroRenderStages() const
 {
-    return !isImplicitFallback && !hasAnyStageBlock && diffuseMap.empty() && bumpMap.empty() &&
+    return !isImplicitFallback && !hasAnyStageBlock &&
+           diffuseMap.empty() && bumpMap.empty() &&
            specularMap.empty() && emissiveMap.empty() && skyCubeMap.empty() &&
            envCubeMap.empty() && stages.empty() && !isSky && !isMirror && !isWater &&
            !isGlass && !isFogLight && !isBlendLight && !isAmbientLight;
+}
+
+bool D3MaterialDef::IsCurrentRenderDistortionOnly() const
+{
+    if (!hasCurrentRenderStage || isImplicitFallback || isSky || isMirror || isWater ||
+        isGlass || isDecal || isLightFixtureNoShadow || isFogLight || isBlendLight ||
+        isAmbientLight)
+    {
+        return false;
+    }
+    if (!diffuseMap.empty() || !bumpMap.empty() || !specularMap.empty() ||
+        !skyCubeMap.empty() || !envCubeMap.empty() || !editorImage.empty())
+    {
+        return false;
+    }
+    for (const D3MaterialStage &s : stages)
+    {
+        if (s.usesCurrentRender || s.isNoDraw || s.mapExpr.empty() ||
+            s.blend == D3MaterialStage::BlendMode::Add ||
+            (s.stageKind != "diffusemap" && s.stageKind != "bumpmap" &&
+             s.stageKind != "specularmap" && s.blend == D3MaterialStage::BlendMode::None &&
+             s.maskColor))
+        {
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 bool D3MaterialDef::IsHelperNoDraw() const

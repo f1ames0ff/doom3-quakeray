@@ -1023,7 +1023,8 @@ public:
             return;
         }
         const D3MaterialDef matDef = ResolveMaterial(materialName);
-        if (matDef.IsHelperNoDraw() || matDef.IsFakeLightFlare() || matDef.spectrum != 0)
+        if (matDef.IsHelperNoDraw() || matDef.IsFakeLightFlare() || matDef.spectrum != 0 ||
+            matDef.IsCurrentRenderDistortionOnly())
         {
             return;
         }
@@ -1671,6 +1672,54 @@ void AppendLightsFromEntities(const std::vector<MapEntity> &entities, const Edit
     }
 }
 
+// Map FX points (func_emitter / func_fx / func_smoke) shown in the editor's FX marker list so
+// each one can be replaced with an authored emitter preset.
+void AppendD3FxMarkers(const std::vector<MapEntity> &entities, EditorScene &scene)
+{
+    scene.spriteMarkers.clear();
+    for (const MapEntity &ent : entities)
+    {
+        const std::string cls = ToLowerAscii(ent.Get("classname"));
+        std::string asset;
+        if (cls == "func_emitter")
+        {
+            asset = ent.Get("model");
+        }
+        else if (cls == "func_fx")
+        {
+            asset = ent.Get("fx");
+        }
+        else if (cls == "func_smoke")
+        {
+            asset = ent.Get("smoke");
+        }
+        else
+        {
+            continue;
+        }
+        if (asset.empty() || !ent.Has("origin"))
+        {
+            continue;
+        }
+
+        EditorSpriteMarker marker;
+        marker.className = ent.Get("classname");
+        marker.spriteModel = asset;
+        marker.groupTag = asset;
+        ParseVec3String(ent.Get("origin"), marker.origin);
+
+        float rot[3][3];
+        if (ParseDoom3RotationOrAngle(ent, rot))
+        {
+            // Local Z (up) axis is the emission direction.
+            marker.direction[0] = rot[2][0];
+            marker.direction[1] = rot[2][1];
+            marker.direction[2] = rot[2][2];
+        }
+        scene.spriteMarkers.push_back(std::move(marker));
+    }
+}
+
 void PopulateProcGeometryFromVerts(const ProcSurface &surf, std::vector<QrVertex> &outVerts)
 {
     outVerts.resize(surf.verts.size());
@@ -2104,6 +2153,8 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
 
         BakeStaticMapEntities(entities, namedSubmodels, options, sourceName,
                               options.includeInlineSubmodels, &builder, nullptr);
+
+        AppendD3FxMarkers(entities, scene);
 
         // Strict Pitfall 3/4 compliance: populate scene.lights ONLY when parseBspLights == true
         if (options.parseBspLights)

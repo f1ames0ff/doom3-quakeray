@@ -163,7 +163,7 @@ idSmokeParticles::EmitSmoke
 Called by game code to drop another particle into the list
 ================
 */
-bool idSmokeParticles::EmitSmoke( const idDeclParticle *smoke, const int systemStartTime, const float diversity, const idVec3 &origin, const idMat3 &axis ) {
+bool idSmokeParticles::EmitSmoke( const idDeclParticle *smoke, const int systemStartTime, const float diversity, const idVec3 &origin, const idMat3 &axis, const char *sourceEntity, const char *sourceClass ) {
 	bool	continues = false;
 
 	if ( !smoke ) {
@@ -182,6 +182,12 @@ bool idSmokeParticles::EmitSmoke( const idDeclParticle *smoke, const int systemS
 	assert( gameLocal.time == 0 || systemStartTime <= gameLocal.time );
 	if ( systemStartTime > gameLocal.time ) {
 		return false;
+	}
+
+	if ( gameRenderWorld ) {
+		gameRenderWorld->QrayGameplayFx_EmitParticleDecl( smoke->GetName(), systemStartTime,
+														  sourceEntity, sourceClass, origin, axis,
+														  systemStartTime == gameLocal.time, 1.0f );
 	}
 
 	idRandom steppingRandom( 0xffff * diversity );

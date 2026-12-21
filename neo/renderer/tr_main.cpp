@@ -38,8 +38,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
+#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDynamics.h"
+#endif
 
 //====================================================================
 
@@ -1137,9 +1139,11 @@ void R_RenderView( viewDef_t *parms ) {
 	// lists
 	R_AddModelSurfaces();
 
+#ifdef D3_QUAKERAY
 	if ( R_UseQuakeRay() ) {
 		QrayDynamics_PrepareOffscreenDynamicModels( tr.viewDef );
 	}
+#endif
 
 	// any viewLight that didn't have visible surfaces can have it's shadows removed
 	R_RemoveUnecessaryViewLights();

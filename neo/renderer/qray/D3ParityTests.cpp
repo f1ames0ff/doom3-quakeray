@@ -6,6 +6,7 @@
 #include "D3Model.h"
 #include "D3Proc.h"
 #include "D3QrayParamRegistry.h"
+#include "QrayGpuContextCore.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
@@ -14,13 +15,21 @@
 #include "EditorSettings.h"
 #include "EditorSpatial.h"
 #include "QrayBackend.h"
+#include "QrayDecals.h"
+#include "QrayDynamics.h"
+#include "QrayEffects.h"
+#include "QrayGameplayFx.h"
 #include "Scene.h"
 
+#include <EditorMaterial.h>
+#include <EditorSceneRuntime.h>
 #include <qray/audio_acoustics.h>
 #include <qray/effects_policy.h>
+#include <qray/level_effects.h>
 #include <qray/mesh_cut.h>
 #include <qray/physics.h>
 #include <qray/rig.h>
+#include <qray/sprite_effects.h>
 
 #include <algorithm>
 #include <array>
@@ -29,6 +38,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -3177,6 +3187,29 @@ void RunRealDoom3Checks()
                "Doom 3 pure additive textures/particles/duffybolt3 classified as overlay-only");
         Expect(bulb03 && bulb03->isLightFixtureNoShadow,
                "Doom 3 textures/base_light/bulb03 classified as isLightFixtureNoShadow");
+        const D3MaterialDef *vpstatic = matLib->Find("textures/sfx/vpstatic");
+        Expect(vpstatic && vpstatic->hasCurrentRenderStage && vpstatic->IsCurrentRenderDistortionOnly(),
+               "Doom 3 textures/sfx/vpstatic classified as IsCurrentRenderDistortionOnly (no purple overlay)");
+        const D3MaterialDef *sharprockLava = matLib->Find("textures/rock/sharprocklava");
+        const D3MaterialDef *lavaTrimDecal = matLib->Find("textures/decals/lava_trim");
+        const D3MaterialDef *slimeStainDecal = matLib->Find("textures/decals/mcu_slimestain");
+        const D3MaterialDef *bloodWaterParticles = matLib->Find("textures/particles/bloodwater");
+        const D3MaterialDef *lavaBallsModel = matLib->Find("models/mapobjects/lavaballs/oneball");
+        const D3MaterialDef *slimeWall = matLib->Find("textures/hell/slime_dblood_wall01");
+        const D3MaterialDef *lfWallLava = matLib->Find("textures/hell/lfwall27alava");
+        const D3MaterialDef *realHellLava = matLib->Find("textures/hell/lava1");
+        const D3MaterialDef *realHellSlime = matLib->Find("textures/hell/slime");
+        Expect(sharprockLava && !sharprockLava->isLava && !sharprockLava->isWater &&
+                   lavaTrimDecal && !lavaTrimDecal->isLava && !lavaTrimDecal->isWater &&
+                   slimeStainDecal && !slimeStainDecal->isSlime && !slimeStainDecal->isWater &&
+                   bloodWaterParticles && !bloodWaterParticles->isWater &&
+                   lavaBallsModel && !lavaBallsModel->isLava && !lavaBallsModel->isWater &&
+                   slimeWall && !slimeWall->isSlime && !slimeWall->isWater &&
+                   lfWallLava && !lfWallLava->isLava && !lfWallLava->isWater,
+               "Doom 3 solid rocks/decals/particles/models/walls not misclassified as liquids");
+        Expect(realHellLava && realHellLava->isLava && realHellLava->isWater &&
+                   realHellSlime && realHellSlime->isSlime && realHellSlime->isWater,
+               "Doom 3 real textures/hell/lava1 and textures/hell/slime stay classified as liquids");
         RunRealMirrorAndGlassMaterialChecks(*matLib);
         RunRealBurnawayFanventBioscannerChecks(assets, *matLib);
         RunRealDefaultPbrMapChecks(assets, *matLib);
@@ -4666,6 +4699,10 @@ textures/test/heat_haze
     Expect(hazeDef && hazeDef->hasAnyStageBlock && !hazeDef->HasZeroRenderStages() &&
                !hazeDef->IsHelperNoDraw(),
            "heatHaze with _currentRender stage block NOT misclassified as zero-stage helper");
+    Expect(hazeDef && hazeDef->IsCurrentRenderDistortionOnly(),
+           "heatHaze _currentRender-only material classified as IsCurrentRenderDistortionOnly");
+    Expect(!implicitDef.IsCurrentRenderDistortionOnly(),
+           "implicit fallback material is not IsCurrentRenderDistortionOnly");
     Expect(!implicitDef.HasZeroRenderStages() && !implicitDef.IsHelperNoDraw(),
            "implicit fallback texture material preserved (!IsHelperNoDraw)");
 
@@ -6918,6 +6955,1263 @@ nodes { 1
     }
 }
 
+// ---------------------------------------------------------------------------
+// Particles, volumetric smoke, vector fields, decals & level FX parity tests
+// (FX-01..FX-10 of docs/features/particles-fx-and-decals.md).
+// ---------------------------------------------------------------------------
+void RunParticlesFxAndDecalsParityTests()
+{
+    std::cout << "\n=== Particles, FX & Decals Parity Tests (FX-01..FX-10) ===\n";
+
+    // FX-10: Runtime::ShouldHide hides replaced sprites; TakeBursts drains BurstOnSpawn bursts.
+    {
+        qray::fx::Runtime rt;
+        qray::fx::SpriteRule rule;
+        rule.asset = "textures/particles/steam";
+        rule.enabled = true;
+        rule.hideSprite = true;
+        rule.keepSpriteLight = false;
+        rule.tracking = qray::fx::Tracking::BurstOnSpawn;
+        rule.effect.smoke.enabled = true;
+        rule.effect.smoke.burstCount = 4.0f;
+        rule.effect.smoke.spawnRate = 0.0f;
+        rule.effect.smoke.originJitter = 0.0f;
+        rule.effect.smoke.lifetimeMin = 1.0f;
+        rule.effect.smoke.lifetimeMax = 1.0f;
+        rule.effect.smoke.sizeStart = 0.25f;
+        rule.effect.smoke.sizeEnd = 1.0f;
+        rule.effect.smoke.alpha = 0.8f;
+        rule.effect.smoke.density = 1.5f;
+        rule.effect.gpu.enabled = true;
+        rule.effect.gpu.burst.count = 0u; // Runtime substitutes its default burst count.
+        rt.SetRules({ rule }, {});
+
+        const float origin[3] = { 1.0f, 2.0f, 3.0f };
+        bool keepLight = true;
+        Expect(rt.ShouldHide("textures/particles/steam", origin, &keepLight) && !keepLight,
+               "FX-10: levelEffectsRuntime.ShouldHide hides replaced sprite and honors keepSpriteLight=false");
+        Expect(!rt.ShouldHide("textures/particles/spark", origin, &keepLight),
+               "FX-10: levelEffectsRuntime.ShouldHide keeps unmatched sprites");
+
+        // Suppression zone variant hides matching sprites within radius only.
+        qray::fx::SuppressionZone zone;
+        zone.origin = { 1.0f, 2.0f, 3.0f };
+        zone.radius = 1.5f;
+        zone.spriteFilter = "particles/steam";
+        zone.keepSpriteLight = true;
+        rt.SetSuppressionZones({ zone });
+        rt.SetRules({}, {});
+        const float nearOrigin[3] = { 1.5f, 2.0f, 3.0f };
+        const float farOrigin[3] = { 9.0f, 2.0f, 3.0f };
+        Expect(rt.ShouldHide("textures/particles/steam", nearOrigin, &keepLight) && keepLight,
+               "FX-10: suppression zone hides matching sprite inside radius and honors keepSpriteLight=true");
+        Expect(!rt.ShouldHide("textures/particles/steam", farOrigin, &keepLight),
+               "FX-10: suppression zone leaves sprites outside radius visible");
+        rt.SetSuppressionZones({});
+        rt.SetRules({ rule }, {});
+
+        qray::fx::Observation obs;
+        obs.asset = "textures/particles/steam";
+        obs.instanceId = 42u;
+        obs.origin[0] = 1.0f;
+        obs.origin[1] = 2.0f;
+        obs.origin[2] = 3.0f;
+        obs.alpha = 1.0f;
+        obs.cluster = 7u;
+        const float cam[3] = { 0.0f, 0.0f, 0.0f };
+        rt.SeedRandom(1234u);
+        rt.Step(0.0, 0.016f, false, cam, &obs, 1u);
+        std::vector<QrParticleBurstInfo> bursts = rt.TakeBursts();
+        Expect(bursts.size() == 1u && bursts[0].count >= 1u &&
+                   std::fabs(bursts[0].origin.data[0] - 1.0f) < 1e-3f &&
+                   std::fabs(bursts[0].origin.data[1] - 2.0f) < 1e-3f &&
+                   std::fabs(bursts[0].origin.data[2] - 3.0f) < 1e-3f,
+               "FX-10: BurstOnSpawn emits one GPU burst in meters on first observation");
+        Expect(rt.TakeBursts().empty(), "FX-10: TakeBursts drains pending BurstOnSpawn bursts");
+        rt.Step(0.016, 0.016f, false, cam, &obs, 1u);
+        Expect(rt.TakeBursts().empty(),
+               "FX-10: BurstOnSpawn does not re-emit bursts for the same live sprite instance");
+
+        // FX-06: volumetric smoke vertex packing + back-to-front ordering.
+        std::vector<qray::fx::Runtime::SmokeBatch> batches;
+        rt.BuildSmokeBatches(batches);
+        size_t totalVerts = 0u;
+        bool packingOk = !batches.empty();
+        for (const auto &b : batches)
+        {
+            totalVerts += b.vertices.size();
+            for (size_t i = 0; i < b.vertices.size(); ++i)
+            {
+                const QrVertex &v = b.vertices[i];
+                const bool cornerOk =
+                    (v.texCoord[0] == -1.0f || v.texCoord[0] == 1.0f) &&
+                    (v.texCoord[1] == -1.0f || v.texCoord[1] == 1.0f);
+                const bool ageOk = v.normal[0] >= 0.0f && v.normal[0] <= 1.0f;
+                const bool sizeOk = v.normal[1] > 0.0f;
+                const bool seedOk = v.normal[2] >= 0.0f && v.normal[2] <= 1.0f;
+                const bool alphaOk = std::fabs(v.texCoordLayer1[0] - 0.8f) < 1e-4f;
+                const bool densityOk = std::fabs(v.texCoordLayer1[1] - 1.5f) < 1e-4f;
+                const bool posOk = std::fabs(v.position[0] - 1.0f) < 0.5f &&
+                                   std::fabs(v.position[1] - 2.0f) < 0.5f &&
+                                   std::fabs(v.position[2] - 3.0f) < 0.5f;
+                const bool clusterOk = v.cluster == 7u;
+                if (!cornerOk || !ageOk || !sizeOk || !seedOk || !alphaOk || !densityOk ||
+                    !posOk || !clusterOk)
+                {
+                    packingOk = false;
+                }
+            }
+        }
+        Expect(totalVerts == 4u * 6u,
+               "FX-06: four BurstOnSpawn smoke puffs pack exactly 6 vertices each");
+        Expect(packingOk,
+               "FX-06: smoke vertex packing uses center-position m, texCoord [-1..1], "
+               "normal={age01,sizeMeters,seed}, texCoordLayer1={alpha,density}, cluster");
+
+        // Back-to-front: two puffs at distinct depths must be ordered farthest first.
+        qray::fx::Runtime depthRt;
+        qray::fx::SpriteRule depthRule;
+        depthRule.asset = "textures/particles/depthtest";
+        depthRule.enabled = true;
+        depthRule.hideSprite = false;
+        depthRule.tracking = qray::fx::Tracking::BurstOnSpawn;
+        depthRule.effect.smoke.enabled = true;
+        depthRule.effect.smoke.burstCount = 1.0f;
+        depthRule.effect.smoke.spawnRate = 0.0f;
+        depthRule.effect.smoke.originJitter = 0.0f;
+        depthRule.effect.smoke.speedMin = 0.0f;
+        depthRule.effect.smoke.speedMax = 0.0f;
+        depthRule.effect.smoke.lifetimeMin = 2.0f;
+        depthRule.effect.smoke.lifetimeMax = 2.0f;
+        depthRt.SetRules({ depthRule }, {});
+        qray::fx::Observation depthObs[2];
+        depthObs[0].asset = "textures/particles/depthtest";
+        depthObs[0].instanceId = 101u;
+        depthObs[0].origin[2] = 1.0f; // near camera at z=0
+        depthObs[0].alpha = 1.0f;
+        depthObs[1].asset = "textures/particles/depthtest";
+        depthObs[1].instanceId = 102u;
+        depthObs[1].origin[2] = 9.0f; // far from camera
+        depthObs[1].alpha = 1.0f;
+        const float camOrigin[3] = { 0.0f, 0.0f, 0.0f };
+        depthRt.SeedRandom(99u);
+        depthRt.Step(0.0, 0.016f, false, camOrigin, depthObs, 2u);
+        std::vector<qray::fx::Runtime::SmokeBatch> depthBatches;
+        depthRt.BuildSmokeBatches(depthBatches);
+        float prevDistSq = std::numeric_limits<float>::infinity();
+        bool sortedBackToFront = true;
+        size_t puffCount = 0u;
+        for (const auto &b : depthBatches)
+        {
+            for (size_t i = 0; i + 5u < b.vertices.size(); i += 6u)
+            {
+                const QrVertex &v = b.vertices[i];
+                const float d2 = v.position[0] * v.position[0] + v.position[1] * v.position[1] +
+                                 v.position[2] * v.position[2];
+                if (d2 > prevDistSq + 1e-4f)
+                {
+                    sortedBackToFront = false;
+                }
+                prevDistSq = d2;
+                ++puffCount;
+            }
+        }
+        Expect(puffCount == 2u && sortedBackToFront,
+               "FX-06: BuildSmokeBatches sorts puffs strictly back-to-front by camera distance");
+    }
+
+    // FX-03: darken blend factor pairs (incl. ZERO/ONE_MINUS_SRC_ALPHA for plasma_burn/ballburn01).
+    {
+        using namespace QrayEffects;
+        Expect(IsDarkenBlend(QR_BLEND_FACTOR_ZERO, QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR),
+               "FX-03: ZERO / ONE_MINUS_SRC_COLOR classified as darken blend");
+        Expect(IsDarkenBlend(QR_BLEND_FACTOR_ZERO, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA),
+               "FX-03: ZERO / ONE_MINUS_SRC_ALPHA (plasma_burn, ballburn01) classified as darken blend");
+        Expect(IsDarkenBlend(QR_BLEND_FACTOR_DST_COLOR, QR_BLEND_FACTOR_ZERO),
+               "FX-03: DST_COLOR / ZERO classified as darken blend");
+        Expect(!IsDarkenBlend(QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA),
+               "FX-03: SRC_ALPHA / ONE_MINUS_SRC_ALPHA is not a darken blend");
+        Expect(!IsDarkenBlend(QR_BLEND_FACTOR_ONE, QR_BLEND_FACTOR_ONE),
+               "FX-03: ONE / ONE additive is not a darken blend");
+
+        // Uniform per-surface offset along normalize(vieworg - centroid): all vertices move identically.
+        float quad[4][3] = {
+            { 9.0f, -1.0f, -1.0f },
+            { 11.0f, -1.0f, -1.0f },
+            { 11.0f, 1.0f, 1.0f },
+            { 9.0f, 1.0f, 1.0f },
+        };
+        const float vieworg[3] = { 0.0f, 0.0f, 0.0f };
+        const float bias = 0.5f;
+        ApplyUniformCentroidOffset(quad, 4, vieworg, bias);
+        bool uniformDelta = true;
+        for (int i = 0; i < 4; ++i)
+        {
+            const float dx = quad[i][0] - (i == 0 || i == 3 ? 9.0f : 11.0f);
+            const float dy = quad[i][1] - (i < 2 ? -1.0f : 1.0f);
+            const float dz = quad[i][2] - (i == 0 || i == 1 ? -1.0f : 1.0f);
+            if (std::fabs(dx - (-bias)) > 1e-4f || std::fabs(dy) > 1e-4f ||
+                std::fabs(dz) > 1e-4f)
+            {
+                uniformDelta = false;
+            }
+        }
+        Expect(uniformDelta,
+               "FX-03: ApplyUniformCentroidOffset moves all vertices by identical vector toward vieworg");
+
+        const char *const fakeShadowNames[] = {
+            "textures/sfx/markshadow", "models/monsters/imp/blobshadow",
+            "textures/sfx/roundshadow", "textures/sfx/projectionshadow",
+            "textures/sfx/shadow",
+        };
+        bool allFakeShadows = true;
+        for (const char *name : fakeShadowNames)
+        {
+            if (!IsFakeBlobShadowName(name))
+            {
+                allFakeShadows = false;
+            }
+        }
+        Expect(allFakeShadows && !IsFakeBlobShadowName("textures/decals/scorch") &&
+                   !IsFakeBlobShadowName("textures/sfx/beam"),
+               "FX-03: fake blob shadows (markShadow, textures/sfx/shadow, ...) classified and dropped");
+    }
+
+    // FX-04: particle/sprite keyword coverage, zeroed RGBA guard, env/cubemap exclusion.
+    {
+        using namespace QrayEffects;
+        const char *const positiveNames[] = {
+            "textures/particles/explosion1", "textures/sfx/blastwave", "textures/particles/bolt1",
+            "textures/sfx/arc", "textures/sfx/electric", "textures/particles/lightning",
+            "textures/sfx/shock", "textures/sfx/corona", "textures/sfx/glow",
+            "textures/particles/fireball", "textures/sfx/bfgbore", "textures/particles/rocket1",
+            "textures/sfx/trail", "textures/particles/barrelpoof",
+        };
+        bool allPositive = true;
+        for (const char *name : positiveNames)
+        {
+            if (!MatchesParticleOrSpriteKeywords(name))
+            {
+                allPositive = false;
+            }
+        }
+        Expect(allPositive,
+               "FX-04: particle/sprite keywords cover explosion, blast, bolt, arc, electric, "
+               "lightning, shock, corona, glow, fireball, bfg, rocket, trail");
+        Expect(!MatchesParticleOrSpriteKeywords("textures/base_wall/techpanel1"),
+               "FX-04: normal opaque wall fail-closed stays non-particle");
+        Expect(IsEnvOrCubemapShellName("textures/sfx/env_shell") &&
+                   IsEnvOrCubemapShellName("models/weapons/cubemap") &&
+                   !IsEnvOrCubemapShellName("textures/particles/spark"),
+               "FX-04: env/cubemap shells are identified and excluded from noise cleanup");
+        const unsigned char zeroRgba[4] = { 0u, 0u, 0u, 0u };
+        const unsigned char whiteRgba[4] = { 255u, 255u, 255u, 255u };
+        Expect(IsZeroedVertexRgba(zeroRgba) && !IsZeroedVertexRgba(whiteRgba),
+               "FX-04: zeroed vertex RGBA detected for SVC_MODULATE guard");
+    }
+
+    // FX-05: lit particle smokeLook is non-zero with debug flag 0; self-lit cluster == QR_CLUSTER_NONE.
+    {
+        using namespace QrayEffects;
+        const QrFloat4D look = LitParticleSmokeLook();
+        Expect(look.data[0] == 0.0f,
+               "FX-05: lit particle smokeLook data[0] == 0 (no false-color debug mode)");
+        Expect(look.data[1] > 0.0f && look.data[2] > 0.0f && look.data[3] > 0.0f,
+               "FX-05: lit particle smokeLook directGain/lightGain/lightFloor are non-zero");
+        Expect(LitParticlePipelineState(true, true) ==
+                   (QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                    QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE),
+               "FX-05: lit particle pipeline state sets PARTICLE | PARTICLE_SPRITE");
+        Expect(LitParticlePipelineState(false, true) ==
+                   QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE,
+               "FX-05: lighting-disabled particle pipeline state keeps PARTICLE_SPRITE only");
+        Expect(SelfLitCluster() == QR_CLUSTER_NONE && QR_CLUSTER_NONE == (~0u),
+               "FX-05: self-lit sparks use QR_CLUSTER_NONE (~0u)");
+    }
+
+    // FX-06: smoke pipeline state mutual exclusion and helper defaults.
+    {
+        using namespace QrayEffects;
+        const uint32_t smoke = SmokePipelineState(
+            QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE |
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST);
+        Expect((smoke & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0u &&
+                   (smoke & (QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                             QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE |
+                             QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY)) == 0u &&
+                   (smoke & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST) != 0u,
+               "FX-06: SMOKE state is strictly exclusive of PARTICLE/PARTICLE_SPRITE/DEPTH_ONLY");
+        const QrFloat4D noise = DefaultSmokeNoise();
+        const QrFloat4D look = DefaultSmokeLook();
+        Expect(noise.data[0] == 2.0f && noise.data[1] == 4.0f && noise.data[2] == 4.0f &&
+                   std::fabs(noise.data[3] - 0.2f) < 1e-5f,
+               "FX-06: default smokeNoise == {2, 4, 4, 0.2}");
+        Expect(look.data[0] == 1.0f && look.data[1] == 0.25f && look.data[2] == 2.0f &&
+                   look.data[3] == 1.0f,
+               "FX-06: default smokeLook == {1, 0.25, 2, 1}");
+        const QrVertex sv = SmokeVertex(1.5f, -2.0f, 3.25f, 1.0f, -1.0f, 0.4f, 0.8f, 0.33f,
+                                        0.7f, 1.25f, 0x11223344u, QR_CLUSTER_NONE);
+        Expect(sv.position[0] == 1.5f && sv.position[1] == -2.0f && sv.position[2] == 3.25f &&
+                   sv.texCoord[0] == 1.0f && sv.texCoord[1] == -1.0f &&
+                   sv.normal[0] == 0.4f && sv.normal[1] == 0.8f && sv.normal[2] == 0.33f &&
+                   sv.texCoordLayer1[0] == 0.7f && sv.texCoordLayer1[1] == 1.25f &&
+                   sv.packedColor == 0x11223344u && sv.cluster == QR_CLUSTER_NONE,
+               "FX-06: SmokeVertex packs center m, [-1..1] corners, {age01,size,seed}, {alpha,density}");
+    }
+
+    // FX-07/FX-08/FX-09: gameplay emitter lightStyle reset and built-in preset media flags.
+    {
+        QrParticleEmitterInfo info{};
+        info.lightStyleIndex = 3u;
+        info.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST;
+        info.lightStyleThreshold = 0.5f;
+        info.lightStyleCooldown = 0.25f;
+        QrayGameplayFx_ResetGameplayEmitterLightStyle(info);
+        Expect(info.lightStyleIndex == QR_PARTICLE_NO_LIGHT_STYLE &&
+                   info.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_NONE &&
+                   info.lightStyleThreshold == 0.0f && info.lightStyleCooldown == 0.0f,
+               "FX-07: gameplay emitter resets lightStyleIndex to QR_PARTICLE_NO_LIGHT_STYLE and clears sticky fields");
+
+        EditorParticleEmitterDef em;
+        em.affectedByVectorFields = false;
+        em.affectedByMedia = false;
+        em.extinguishInLiquid = false;
+        QrayGameplayFx_ApplySparkFireMediumFlags(em);
+        Expect(em.affectedByVectorFields && em.affectedByMedia && em.extinguishInLiquid,
+               "FX-08/09: spark/fire presets enable affectedByVectorFields, affectedByMedia, extinguishInLiquid");
+    }
+
+    // FX-09: D3MaterialDef lava/slime/water classification -> liquid medium mapping.
+    {
+        D3MaterialDef lavaDef;
+        lavaDef.name = "textures/liquids/lava1";
+        lavaDef.isLava = true;
+        lavaDef.isWater = true;
+        D3MaterialDef slimeDef;
+        slimeDef.name = "textures/liquids/slime1";
+        slimeDef.isSlime = true;
+        slimeDef.isWater = true;
+        D3MaterialDef waterDef;
+        waterDef.name = "textures/liquids/water1";
+        waterDef.isWater = true;
+        D3MaterialDef solidDef;
+        solidDef.name = "textures/base_wall/tech1";
+        Expect(D3MaterialLiquidMedium(lavaDef) == EditorParticleMediumType::Lava &&
+                   D3MaterialLiquidMedium(slimeDef) == EditorParticleMediumType::Slime &&
+                   D3MaterialLiquidMedium(waterDef) == EditorParticleMediumType::Water &&
+                   D3MaterialLiquidMedium(solidDef) == EditorParticleMediumType::None,
+               "FX-09: D3MaterialLiquidMedium maps isLava/isSlime/isWater to Lava/Slime/Water/None");
+
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() / "qray_d3_fx09_tests";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir / "materials", ec);
+        const std::string mtrText = R"(
+textures/liquids/lava1
+{
+    qer_editorimage textures/liquids/lava.tga
+    nonsolid
+    {
+        blend diffusemap
+        map textures/liquids/lava.tga
+    }
+}
+textures/liquids/slime1
+{
+    nonsolid
+    {
+        blend diffusemap
+        map textures/liquids/slime.tga
+    }
+}
+textures/liquids/water1
+{
+    nonsolid
+    {
+        blend diffusemap
+        map textures/liquids/water.tga
+    }
+}
+textures/hell/magmaflow
+{
+    {
+        map textures/hell/magma.tga
+    }
+}
+textures/liquids/acidpool
+{
+    {
+        map textures/liquids/acid.tga
+    }
+}
+textures/liquids/toxictank
+{
+    {
+        map textures/liquids/toxic.tga
+    }
+}
+textures/base_wall/tech1
+{
+    {
+        map textures/base_wall/tech1.tga
+    }
+}
+)";
+        WriteFileBytes(tmpDir / "materials/fx09.mtr", mtrText.data(), mtrText.size());
+        EditorAssetSource assets;
+        assets.AddDirectory(tmpDir.string());
+        D3MaterialLibrary matLib;
+        Expect(matLib.LoadFromAssets(&assets), "FX-09: parsed synthetic liquid .mtr library");
+        const D3MaterialDef *lava = matLib.Find("textures/liquids/lava1");
+        const D3MaterialDef *slime = matLib.Find("textures/liquids/slime1");
+        const D3MaterialDef *water = matLib.Find("textures/liquids/water1");
+        const D3MaterialDef *magma = matLib.Find("textures/hell/magmaflow");
+        const D3MaterialDef *acid = matLib.Find("textures/liquids/acidpool");
+        const D3MaterialDef *toxic = matLib.Find("textures/liquids/toxictank");
+        const D3MaterialDef *wall = matLib.Find("textures/base_wall/tech1");
+        Expect(lava && lava->isLava && lava->isWater && !lava->isSlime &&
+                   D3MaterialLiquidMedium(*lava) == EditorParticleMediumType::Lava &&
+                   magma && magma->isLava && magma->isWater &&
+                   D3MaterialLiquidMedium(*magma) == EditorParticleMediumType::Lava,
+               "FX-09: lava/magma materials classify isLava+isWater -> medium Lava");
+        Expect(slime && slime->isSlime && slime->isWater && !slime->isLava &&
+                   D3MaterialLiquidMedium(*slime) == EditorParticleMediumType::Slime &&
+                   acid && acid->isSlime && acid->isWater &&
+                   toxic && toxic->isSlime && toxic->isWater,
+               "FX-09: slime/acid/toxic materials classify isSlime+isWater -> medium Slime");
+        Expect(water && water->isWater && !water->isLava && !water->isSlime &&
+                   D3MaterialLiquidMedium(*water) == EditorParticleMediumType::Water &&
+                   wall && !wall->isWater && !wall->isLava && !wall->isSlime &&
+                   D3MaterialLiquidMedium(*wall) == EditorParticleMediumType::None,
+               "FX-09: /water material classifies isWater -> medium Water; solid wall maps to None");
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+
+    // FX-02: G-buffer PBR decal transform unit box [-0.5,0.5]^3, fade curves, classification.
+    {
+        // 1m x 1m x 0.5m box centered at (2, 3, 4) meters built from projection planes.
+        const float planeU[4] = { 1.0f, 0.0f, 0.0f, -1.5f }; // s = x - 1.5 in [0,1] over x in [1.5,2.5]
+        const float planeV[4] = { 0.0f, 1.0f, 0.0f, -2.5f }; // t = y - 2.5 in [0,1] over y in [2.5,3.5]
+        const float endA[4] = { 0.0f, 0.0f, 1.0f, -3.75f };  // z = 3.75
+        const float endB[4] = { 0.0f, 0.0f, 1.0f, -4.25f };  // z = 4.25
+        float box[12] = {};
+        const bool built = QrayDecal_BuildBoxTransformFromPlanes(planeU, planeV, endA, endB, 0.0f, box);
+        auto transformPoint = [](const float m[12], float x, float y, float z, float out[3]) {
+            out[0] = m[0] * x + m[1] * y + m[2] * z + m[3];
+            out[1] = m[4] * x + m[5] * y + m[6] * z + m[7];
+            out[2] = m[8] * x + m[9] * y + m[10] * z + m[11];
+        };
+        float c000[3], c111[3], c001[3], c110[3];
+        transformPoint(box, -0.5f, -0.5f, -0.5f, c000);
+        transformPoint(box, 0.5f, 0.5f, 0.5f, c111);
+        transformPoint(box, -0.5f, -0.5f, 0.5f, c001);
+        transformPoint(box, 0.5f, 0.5f, -0.5f, c110);
+        const bool boxOk = built &&
+                           std::fabs(c000[0] - 1.5f) < 1e-4f && std::fabs(c000[1] - 2.5f) < 1e-4f &&
+                           std::fabs(c000[2] - 3.75f) < 1e-4f &&
+                           std::fabs(c111[0] - 2.5f) < 1e-4f && std::fabs(c111[1] - 3.5f) < 1e-4f &&
+                           std::fabs(c111[2] - 4.25f) < 1e-4f &&
+                           std::fabs(c001[2] - 4.25f) < 1e-4f && std::fabs(c110[2] - 3.75f) < 1e-4f;
+        Expect(boxOk,
+               "FX-02: QrayDecal_BuildBoxTransformFromPlanes maps unit box [-0.5,0.5]^3 to exact meter bounds");
+        float padded[12] = {};
+        const bool builtPadded =
+            QrayDecal_BuildBoxTransformFromPlanes(planeU, planeV, endA, endB, 0.25f, padded);
+        float p0[3], p1[3];
+        transformPoint(padded, 0.0f, 0.0f, -0.5f, p0);
+        transformPoint(padded, 0.0f, 0.0f, 0.5f, p1);
+        Expect(builtPadded && std::fabs((p1[2] - p0[2]) - 1.0f) < 1e-4f,
+               "FX-02: decal plane padding expands projection depth on both sides");
+
+        float scaled[12] = {};
+        QrayDecal_ScaleToMeters(box, 1.0f / 40.0f, scaled);
+        float scaledCorner[3];
+        transformPoint(scaled, 0.5f, 0.5f, 0.5f, scaledCorner);
+        Expect(std::fabs(scaledCorner[0] - 0.0625f) < 1e-4f &&
+                   std::fabs(scaledCorner[1] - 0.0875f) < 1e-4f &&
+                   std::fabs(scaledCorner[2] - 0.10625f) < 1e-4f,
+               "FX-02: QrayDecal_ScaleToMeters converts Doom 3 units to meters");
+
+        // Entity transform: identity rotation with translation (40,80,120) units -> (1,2,3) meters.
+        // Build a centered box [-0.5,0.5]x[-0.5,0.5]x[-0.25,0.25] around the origin first.
+        const float centerU[4] = { 1.0f, 0.0f, 0.0f, 0.5f };
+        const float centerV[4] = { 0.0f, 1.0f, 0.0f, 0.5f };
+        const float centerA[4] = { 0.0f, 0.0f, 1.0f, 0.25f };
+        const float centerB[4] = { 0.0f, 0.0f, 1.0f, -0.25f };
+        float centeredBox[12] = {};
+        const bool builtCentered = QrayDecal_BuildBoxTransformFromPlanes(
+            centerU, centerV, centerA, centerB, 0.0f, centeredBox);
+        float entityModel[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            40, 80, 120, 1,
+        };
+        float composed[12] = {};
+        QrayDecal_ComposeEntityTransform(centeredBox, entityModel, 1.0f / 40.0f, composed);
+        float composedCenter[3];
+        transformPoint(composed, 0.0f, 0.0f, 0.0f, composedCenter);
+        Expect(builtCentered && std::fabs(composedCenter[0] - 1.0f) < 1e-4f &&
+                   std::fabs(composedCenter[1] - 2.0f) < 1e-4f &&
+                   std::fabs(composedCenter[2] - 3.0f) < 1e-4f &&
+                   std::fabs(composed[0] - 0.025f) < 1e-5f &&
+                   std::fabs(composed[10] - 0.0125f) < 1e-5f,
+               "FX-02: QrayDecal_ComposeEntityTransform composes entity pose and converts to meters");
+
+        // Opacity / fade curves.
+        Expect(std::fabs(QrayDecal_ComputeOpacity(0, 0, 0) - 1.0f) < 1e-5f &&
+                   !QrayDecal_IsExpired(100000, 0, 0),
+               "FX-02: persistent overlay decal (stay=0,fade=0) stays opaque and never expires");
+        Expect(std::fabs(QrayDecal_ComputeOpacity(500, 1000, 2000) - 1.0f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeOpacity(2000, 1000, 2000) - 0.5f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeOpacity(3500, 1000, 2000) - 0.0f) < 1e-5f &&
+                   !QrayDecal_IsExpired(2999, 1000, 2000) &&
+                   QrayDecal_IsExpired(3000, 1000, 2000),
+               "FX-02: decal opacity fades linearly 1->0 across stayTime/fadeTime and expires at stay+fade");
+
+        // Emissive heat decay curves.
+        Expect(std::fabs(QrayDecal_ComputeEmissiveHeat(0, 1.0f, 4000.0f) - 1.0f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeEmissiveHeat(2000, 1.0f, 4000.0f) - 0.5f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeEmissiveHeat(4000, 1.0f, 4000.0f) - 0.0f) < 1e-5f &&
+                   QrayDecal_ComputeEmissiveHeat(1000, 0.0f, 4000.0f) == 0.0f,
+               "FX-02: emissiveHeat decays linearly from initialHeat to 0 over decayMs");
+        Expect(QrayDecal_InitialHeatForMaterialName("textures/decals/scorch1") > 0.5f &&
+                   QrayDecal_InitialHeatForMaterialName("textures/decals/plasma_burn") > 0.5f &&
+                   QrayDecal_InitialHeatForMaterialName("textures/decals/bulleth02") > 0.5f &&
+                   QrayDecal_InitialHeatForMaterialName("textures/decals/blood1") == 0.0f &&
+                   QrayDecal_HeatDecayForMaterialName("textures/decals/plasma_burn") ==
+                       QRAY_DECAL_HEAT_DECAY_PLASMA_MS &&
+                   QrayDecal_HeatDecayForMaterialName("textures/decals/bulleth02") ==
+                       QRAY_DECAL_HEAT_DECAY_BULLET_MS &&
+                   QrayDecal_HeatDecayForMaterialName("textures/decals/scorch1") ==
+                       QRAY_DECAL_HEAT_DECAY_DEFAULT_MS,
+               "FX-02: scorch/burn/plasma/bullet decals start hot; blood decals stay cold");
+
+        // Dynamic-only vs mover attachment classification.
+        Expect(QrayDecal_ShouldUseDynamicOnly(true, true) &&
+                   !QrayDecal_ShouldUseDynamicOnly(true, false) &&
+                   !QrayDecal_ShouldUseDynamicOnly(false, true),
+               "FX-02: overlays on dynamic meshes (monsters/ragdolls) flag DYNAMIC_ONLY");
+        Expect(QrayDecal_ShouldAttachWorldProjection(1, false) &&
+                   !QrayDecal_ShouldAttachWorldProjection(1, true) &&
+                   !QrayDecal_ShouldAttachWorldProjection(2, false),
+               "FX-02: world projection attaches to mover entity only when single non-static entity touched");
+
+        // Darken/additive decal straight-alpha conversion.
+        uint8_t pxSrcColor[4] = { 200, 200, 200, 255 };
+        QrayDecal_ConvertRgbaToStraightAlpha(pxSrcColor, 1u, QRAY_DECAL_BLEND_DARKEN_SRC_COLOR, true);
+        uint8_t pxMultiply[4] = { 200, 200, 200, 255 };
+        QrayDecal_ConvertRgbaToStraightAlpha(pxMultiply, 1u, QRAY_DECAL_BLEND_MULTIPLY, true);
+        uint8_t pxBlend[4] = { 100, 50, 25, 0 };
+        QrayDecal_ConvertRgbaToStraightAlpha(pxBlend, 1u, QRAY_DECAL_BLEND_ALPHA, false);
+        Expect(pxSrcColor[0] == 0u && pxSrcColor[3] == 200u &&
+                   pxMultiply[0] == 0u && pxMultiply[3] == 55u &&
+                   pxBlend[3] == 100u,
+               "FX-02: darken/multiply/opaque decals convert to straight alpha (rgb=0, alpha=luma)");
+    }
+
+    // FX-01: non-traced FX model routing + deform rejection.
+    {
+        const char *const rejectedNames[] = {
+            "_beam", "_sprite", "_trail", "_BEAM", "_Sprite",
+            "_SmokeParticle_Snapshot_1", "foo/_SmokeParticle_Snapshot_12",
+            "particles/steam.prt", "MODELS/SPARK.PRT",
+        };
+        bool allRejected = true;
+        for (const char *name : rejectedNames)
+        {
+            if (!QrayDynamics_IsNonTracedFxModelName(name))
+            {
+                allRejected = false;
+            }
+        }
+        Expect(allRejected,
+               "FX-01: IsNonTracedFxModel rejects _SmokeParticle_Snapshot_*, _beam, _sprite, _trail, *.prt");
+        Expect(!QrayDynamics_IsNonTracedFxModelName(nullptr) &&
+                   !QrayDynamics_IsNonTracedFxModelName("") &&
+                   !QrayDynamics_IsNonTracedFxModelName("models/monsters/imp/imp.md5mesh") &&
+                   !QrayDynamics_IsNonTracedFxModelName("models/mapobjects/tech/door.lwo"),
+               "FX-01: IsNonTracedFxModel keeps real monster/mover models traced");
+        // deform_t: DFRM_SPRITE=1, TUBE=2, FLARE=3, PARTICLE=7, PARTICLE2=8.
+        Expect(QrayDynamics_IsNonTracedFxDeform(1) && QrayDynamics_IsNonTracedFxDeform(2) &&
+                   QrayDynamics_IsNonTracedFxDeform(3) && QrayDynamics_IsNonTracedFxDeform(7) &&
+                   QrayDynamics_IsNonTracedFxDeform(8) && !QrayDynamics_IsNonTracedFxDeform(0) &&
+                   !QrayDynamics_IsNonTracedFxDeform(4) && !QrayDynamics_IsNonTracedFxDeform(5),
+               "FX-01: DFRM_SPRITE/TUBE/FLARE/PARTICLE/PARTICLE2 rejected from traced dynamic upload");
+    }
+
+    // FX-02: RECEIVE_DECALS_BIT only on DM_STATIC movers (not skinned/cached actors or FPV).
+    {
+        Expect(QrayDynamics_ShouldReceiveDecals(true, false, 0, false),
+               "FX-02: DM_STATIC mover receives RECEIVE_DECALS_BIT");
+        Expect(!QrayDynamics_ShouldReceiveDecals(true, true, 0, false) &&
+                   !QrayDynamics_ShouldReceiveDecals(false, false, 0, false) &&
+                   !QrayDynamics_ShouldReceiveDecals(true, false, 1, false) &&
+                   !QrayDynamics_ShouldReceiveDecals(true, false, 0, true),
+               "FX-02: MD5 monsters/ragdolls, DM_CONTINUOUS/DM_CACHED and FPV weapons do NOT receive RECEIVE_DECALS_BIT");
+    }
+
+    // FX-09: liquid material classification drives non-zero material medium volumes.
+    {
+        auto appendQuad = [](EditorScene &scene, const char *matName, EditorSurfaceKind kind,
+                             float x0, float y0, float x1, float y1, float z) {
+            EditorSurface surf;
+            surf.textureName = matName;
+            surf.kind = kind;
+            EditorSurfaceFace face;
+            face.normal[2] = 1.0f;
+            const float corners[4][3] = {
+                { x0, y0, z }, { x1, y0, z }, { x1, y1, z }, { x0, y1, z },
+            };
+            for (int i = 0; i < 4; ++i)
+            {
+                QrVertex v = {};
+                v.position[0] = corners[i][0];
+                v.position[1] = corners[i][1];
+                v.position[2] = corners[i][2];
+                v.normal[2] = 1.0f;
+                surf.vertices.push_back(v);
+                face.positions.push_back({ { corners[i][0], corners[i][1], corners[i][2] } });
+            }
+            surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+            face.indexCount = 6u;
+            surf.faces.push_back(std::move(face));
+            scene.surfaces.push_back(std::move(surf));
+        };
+
+        EditorScene scene;
+        appendQuad(scene, "textures/liquids/lava1", EditorSurfaceKind::Lava,
+                   0.0f, 0.0f, 128.0f, 128.0f, 128.0f);
+        appendQuad(scene, "textures/liquids/slime1", EditorSurfaceKind::Slime,
+                   200.0f, 0.0f, 328.0f, 128.0f, 128.0f);
+        appendQuad(scene, "textures/liquids/water1", EditorSurfaceKind::Water,
+                   400.0f, 0.0f, 528.0f, 128.0f, 128.0f);
+        appendQuad(scene, "textures/base_wall/tech1", EditorSurfaceKind::Opaque,
+                   600.0f, 0.0f, 728.0f, 128.0f, 64.0f);
+
+        EditorMaterialTable table;
+        table.Rebuild(scene);
+        // Mirror QrayScene.cpp FX-09 auto-tagging from D3MaterialDef liquid flags.
+        D3MaterialLibrary matLib;
+        const std::string liquidMtr = R"(
+textures/liquids/lava1
+{
+    {
+        map textures/liquids/lava.tga
+    }
+}
+textures/liquids/slime1
+{
+    {
+        map textures/liquids/slime.tga
+    }
+}
+textures/liquids/water1
+{
+    {
+        map textures/liquids/water.tga
+    }
+}
+textures/base_wall/tech1
+{
+    {
+        map textures/base_wall/tech1.tga
+    }
+}
+)";
+        matLib.ParseMtrBuffer(liquidMtr.data(), liquidMtr.size());
+        bool autoTagged = true;
+        for (size_t i = 0; i < table.Count(); ++i)
+        {
+            const std::string &name = table.NameAt(i);
+            const D3MaterialDef *def = matLib.Find(name);
+            if (!def)
+            {
+                continue;
+            }
+            const EditorParticleMediumType medium = D3MaterialLiquidMedium(*def);
+            if (medium != EditorParticleMediumType::None)
+            {
+                table.At(i).particleMedium = medium;
+            }
+        }
+        const int32_t lavaIdx = table.IndexOf("textures/liquids/lava1");
+        const int32_t slimeIdx = table.IndexOf("textures/liquids/slime1");
+        const int32_t waterIdx = table.IndexOf("textures/liquids/water1");
+        const int32_t wallIdx = table.IndexOf("textures/base_wall/tech1");
+        autoTagged = lavaIdx >= 0 && slimeIdx >= 0 && waterIdx >= 0 && wallIdx >= 0 &&
+                     table.At(static_cast<size_t>(lavaIdx)).particleMedium ==
+                         EditorParticleMediumType::Lava &&
+                     table.At(static_cast<size_t>(slimeIdx)).particleMedium ==
+                         EditorParticleMediumType::Slime &&
+                     table.At(static_cast<size_t>(waterIdx)).particleMedium ==
+                         EditorParticleMediumType::Water &&
+                     table.At(static_cast<size_t>(wallIdx)).particleMedium ==
+                         EditorParticleMediumType::None;
+        Expect(autoTagged,
+               "FX-09: liquid materials auto-tag EditorMaterialTable particleMedium while solid stays None");
+
+        std::vector<EditorResolvedMediumVolume> volumes;
+        BuildSceneMaterialMediumVolumes(scene, table, volumes);
+        bool sawLava = false, sawSlime = false, sawWater = false;
+        bool nonZeroExtents = true;
+        for (const EditorResolvedMediumVolume &v : volumes)
+        {
+            sawLava |= v.kind == EditorParticleMediumType::Lava;
+            sawSlime |= v.kind == EditorParticleMediumType::Slime;
+            sawWater |= v.kind == EditorParticleMediumType::Water;
+            const float extX = v.boundsMaxUnits[0] - v.boundsMinUnits[0];
+            const float extY = v.boundsMaxUnits[1] - v.boundsMinUnits[1];
+            const float extZ = v.boundsMaxUnits[2] - v.boundsMinUnits[2];
+            if (!(extX > 0.0f && extY > 0.0f && extZ > 0.0f) ||
+                !(v.gpuVolume.worldFromLocal.matrix[0][0] > 0.0f) ||
+                !(v.gpuVolume.worldFromLocal.matrix[2][2] > 0.0f))
+            {
+                nonZeroExtents = false;
+            }
+        }
+        Expect(volumes.size() == 3u && sawLava && sawSlime && sawWater && nonZeroExtents,
+               "FX-09: BuildSceneMaterialMediumVolumes produces non-zero Lava/Slime/Water volumes from liquid materials");
+    }
+
+    // Regression tests from live implementation review:
+    // FX-09: solid/rock/decal/particle/model names with lava/slime/acid/water must NOT become liquids.
+    {
+        const std::string mtrText = R"(
+textures/rock/sharprocklava
+{
+    qer_editorimage textures/rock/sharprocklava.tga
+    diffuseMap textures/rock/sharprocklava.tga
+    {
+        blend diffusemap
+        map textures/rock/sharprocklava
+    }
+}
+textures/decals/lava_trim
+{
+    qer_editorimage textures/decals/lava_trim.tga
+    translucent
+    {
+        blend add
+        map textures/decals/lava_trim
+    }
+}
+textures/hell/slime_d05b
+{
+    qer_editorimage textures/hell/slime_05b.tga
+    diffusemap textures/hell/slime_d05b.tga
+    specularmap textures/hell/slime_s05b.tga
+}
+textures/hell/lavatube
+{
+    qer_editorimage textures/hell/lava1movenoshadow.tga
+}
+models/mapobjects/lavaballs/oneball
+{
+    {
+        map models/mapobjects/lavaballs/oneball
+    }
+}
+textures/particles/bloodwater
+{
+    qer_editorimage textures/particles/bloodwater.tga
+}
+textures/hell/lava1
+{
+    qer_editorimage textures/hell/lava1.tga
+    diffusionMap textures/hell/lava1.tga
+    {
+        blend diffusemap
+        map textures/hell/lava1.tga
+    }
+}
+textures/hell/slime
+{
+    noShadows
+    {
+        blend filter
+        map textures/hell/slime.tga
+    }
+}
+textures/liquid/erebus5_slime
+{
+    nonsolid
+    translucent
+    {
+        blend diffusemap
+        map textures/liquids/slime.tga
+    }
+}
+)";
+        D3MaterialLibrary matLib;
+        matLib.ParseMtrBuffer(mtrText.data(), mtrText.size());
+        const D3MaterialDef *rock = matLib.Find("textures/rock/sharprocklava");
+        const D3MaterialDef *decal = matLib.Find("textures/decals/lava_trim");
+        const D3MaterialDef *slimeWall = matLib.Find("textures/hell/slime_d05b");
+        const D3MaterialDef *lavaTube = matLib.Find("textures/hell/lavatube");
+        const D3MaterialDef *modelLava = matLib.Find("models/mapobjects/lavaballs/oneball");
+        const D3MaterialDef *particleWater = matLib.Find("textures/particles/bloodwater");
+        const D3MaterialDef *hellLava = matLib.Find("textures/hell/lava1");
+        const D3MaterialDef *hellSlime = matLib.Find("textures/hell/slime");
+        const D3MaterialDef *liquidSlime = matLib.Find("textures/liquid/erebus5_slime");
+        Expect(rock && !rock->isLava && !rock->isWater &&
+                   decal && !decal->isLava && !decal->isWater &&
+                   slimeWall && !slimeWall->isSlime && !slimeWall->isWater &&
+                   modelLava && !modelLava->isLava && !modelLava->isWater &&
+                   particleWater && !particleWater->isWater,
+               "FX-09 regression: solid rock/decal/slime-wall/model/particle names are not liquids");
+        Expect(hellLava && hellLava->isLava && hellLava->isWater &&
+                   lavaTube && lavaTube->isLava && lavaTube->isWater &&
+                   hellSlime && hellSlime->isSlime && hellSlime->isWater &&
+                   liquidSlime && liquidSlime->isSlime && liquidSlime->isWater,
+               "FX-09 regression: real hell lava/lavatube/slime and textures/liquid/slime stay liquids");
+    }
+
+    // FX-05 regression: additive behind-glass proxy blend & authored screen emission states.
+    {
+        using namespace QrayEffects;
+        Expect(IsBehindGlassProxyAdditiveBlend(QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE) &&
+                   IsBehindGlassProxyAdditiveBlend(QR_BLEND_FACTOR_SRC_COLOR, QR_BLEND_FACTOR_ONE) &&
+                   !IsBehindGlassProxyAdditiveBlend(QR_BLEND_FACTOR_ONE, QR_BLEND_FACTOR_ONE),
+               "FX-05 regression: behind-glass proxy accepts SRC_ALPHA/ONE and rejects ONE/ONE");
+        Expect(LitParticlePipelineState(false, true) == QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE &&
+                   (LitParticlePipelineState(false, true) & QR_RASTERIZED_GEOMETRY_STATE_PARTICLE) == 0u,
+               "FX-05 regression: screen-emission sprites keep PARTICLE_SPRITE proxy without RsParticle");
+    }
+
+    // FX-06 regression: smoke age tracking persists across consecutive frames; multi-quad packing.
+    {
+        using namespace QrayEffects;
+        Expect(!ShouldResetSmokeBirth(100u, 101u) && !ShouldResetSmokeBirth(100u, 102u) &&
+                   ShouldResetSmokeBirth(100u, 103u) && ShouldResetSmokeBirth(0u, 1u),
+               "FX-06 regression: smoke birth time is preserved across consecutive frames");
+        Expect(IsQuadStripSmokeMesh(16, 24) && IsQuadStripSmokeMesh(4, 6) &&
+                   IsQuadStripSmokeMesh(8, 0) && !IsQuadStripSmokeMesh(3, 0) &&
+                   !IsQuadStripSmokeMesh(12, 30) && !IsQuadStripSmokeMesh(5, 6),
+               "FX-06 regression: multi-quad smoke drawsurfs pack per-quad (4 verts / 6 indices)");
+    }
+
+    // FX-02 regression: baked static prop treated as static world; skinned overlays stay raster.
+    {
+        Expect(QrayDecal_ShouldTreatAsStaticWorld(false, true) &&
+                   QrayDecal_ShouldTreatAsStaticWorld(true, false) &&
+                   !QrayDecal_ShouldTreatAsStaticWorld(false, false),
+               "FX-02 regression: baked static func_static does not count as movable mover");
+        Expect(QrayDecal_ShouldKeepRasterSkinnedOverlay(true) &&
+                   !QrayDecal_ShouldKeepRasterSkinnedOverlay(false),
+               "FX-02 regression: skinned MD5 overlays stay on skinned raster overlay path");
+    }
+}
+
+QrResult QRCONV TestFeatureChainCallback(VkPhysicalDevice, VkBaseOutStructure **ppChain, void *pUserData)
+{
+    if (ppChain == nullptr || pUserData == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *ppChain = static_cast<VkBaseOutStructure *>(pUserData);
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV TestFeatureChainFailCallback(VkPhysicalDevice, VkBaseOutStructure **ppChain, void *)
+{
+    if (ppChain != nullptr)
+    {
+        *ppChain = nullptr;
+    }
+    return QR_FEATURE_UNAVAILABLE;
+}
+
+void TestFrameListenerCallback(const qray::QrayGpuFrameCallbackInfo *pInfo, void *pUserData)
+{
+    auto *counter = static_cast<int *>(pUserData);
+    if (pInfo != nullptr && counter != nullptr)
+    {
+        (*counter)++;
+    }
+}
+
+void TestGpuContractRequirements(const qray::QrayGpuContractInfo &contractInfo,
+                                 d3gpu::D3GpuRequirementsStorage &storage)
+{
+    d3gpu::D3GpuRequirementsConfig cfg;
+    cfg.minFramesInFlight = 2;
+    qray::QrayContractDiagnostic diag = {};
+    std::string buildError;
+    const bool buildOk = d3gpu::BuildD3GpuRequirements(cfg, contractInfo, storage, &diag, buildError);
+    Expect(buildOk && diag.result == QR_SUCCESS,
+           "BuildD3GpuRequirements constructs and validates default QrayGpuRequirements");
+    Expect(storage.descriptor.header.size == sizeof(qray::QrayGpuRequirements),
+           "QrayGpuRequirements header size is populated");
+    Expect(storage.descriptor.header.version == qray::kGpuContextContractVersion,
+           "QrayGpuRequirements header version matches contract version");
+    Expect(storage.descriptor.minVulkanApiVersion >= VK_API_VERSION_1_3,
+           "QrayGpuRequirements minimum Vulkan 1.3 version is populated");
+    Expect(storage.descriptor.minimumFramesInFlight >= 1u,
+           "QrayGpuRequirements minimumFramesInFlight is at least 1");
+    Expect(storage.descriptor.minimumFramesInFlight <= contractInfo.maximumFramesInFlight,
+           "QrayGpuRequirements minimumFramesInFlight is within SDK contract range");
+    Expect(storage.descriptor.requiredInstanceExtensions.count >= 1u,
+           "QrayGpuRequirements populates required instance extensions");
+    Expect(storage.descriptor.requiredDeviceExtensions.count >= 1u,
+           "QrayGpuRequirements populates required device extensions");
+    Expect(storage.descriptor.requiredNvrhiFeatures.count >= 5u,
+           "QrayGpuRequirements populates required NVRHI features");
+    Expect(storage.descriptor.requiredFormats.count >= 2u,
+           "QrayGpuRequirements populates required image formats");
+    Expect(storage.descriptor.queues.graphicsQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 graphics queue");
+    Expect(storage.descriptor.queues.computeQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 compute queue");
+    Expect(storage.descriptor.queues.transferQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 transfer queue");
+    Expect(storage.descriptor.queues.flags == 0u,
+           "QrayGpuRequirements defaults to no dedicated queue flags");
+    Expect(storage.descriptor.pfnValidateDevice == &d3gpu::D3ValidatePhysicalDeviceCallback,
+           "QrayGpuRequirements wires host physical-device validation callback");
+    Expect(storage.descriptor.pfnGetVulkanFeatureChain == &d3gpu::D3GetVulkanFeatureChainCallback,
+           "QrayGpuRequirements wires Vulkan feature-chain callback");
+    Expect(storage.descriptor.pUserData == &storage,
+           "QrayGpuRequirements points pUserData at requirement storage");
+    Expect(qray::qrayValidateGpuRequirements(&storage.descriptor) == QR_SUCCESS,
+           "qrayValidateGpuRequirements accepts the built descriptor");
+}
+
+void TestGpuClampedRequirements(const qray::QrayGpuContractInfo &contractInfo)
+{
+    d3gpu::D3GpuRequirementsConfig clampCfg;
+    clampCfg.minFramesInFlight = 999u;
+    clampCfg.extraGraphicsQueues = 999u;
+    clampCfg.extraComputeQueues = 999u;
+    clampCfg.requireDedicatedCompute = true;
+    clampCfg.requireDedicatedTransfer = true;
+    d3gpu::D3GpuRequirementsStorage clampStorage;
+    std::string clampError;
+    const bool clampOk = d3gpu::BuildD3GpuRequirements(clampCfg, contractInfo, clampStorage, nullptr, clampError);
+    Expect(clampOk, "BuildD3GpuRequirements clamps oversized frames/queues to contract limits");
+    Expect(clampStorage.descriptor.minimumFramesInFlight == contractInfo.maximumFramesInFlight,
+           "BuildD3GpuRequirements clamps minimumFramesInFlight to maximumFramesInFlight");
+    Expect(clampStorage.descriptor.queues.graphicsQueueCount == contractInfo.maximumQueuesPerFamily,
+           "BuildD3GpuRequirements clamps graphicsQueueCount to maximumQueuesPerFamily");
+    Expect(clampStorage.descriptor.queues.computeQueueCount == contractInfo.maximumQueuesPerFamily,
+           "BuildD3GpuRequirements clamps computeQueueCount to maximumQueuesPerFamily");
+    Expect((clampStorage.descriptor.queues.flags & qray::QRAY_GPU_QUEUE_REQUIRE_DEDICATED_COMPUTE) != 0u,
+           "BuildD3GpuRequirements propagates dedicated compute queue flag");
+    Expect((clampStorage.descriptor.queues.flags & qray::QRAY_GPU_QUEUE_REQUIRE_DEDICATED_TRANSFER) != 0u,
+           "BuildD3GpuRequirements propagates dedicated transfer queue flag");
+}
+
+void TestGpuPhysicalDeviceValidation()
+{
+    d3gpu::D3GpuRequirementsConfig devCfg;
+    VkPhysicalDeviceProperties props = {};
+    props.apiVersion = VK_API_VERSION_1_3;
+    props.limits.maxImageDimension2D = 8192;
+    props.limits.maxStorageBufferRange = 128u * 1024u * 1024u;
+    std::snprintf(props.deviceName, sizeof(props.deviceName), "Test RTX RTX-4090");
+    std::string reason;
+    Expect(d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties accepts a conforming Vulkan 1.3 RT GPU");
+    props.apiVersion = VK_API_VERSION_1_2;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects Vulkan 1.2 device");
+    props.apiVersion = VK_API_VERSION_1_3;
+    props.limits.maxImageDimension2D = 2048;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects low maxImageDimension2D");
+    props.limits.maxImageDimension2D = 8192;
+    props.limits.maxStorageBufferRange = 1024u * 1024u;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects low maxStorageBufferRange");
+    props.limits.maxStorageBufferRange = 128u * 1024u * 1024u;
+    devCfg.preferredDeviceSubstring = "rtx-4090";
+    Expect(d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties matches deviceName filter case-insensitively");
+    devCfg.preferredDeviceSubstring = "AMD-Not-Present";
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects non-matching deviceName filter");
+    Expect(d3gpu::D3ValidatePhysicalDeviceCallback(VK_NULL_HANDLE, nullptr) == QR_WRONG_ARGUMENT,
+           "D3ValidatePhysicalDeviceCallback rejects null device/userData safely");
+}
+
+void TestGpuFeatureChainAndMemory(const d3gpu::D3GpuRequirementsStorage &storage)
+{
+    VkBaseOutStructure *chain = reinterpret_cast<VkBaseOutStructure *>(0x1000);
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, nullptr, const_cast<d3gpu::D3GpuRequirementsStorage *>(&storage)) ==
+               QR_WRONG_ARGUMENT,
+           "D3GetVulkanFeatureChainCallback rejects null ppChain");
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, nullptr) == QR_WRONG_ARGUMENT &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback rejects null userData and clears output chain");
+    chain = reinterpret_cast<VkBaseOutStructure *>(0x1000);
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(
+               VK_NULL_HANDLE, &chain, const_cast<d3gpu::D3GpuRequirementsStorage *>(&storage)) == QR_SUCCESS &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback returns empty chain when no custom callback is set");
+    VkBaseOutStructure dummyNode = {};
+    d3gpu::D3GpuRequirementsStorage customStorage;
+    customStorage.customFeatureChainCallback = &TestFeatureChainCallback;
+    customStorage.customFeatureChainUserData = &dummyNode;
+    chain = nullptr;
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, &customStorage) == QR_SUCCESS &&
+               chain == &dummyNode,
+           "D3GetVulkanFeatureChainCallback forwards custom host feature chain");
+    customStorage.customFeatureChainCallback = &TestFeatureChainFailCallback;
+    chain = &dummyNode;
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, &customStorage) ==
+                   QR_FEATURE_UNAVAILABLE &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback propagates custom callback failure");
+
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    memProps.memoryHeapCount = 2;
+    memProps.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    memProps.memoryHeaps[0].size = 4ull * 1024ull * 1024ull * 1024ull;
+    memProps.memoryHeaps[1].flags = 0;
+    memProps.memoryHeaps[1].size = 2ull * 1024ull * 1024ull * 1024ull;
+    memProps.memoryTypeCount = 2;
+    memProps.memoryTypes[0].heapIndex = 0;
+    memProps.memoryTypes[1].heapIndex = 1;
+    memProps.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const d3gpu::D3GpuMemorySummary memSummary = d3gpu::SummarizeD3GpuMemory(memProps);
+    Expect(memSummary.deviceLocalBytes == memProps.memoryHeaps[0].size &&
+               memSummary.hostVisibleBytes == memProps.memoryHeaps[1].size &&
+               memSummary.deviceLocalHeapCount == 1u &&
+               memSummary.hostVisibleHeapCount == 1u,
+           "SummarizeD3GpuMemory aggregates device-local and host-visible heap bytes");
+    Expect(std::string(d3gpu::ResolveVulkanVendorName(0x10DEu)) == "NVIDIA" &&
+               d3gpu::FormatVulkanApiVersion(VK_API_VERSION_1_3) == "1.3.0",
+           "Vulkan vendor and API version formatters return expected strings");
+}
+
+void TestGpuFormatDecoders()
+{
+    const uint8_t bgraRow[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const uint8_t expectedBgra[8] = { 3, 2, 1, 4, 7, 6, 5, 8 };
+    uint8_t rgbaOut[8] = {};
+    const bool bgraDecoded =
+        d3gpu::DecodeNvrhiTextureRowToRgba8(nvrhi::Format::BGRA8_UNORM, 2, bgraRow, sizeof(bgraRow), rgbaOut);
+    Expect(bgraDecoded, "DecodeNvrhiTextureRowToRgba8 decodes BGRA8_UNORM row");
+    Expect(bgraDecoded && std::memcmp(rgbaOut, expectedBgra, sizeof(expectedBgra)) == 0,
+           "DecodeNvrhiTextureRowToRgba8 converts BGRA8_UNORM to RGBA8");
+
+    uint8_t halfRow[8] = {};
+    auto writeU16 = [](uint8_t *dst, uint16_t v) { std::memcpy(dst, &v, sizeof(v)); };
+    writeU16(halfRow + 0, 0x3C00u); // 1.0 R
+    writeU16(halfRow + 2, 0x3800u); // 0.5 G
+    writeU16(halfRow + 4, 0x3400u); // 0.25 B
+    writeU16(halfRow + 6, 0x3C00u); // 1.0 A
+    uint8_t hdrOut[4] = {};
+    const bool halfDecoded = d3gpu::DecodeNvrhiTextureRowToRgba8(
+        nvrhi::Format::RGBA16_FLOAT, 1, halfRow, sizeof(halfRow), hdrOut);
+    Expect(halfDecoded, "DecodeNvrhiTextureRowToRgba8 decodes RGBA16_FLOAT row");
+    Expect(halfDecoded && hdrOut[0] > 100 && hdrOut[0] < 255,
+           "DecodeNvrhiTextureRowToRgba8 linearizes and compresses RGBA16_FLOAT red");
+    Expect(halfDecoded && hdrOut[3] == 255,
+           "DecodeNvrhiTextureRowToRgba8 preserves RGBA16_FLOAT alpha");
+
+    uint32_t r11 = (15u << 6) | 0u; // exp=15 mant=0 -> 1.0
+    uint32_t packedR11 = (r11 & 0x7FFu);
+    uint8_t r11Row[4] = {};
+    std::memcpy(r11Row, &packedR11, sizeof(packedR11));
+    uint8_t r11Out[4] = {};
+    const bool r11Decoded = d3gpu::DecodeNvrhiTextureRowToRgba8(
+        nvrhi::Format::R11G11B10_FLOAT, 1, r11Row, sizeof(r11Row), r11Out);
+    Expect(r11Decoded, "DecodeNvrhiTextureRowToRgba8 decodes R11G11B10_FLOAT row");
+    Expect(r11Decoded && r11Out[0] > 0 && r11Out[1] == 0 && r11Out[2] == 0 && r11Out[3] == 255,
+           "DecodeNvrhiTextureRowToRgba8 decodes R11G11B10_FLOAT channels");
+}
+
+void TestGpuSurfaceConversion()
+{
+    std::vector<uint8_t> surface = {
+        10, 20, 30, 255,  40, 50, 60, 255,
+        70, 80, 90, 255,  100, 110, 120, 255,
+    };
+    d3gpu::D3CapturedSurfaceView view;
+    view.format = nvrhi::Format::RGBA8_UNORM;
+    view.width = 2;
+    view.height = 2;
+    view.rowPitch = 8;
+    view.data = surface.data();
+    std::vector<uint8_t> noFlip;
+    std::vector<uint8_t> flipped;
+    std::vector<uint8_t> resized;
+    const d3gpu::D3TargetExtent sameExtent{ 2, 2 };
+    const d3gpu::D3TargetExtent resizedExtent{ 4, 4 };
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, sameExtent, noFlip) && noFlip == surface,
+           "ConvertCapturedSurfaceToRgba8 preserves top-down RGBA8 rows without flip");
+    view.flipVertical = true;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, sameExtent, flipped) &&
+               flipped[0] == 70 && flipped[8] == 10,
+           "ConvertCapturedSurfaceToRgba8 flips vertical rows when flipVertical=true");
+    view.flipVertical = false;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, resizedExtent, resized) &&
+               resized.size() == 64u,
+           "ConvertCapturedSurfaceToRgba8 resamples captured surface to target dimensions");
+
+    // 4K-style downscale with BGRA8_UNORM (top-down and vertically flipped).
+    constexpr uint32_t kWideW = 64u;
+    constexpr uint32_t kWideH = 32u;
+    std::vector<uint8_t> bgraWide(size_t(kWideW) * size_t(kWideH) * 4u, 0u);
+    for (uint32_t y = 0; y < kWideH; ++y)
+    {
+        for (uint32_t x = 0; x < kWideW; ++x)
+        {
+            uint8_t *px = bgraWide.data() + (size_t(y) * kWideW + size_t(x)) * 4u;
+            px[0] = 20u;                                  // B
+            px[1] = static_cast<uint8_t>((y * 255u) / (kWideH - 1u)); // G gradient top->bottom
+            px[2] = static_cast<uint8_t>((x * 255u) / (kWideW - 1u)); // R gradient left->right
+            px[3] = 255u;                                 // A
+        }
+    }
+    d3gpu::D3CapturedSurfaceView wideView;
+    wideView.format = nvrhi::Format::BGRA8_UNORM;
+    wideView.width = kWideW;
+    wideView.height = kWideH;
+    wideView.rowPitch = size_t(kWideW) * 4u;
+    wideView.data = bgraWide.data();
+    wideView.flipVertical = false;
+    const d3gpu::D3TargetExtent downExtent{ 8, 4 };
+    std::vector<uint8_t> downNoFlip;
+    std::vector<uint8_t> downFlip;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(wideView, downExtent, downNoFlip) &&
+               downNoFlip.size() == 8u * 4u * 4u,
+           "ConvertCapturedSurfaceToRgba8 downscales BGRA8_UNORM without full intermediate buffer");
+    Expect(downNoFlip[1] < downNoFlip[(3u * 8u) * 4u + 1u] &&
+               downNoFlip[0] < downNoFlip[7u * 4u + 0u] &&
+               downNoFlip[2] == 20u && downNoFlip[3] == 255u,
+           "ConvertCapturedSurfaceToRgba8 BGRA8_UNORM downscale preserves channel order and gradients");
+    wideView.flipVertical = true;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(wideView, downExtent, downFlip) &&
+               downFlip[1] > downFlip[(3u * 8u) * 4u + 1u],
+           "ConvertCapturedSurfaceToRgba8 BGRA8_UNORM flipped downscale reverses vertical gradient");
+}
+
+void TestGpuControllerStateMachine()
+{
+    d3gpu::D3SharedGpuContextController controller;
+    qray::QrayGpuContext mockCtx = {};
+    mockCtx.header = { sizeof(qray::QrayGpuContext), qray::kGpuContextContractVersion };
+    mockCtx.capabilities.header = { sizeof(qray::QrayGpuCapabilities), qray::kGpuContextContractVersion };
+    mockCtx.capabilities.flags = qray::QRAY_GPU_CAP_SHARED_NVRHI_DEVICE | qray::QRAY_GPU_CAP_NATIVE_VULKAN;
+    mockCtx.capabilities.framesInFlight = 2;
+    mockCtx.nativeVulkan.header = { sizeof(qray::QrayNativeVulkanInfo), qray::kGpuContextContractVersion };
+
+    std::string ctrlErr;
+    Expect(controller.Init(mockCtx, false, ctrlErr) &&
+               controller.IsInitialized() &&
+               controller.GetFramesInFlight() == 2u,
+           "D3SharedGpuContextController initializes with configured framesInFlight slots");
+
+    QrInstance fakeInstance = reinterpret_cast<QrInstance>(0x1);
+    Expect(!controller.SyncFrameHooksOutsideFrame(fakeInstance, /*frameActive=*/true, true),
+           "SyncFrameHooksOutsideFrame refuses changes during active qrStartFrame/qrDrawFrame");
+    const uint64_t rejectsBeforeThreadTest = controller.HookSyncRejectCount();
+    bool crossThreadResult = true;
+    std::thread hookThread([&]() {
+        crossThreadResult = controller.SyncFrameHooksOutsideFrame(fakeInstance, false, true);
+    });
+    hookThread.join();
+    Expect(!crossThreadResult && controller.HookSyncRejectCount() > rejectsBeforeThreadTest,
+           "SyncFrameHooksOutsideFrame refuses changes from a non-owner thread");
+
+    qray::QrayGpuFrameCallbackInfo badInfo = {};
+    badInfo.header = { 0, qray::kGpuContextContractVersion };
+    badInfo.phase = qray::QrayGpuFramePhase::BeforeRenderer;
+    badInfo.frameIndex = 0;
+    controller.InvokeCallbacksForTest(badInfo);
+    Expect(controller.BeforeRendererCalls() == 0u,
+           "FrameCallback ignores descriptors with undersized header");
+
+    qray::QrayGpuFrameCallbackInfo info = {};
+    info.header = { sizeof(qray::QrayGpuFrameCallbackInfo), qray::kGpuContextContractVersion };
+    info.phase = qray::QrayGpuFramePhase::BeforeRenderer;
+    info.frameIndex = 7;
+    controller.InvokeCallbacksForTest(info);
+    Expect(controller.BeforeRendererCalls() == 0u,
+           "FrameCallback ignores out-of-range frameIndex slot");
+
+    int listenerCalls = 0;
+    const uint64_t listenerId = controller.AddFrameHookListener(&TestFrameListenerCallback, &listenerCalls);
+    Expect(listenerId != 0u && controller.AddFrameHookListener(nullptr, nullptr) == 0u,
+           "AddFrameHookListener validates callback and returns non-zero id");
+
+    info.frameIndex = 0;
+    controller.InvokeCallbacksForTest(info);
+    Expect(controller.BeforeRendererCalls() == 1u &&
+               controller.LastObservedFrameIndex() == 0u &&
+               listenerCalls == 1,
+           "BeforeRenderer tracks slot index and invokes host listener");
+
+    qray::QrayGpuFrameCallbackInfo presentInfo = info;
+    presentInfo.phase = qray::QrayGpuFramePhase::BeforePresent;
+    presentInfo.pOutputColor = nullptr;
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.BeforePresentCalls() == 1u &&
+               controller.NullOutputColorCalls() == 1u &&
+               listenerCalls == 2,
+           "BeforePresent handles null pOutputColor safely and notifies listener");
+
+    controller.QueueCopyRender("_scratch", 256, 128);
+    controller.QueueCopyRender("_accum", 512, 512);
+    Expect(controller.PendingCaptureRequestCount() == 2u,
+           "QueueCopyRender accumulates pending RC_COPY_RENDER targets");
+
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.PendingCaptureRequestCount() == 2u && controller.NullOutputColorCalls() == 2u,
+           "Null pOutputColor preserves pending capture requests for the next valid frame");
+
+    presentInfo.pOutputColor = reinterpret_cast<nvrhi::ITexture *>(0x1000);
+    presentInfo.pCommandList = nullptr;
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.PendingCaptureRequestCount() == 0u &&
+               controller.CaptureRecordedCount() == 2u &&
+               controller.LastStartedFrameHadCapture(),
+           "BeforePresent claims pending capture requests for the current in-flight slot");
+
+    // Reusing slot 0 retires the in-flight capture into CPU drain state.
+    controller.InvokeCallbacksForTest(info);
+    controller.DrainCompletedCaptures(nullptr, true);
+    Expect(!controller.LastStartedFrameHadCapture(),
+           "BeforeRenderer slot reuse and drain complete without requiring vkDeviceWaitIdle");
+
+    Expect(controller.RemoveFrameHookListener(listenerId) && !controller.RemoveFrameHookListener(listenerId),
+           "RemoveFrameHookListener removes listener once and rejects unknown ids");
+
+    controller.Shutdown(fakeInstance);
+    Expect(!controller.IsInitialized() && controller.HasCrashSafeInvalidHandles() && !controller.IsHooked(),
+           "Shutdown releases host resources, unhooks, and invalidates borrowed GPU context handles");
+}
+
+void RunGpuContextContractTests()
+{
+    const qray::QrayGpuContractInfo *contractInfo = nullptr;
+    std::string compatError;
+    const bool compatOk = d3gpu::CheckD3GpuContractCompatibility(&contractInfo, compatError);
+    Expect(compatOk && contractInfo != nullptr,
+           "CheckD3GpuContractCompatibility succeeds and exposes contract info");
+    Expect(contractInfo != nullptr &&
+               contractInfo->contractVersion == qray::qrayGetGpuContextContractVersion() &&
+               contractInfo->minimumVulkanApiVersion >= VK_API_VERSION_1_3 &&
+               contractInfo->maximumFramesInFlight >= 1u &&
+               contractInfo->maximumQueuesPerFamily >= 1u,
+           "QrayGpuContractInfo reports contract version, Vulkan 1.3+, frames and queue limits");
+
+    if (contractInfo != nullptr)
+    {
+        d3gpu::D3GpuRequirementsStorage storage;
+        TestGpuContractRequirements(*contractInfo, storage);
+        TestGpuClampedRequirements(*contractInfo);
+        TestGpuPhysicalDeviceValidation();
+        TestGpuFeatureChainAndMemory(storage);
+        TestGpuFormatDecoders();
+        TestGpuSurfaceConversion();
+        TestGpuControllerStateMachine();
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -6944,7 +8238,9 @@ int main(int argc, char **argv)
     RunSkyAtmosphereAndFogAuditTests();
     RunRigidInstancingHelperTests();
     RunEyeballAndDecalSpectrumBugTests();
+    RunParticlesFxAndDecalsParityTests();
     RunSingleSlotWorkerTests();
+    RunGpuContextContractTests();
 
     if (gFailures == 0)
     {

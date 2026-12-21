@@ -44,6 +44,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/Game.h"
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayGpuContext.h"
 #include <qray/qray.h>
 #endif
 
@@ -2200,6 +2201,11 @@ static void GfxInfo_f( const idCmdArgs &args ) {
 	} else {
 		common->Printf( "Vertex cache is SLOW\n" );
 	}
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayGpuContext_PrintSummary();
+	}
+#endif
 }
 
 /*

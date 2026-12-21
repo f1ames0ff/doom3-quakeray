@@ -12,8 +12,21 @@
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayScene.h"
+
+#if defined(__has_include)
+#  if __has_include("renderer/qray/QrayDecals.h")
+#    include "renderer/qray/QrayDecals.h"
+#    define QRAY_EFFECTS_HAS_DECALS_HEADER 1
+#  endif
+#endif
+#ifndef QRAY_EFFECTS_HAS_DECALS_HEADER
+// Declared for the concurrent QrayDecals.h module; resolved at link time once present.
+bool QrayDecals_IsManagedRasterDecal(const struct drawSurf_s *ds);
+#endif
 
 #include <EditorSceneRuntime.h>
 #include <EditorSession.h>
@@ -25,6 +38,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -32,6 +46,14 @@
 
 idCVar r_qrayLegacyFlares("r_qrayLegacyFlares", "0", CVAR_RENDERER | CVAR_ARCHIVE,
                           "QuakeRay legacy Doom 3 fake raster light flares (0=off, 1=on)");
+idCVar r_qrayParticleLighting("r_qrayParticleLighting", "1", CVAR_RENDERER | CVAR_ARCHIVE,
+                              "QuakeRay lit raster particle pipeline (0=off, 1=on)");
+idCVar r_qrayGlassParticles("r_qrayGlassParticles", "1", CVAR_RENDERER | CVAR_ARCHIVE,
+                            "QuakeRay behind-glass particle proxies (0=off, 1=on)");
+idCVar r_qraySmokeMode("r_qraySmokeMode", "volumetric", CVAR_RENDERER | CVAR_ARCHIVE,
+                       "QuakeRay smoke rendering mode: volumetric or legacy");
+idCVar r_qraySmokeWind("r_qraySmokeWind", "0 0 0", CVAR_RENDERER | CVAR_ARCHIVE,
+                       "QuakeRay smoke wind direction (x y z)");
 
 namespace
 {
@@ -40,6 +62,11 @@ constexpr uint32_t kMaxEffectDrawsPerFrame = 2400u;
 uint32_t g_lastUploadedEffects = 0;
 
 QrInstance g_fxInstance = nullptr;
+QrInstance g_smokeSettingsInstance = nullptr;
+QrSmokeRenderMode g_lastSmokeMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+QrFloat3D g_lastSmokeWind = { { 0.0f, 0.0f, 0.0f } };
+bool g_smokeSettingsValid = false;
+uint64_t g_levelEffectsFrameCounter = 0;
 std::unordered_map<idCinematic *, QrMaterial> g_cinematicMats;
 std::unordered_map<const idImage *, QrMaterial> g_cleanAdditiveMats;
 std::unordered_map<const idImage *, QrMaterial> g_screenEmissiveAdditiveMats;
@@ -239,6 +266,7 @@ QrMaterial CreateCleanAdditiveMaterialVariant(
     std::vector<uint8_t> cleaned(img->qrayPixels, img->qrayPixels + nPix * 4u);
 
     // Zero low JPEG/DXT black-background noise <= 6 and smoothly ramp 6..18 to prevent HDR ignition.
+    uint8_t maxAlpha = 0u;
     for (size_t i = 0; i < nPix; ++i)
     {
         uint8_t *px = &cleaned[i * 4u];
@@ -256,6 +284,26 @@ QrMaterial CreateCleanAdditiveMaterialVariant(
             px[1] = static_cast<uint8_t>(static_cast<float>(px[1]) * scale);
             px[2] = static_cast<uint8_t>(static_cast<float>(px[2]) * scale);
         }
+        if (px[3] > maxAlpha)
+        {
+            maxAlpha = px[3];
+        }
+    }
+
+    // Bake texture alpha into RGB and set alpha to 255 so additive sprites match the
+    // behind-glass proxy PARTICLE_BLEND_ADD_ALPHA (SRC_ALPHA / ONE) exactly and broken
+    // all-zero-alpha 32-bit TGAs stay visible (matching Doom 3's SelectInternalFormat).
+    for (size_t i = 0; i < nPix; ++i)
+    {
+        uint8_t *px = &cleaned[i * 4u];
+        const uint8_t a = (maxAlpha == 0u) ? 255u : px[3];
+        if (a != 255u)
+        {
+            px[0] = static_cast<uint8_t>((static_cast<unsigned>(px[0]) * a + 127u) / 255u);
+            px[1] = static_cast<uint8_t>((static_cast<unsigned>(px[1]) * a + 127u) / 255u);
+            px[2] = static_cast<uint8_t>((static_cast<unsigned>(px[2]) * a + 127u) / 255u);
+        }
+        px[3] = 255u;
     }
 
     std::vector<uint8_t> rme;
@@ -393,21 +441,27 @@ QrMaterial EnsureCinematicMaterial(QrInstance inst, idCinematic *cinObj, const b
 
 bool MatchesStaticModelSurfaceGeo(const idRenderEntityLocal *entDef, const srfTriangles_t *geo)
 {
-    if (!entDef || !entDef->parms.hModel || !geo)
+    if (!entDef || !geo)
     {
         return false;
     }
-    const idRenderModel *model = entDef->parms.hModel;
-    const int nSurfs = model->NumSurfaces();
-    for (int i = 0; i < nSurfs; ++i)
-    {
-        const modelSurface_t *ms = model->Surface(i);
-        if (ms && ms->geometry == geo)
+    auto matchModel = [geo](const idRenderModel *model) -> bool {
+        if (!model)
         {
-            return true;
+            return false;
         }
-    }
-    return false;
+        const int nSurfs = model->NumSurfaces();
+        for (int i = 0; i < nSurfs; ++i)
+        {
+            const modelSurface_t *ms = model->Surface(i);
+            if (ms && ms->geometry == geo)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    return matchModel(entDef->parms.hModel) || matchModel(entDef->dynamicModel);
 }
 
 bool IsLiveRuntimeDecalOnStaticWorld(const drawSurf_t *ds)
@@ -433,11 +487,7 @@ bool IsLiveRuntimeDecalOnStaticWorld(const drawSurf_t *ds)
 
 bool IsFakeBlobShadow(const std::string &normName)
 {
-    return ContainsLower(normName, "blobshadow") ||
-           ContainsLower(normName, "roundshadow") ||
-           ContainsLower(normName, "markshadow") ||
-           ContainsLower(normName, "projectionshadow") ||
-           normName == "textures/sfx/shadow";
+    return QrayEffects::IsFakeBlobShadowName(normName);
 }
 
 bool IsGlassExcludedFromDistortion(const idMaterial *mat, const D3MaterialDef *d3Def,
@@ -462,8 +512,13 @@ bool IsGlassExcludedFromDistortion(const idMaterial *mat, const D3MaterialDef *d
     return ContainsLower(normName, "glass") || ContainsLower(normName, "window");
 }
 
-bool IsHeatHazeOrDistortion(const idMaterial *mat, const std::string &normName)
+bool IsHeatHazeOrDistortion(const idMaterial *mat, const D3MaterialDef *d3Def,
+                            const std::string &normName)
 {
+    if (d3Def && d3Def->IsCurrentRenderDistortionOnly())
+    {
+        return true;
+    }
     if (!mat)
     {
         return false;
@@ -488,6 +543,131 @@ bool IsHeatHazeOrDistortion(const idMaterial *mat, const std::string &normName)
     return false;
 }
 
+bool IsAdditiveOnlyFxMaterial(const idMaterial *mat, const float *regs)
+{
+    if (!mat)
+    {
+        return false;
+    }
+    bool found = false;
+    const int nStages = mat->GetNumStages();
+    for (int s = 0; s < nStages; ++s)
+    {
+        const shaderStage_t *st = mat->GetStage(s);
+        if (!st || st->newStage != nullptr)
+        {
+            continue;
+        }
+        if (regs && regs[st->conditionRegister] == 0.0f)
+        {
+            continue;
+        }
+        if ((st->drawStateBits & GLS_COLORMASK) == GLS_COLORMASK)
+        {
+            continue;
+        }
+        if (st->lighting != SL_AMBIENT && st->lighting != SL_DIFFUSE)
+        {
+            continue;
+        }
+        const int src = st->drawStateBits & GLS_SRCBLEND_BITS;
+        const int dst = st->drawStateBits & GLS_DSTBLEND_BITS;
+        if (dst == GLS_DSTBLEND_ZERO)
+        {
+            continue;
+        }
+        found = true;
+        if (dst != GLS_DSTBLEND_ONE)
+        {
+            return false;
+        }
+        if (src != GLS_SRCBLEND_ONE && src != GLS_SRCBLEND_SRC_ALPHA &&
+            src != GLS_SRCBLEND_ALPHA_SATURATE)
+        {
+            return false;
+        }
+    }
+    return found;
+}
+
+bool IsBillboardOrParticleSmokeSource(const drawSurf_t *ds)
+{
+    if (!ds)
+    {
+        return false;
+    }
+    if (ds->particle_radius >= 0.0f)
+    {
+        return true;
+    }
+    if (ds->space && ds->space->entityDef && ds->space->entityDef->parms.hModel)
+    {
+        const idRenderModel *model = ds->space->entityDef->parms.hModel;
+        if (dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
+        {
+            return true;
+        }
+        const char *modelName = model->Name();
+        if (modelName && std::strstr(modelName, "_SmokeParticle_Snapshot_") != nullptr)
+        {
+            return true;
+        }
+    }
+    if (ds->material)
+    {
+        const deform_t deform = ds->material->Deform();
+        if (deform == DFRM_SPRITE || deform == DFRM_TUBE ||
+            deform == DFRM_PARTICLE || deform == DFRM_PARTICLE2)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsNonTracedFxDrawSurf(const drawSurf_t *ds, const idMaterial *mat, const idRenderEntityLocal *entDef)
+{
+    if (mat && QrayDynamics_IsNonTracedFxDeform(static_cast<int>(mat->Deform())))
+    {
+        return true;
+    }
+    if (ds && ds->particle_radius >= 0.0f)
+    {
+        return true;
+    }
+    if (entDef && entDef->parms.hModel)
+    {
+        const idRenderModel *model = entDef->parms.hModel;
+        if (dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
+        {
+            return true;
+        }
+        const char *modelName = model->Name();
+        if (modelName && QrayDynamics_IsNonTracedFxModelName(modelName))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MatchesSelfLitFxKeywords(const std::string &normName)
+{
+    static constexpr const char *kKeys[] = {
+        "fire", "flame", "ember", "plasma", "muzzle", "electric", "spark",
+        "glow", "corona", "flare", "explosion", "blast", "bolt", "arc",
+        "lightning", "shock", "bfg", "rocket", "flash"
+    };
+    for (const char *kw : kKeys)
+    {
+        if (ContainsLower(normName, kw))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool IsDecalOrOverlayMaterial(const idMaterial *mat, const D3MaterialDef *d3Def,
                               const std::string &normName)
 {
@@ -506,9 +686,7 @@ bool IsDecalOrOverlayMaterial(const idMaterial *mat, const D3MaterialDef *d3Def,
 
 bool IsSmokeMaterial(const std::string &normName)
 {
-    return ContainsLower(normName, "smoke") || ContainsLower(normName, "steam") ||
-           ContainsLower(normName, "dust") || ContainsLower(normName, "mist") ||
-           ContainsLower(normName, "fog") || ContainsLower(normName, "cloud");
+    return QrayEffects::MatchesSmokeKeywords(normName) || ContainsLower(normName, "poof");
 }
 
 bool IsParticleOrSpriteMaterial(const drawSurf_t *ds, const idMaterial *mat,
@@ -529,11 +707,28 @@ bool IsParticleOrSpriteMaterial(const drawSurf_t *ds, const idMaterial *mat,
     {
         return true;
     }
-    return ContainsLower(normName, "particle") || ContainsLower(normName, "spark") ||
-           ContainsLower(normName, "flare") || ContainsLower(normName, "flame") ||
-           ContainsLower(normName, "fire") || ContainsLower(normName, "muzzle") ||
-           ContainsLower(normName, "plasma") || ContainsLower(normName, "beam") ||
-           ContainsLower(normName, "laser") || ContainsLower(normName, "sprite");
+    return QrayEffects::MatchesParticleOrSpriteKeywords(normName);
+}
+
+bool IsEnvOrCubemapStage(const shaderStage_t *stage, const idImage *img)
+{
+    if (stage && (stage->texture.texgen == TG_REFLECT_CUBE ||
+                  stage->texture.texgen == TG_DIFFUSE_CUBE ||
+                  stage->texture.texgen == TG_SKYBOX_CUBE ||
+                  stage->texture.texgen == TG_WOBBLESKY_CUBE))
+    {
+        return true;
+    }
+    if (img && img->type == TT_CUBIC)
+    {
+        return true;
+    }
+    if (img && img->imgName.c_str() &&
+        QrayEffects::IsEnvOrCubemapShellName(ToLowerAsciiFx(img->imgName.c_str())))
+    {
+        return true;
+    }
+    return false;
 }
 
 bool HasCinematicStage(const idMaterial *mat)
@@ -557,6 +752,10 @@ bool HasCinematicStage(const idMaterial *mat)
 bool IsTracedOpaqueGlassWaterMirror(const idMaterial *mat, const D3MaterialDef *d3Def,
                                     const std::string &normName)
 {
+    if (QrayDynamics_IsNonTracedFxDeform(static_cast<int>(mat->Deform())))
+    {
+        return false;
+    }
     if (d3Def && d3Def->IsOverlayOnly())
     {
         return false;
@@ -916,30 +1115,31 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
          (!isDecal && !isEffectSprite && !isSpectrumDecal && ds->space->entityDef != nullptr &&
           mat->Deform() == DFRM_NONE));
 
-    // Precompute Doom 3 world coordinates once in meters (with anti-Z-fight camera push if requested).
+    // Precompute Doom 3 world coordinates once (in Doom units) and apply one uniform
+    // per-surface anti-Z-fight offset along normalize(vieworg - centroid).
     static std::vector<std::array<float, 3>> worldPts;
     worldPts.resize(static_cast<size_t>(nVerts));
+    double centroidSum[3] = { 0.0, 0.0, 0.0 };
     for (int v = 0; v < nVerts; ++v)
     {
         const idVec3 &xyz = srcVerts[v].xyz;
-        float wx = mm[0] * xyz.x + mm[4] * xyz.y + mm[8] * xyz.z + mm[12];
-        float wy = mm[1] * xyz.x + mm[5] * xyz.y + mm[9] * xyz.z + mm[13];
-        float wz = mm[2] * xyz.x + mm[6] * xyz.y + mm[10] * xyz.z + mm[14];
-        if (biasUnits > 0.0f)
-        {
-            const float dx = vieworg[0] - wx;
-            const float dy = vieworg[1] - wy;
-            const float dz = vieworg[2] - wz;
-            const float lenSq = dx * dx + dy * dy + dz * dz;
-            if (lenSq > 1e-6f)
-            {
-                const float inv = biasUnits / std::sqrt(lenSq);
-                wx += dx * inv;
-                wy += dy * inv;
-                wz += dz * inv;
-            }
-        }
+        const float wx = mm[0] * xyz.x + mm[4] * xyz.y + mm[8] * xyz.z + mm[12];
+        const float wy = mm[1] * xyz.x + mm[5] * xyz.y + mm[9] * xyz.z + mm[13];
+        const float wz = mm[2] * xyz.x + mm[6] * xyz.y + mm[10] * xyz.z + mm[14];
         worldPts[static_cast<size_t>(v)] = { wx, wy, wz };
+        centroidSum[0] += wx;
+        centroidSum[1] += wy;
+        centroidSum[2] += wz;
+    }
+    const float centroidUnits[3] = {
+        static_cast<float>(centroidSum[0] / nVerts),
+        static_cast<float>(centroidSum[1] / nVerts),
+        static_cast<float>(centroidSum[2] / nVerts),
+    };
+    if (biasUnits > 0.0f)
+    {
+        QrayEffects::ApplyUniformCentroidOffset(
+            reinterpret_cast<float (*)[3]>(worldPts.data()), nVerts, vieworg, biasUnits);
     }
 
     g_fxIndices.clear();
@@ -1077,17 +1277,23 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
         {
             continue;
         }
-        const bool isDarkenBlend =
-            (srcBlend == QR_BLEND_FACTOR_ZERO && dstBlend == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR) ||
-            (srcBlend == QR_BLEND_FACTOR_DST_COLOR && dstBlend == QR_BLEND_FACTOR_ZERO);
+        const bool isDarkenBlend = QrayEffects::IsDarkenBlend(srcBlend, dstBlend);
         const bool isAdditiveBlend = (dstBlend == QR_BLEND_FACTOR_ONE &&
                                       (srcBlend == QR_BLEND_FACTOR_ONE ||
                                        srcBlend == QR_BLEND_FACTOR_SRC_ALPHA ||
                                        srcBlend == QR_BLEND_FACTOR_SRC_COLOR));
         const bool stageAlphaTested = (pStage->hasAlphaTest && !pStage->ignoreAlphaTest);
+        // FX-02/FX-03: when the PBR G-buffer decal manager owns this surface, skip the
+        // base/darken raster stage (keeping any additive glow stage).
+        if (isDecal && !isGuiSurface && !isAdditiveBlend && !isSpectrumDecal &&
+            QrayDecals_IsManagedRasterDecal(ds))
+        {
+            continue;
+        }
 
         QrMaterial qrMat = QR_NO_MATERIAL;
         bool useStageScreenEmission = false;
+        bool stageUsesLumaAlpha = false;
         if (pStage->texture.cinematic != nullptr)
         {
             if (r_skipDynamicTextures.GetBool())
@@ -1122,8 +1328,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             else
             {
                 const bool hasAlpha = isDarkenBlend ? true : ImageHasTransparentAlpha(img);
-                const bool isEnvMap = (pStage->texture.texgen == TG_REFLECT_CUBE) ||
-                                      ContainsLower(ToLowerAsciiFx(img->imgName.c_str()), "env");
+                const bool isEnvMap = IsEnvOrCubemapStage(pStage, img);
                 const bool isOpaqueAlphaDecal =
                     isDecal && !isGuiSurface && !stageAlphaTested && !isDarkenBlend &&
                     !isAdditiveBlend &&
@@ -1140,6 +1345,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                     {
                         continue;
                     }
+                    stageUsesLumaAlpha = true;
                     stageColor[3] *= std::clamp(colorPeak, 0.0f, 1.0f);
                     srcBlend = QR_BLEND_FACTOR_ONE;
                     dstBlend = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
@@ -1147,16 +1353,21 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                 }
                 else
                 {
-                    if (!isDarkenBlend && !hasAlpha && isEffectSprite && !isEnvMap)
+                    if (!isDarkenBlend && isEffectSprite && !isEnvMap &&
+                        ((!hasAlpha && !isAdditiveBlend) ||
+                         (srcBlend == QR_BLEND_FACTOR_ONE && dstBlend == QR_BLEND_FACTOR_ONE)))
                     {
-                        srcBlend = QR_BLEND_FACTOR_ONE;
+                        // Use SRC_ALPHA / ONE additive blend so behind-glass particle proxies
+                        // (PARTICLE_BLEND_ADD_ALPHA) accept the sprite instead of rejecting ONE/ONE.
+                        srcBlend = QR_BLEND_FACTOR_SRC_ALPHA;
                         dstBlend = QR_BLEND_FACTOR_ONE;
                     }
                     useStageScreenEmission = useAuthoredScreenEmission && !isGuiSurface && !isDecal &&
                                              isAdditiveBlend && !isEnvMap && !isDarkenBlend;
                     const bool useCleanAdditive =
-                        !isDarkenBlend && !isEnvMap && isEffectSprite &&
-                        (isAdditiveBlend || !hasAlpha);
+                        !isDarkenBlend && !isEnvMap &&
+                        ((isEffectSprite && (isAdditiveBlend || !hasAlpha)) ||
+                         (isDecal && !isGuiSurface && isAdditiveBlend));
                     qrMat = useStageScreenEmission
                                 ? EnsureScreenEmissiveAdditiveMaterial(inst, img)
                                 : (useCleanAdditive ? EnsureCleanAdditiveMaterial(inst, img)
@@ -1176,14 +1387,17 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             RB_GetShaderTextureMatrix(regs, &pStage->texture, texMat);
         }
 
-        const bool isSmokeSprite =
-            !isGuiSurface && !isDecal && !isAdditiveBlend &&
-            srcBlend == QR_BLEND_FACTOR_SRC_ALPHA &&
-            dstBlend == QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
-            (IsSmokeMaterial(normName) || ContainsLower(normName, "poof"));
         const bool isParticleSprite = !isGuiSurface && !isDecal && isEffectSprite;
         const bool isSelfLitSpark = isParticleSprite &&
-                                    (dstBlend == QR_BLEND_FACTOR_ONE);
+                                    (dstBlend == QR_BLEND_FACTOR_ONE ||
+                                     stageUsesLumaAlpha ||
+                                     MatchesSelfLitFxKeywords(normName));
+        uint32_t particleCluster = QrayEffects::SelfLitCluster();
+        if (isParticleSprite && !isSelfLitSpark)
+        {
+            // Resolve the real cluster; clusterless hosts fall back to QR_CLUSTER_NONE.
+            particleCluster = ResolveEditorLightCluster(QrayScene_GetRuntime().scene, centroidUnits);
+        }
 
         g_fxVerts.resize(static_cast<size_t>(nVerts));
         float maxSpecContribution = isSpectrumDecal ? 0.0f : 1.0f;
@@ -1221,6 +1435,14 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                 vg = sv.color[1] / 255.0f;
                 vb = sv.color[2] / 255.0f;
                 va = sv.color[3] / 255.0f;
+                if (QrayEffects::IsZeroedVertexRgba(sv.color))
+                {
+                    // rgbGen identity with uninitialized (0,0,0,0) vertex color must be white.
+                    vr = 1.0f;
+                    vg = 1.0f;
+                    vb = 1.0f;
+                    va = 1.0f;
+                }
             }
             else if (pStage->vertexColor == SVC_INVERSE_MODULATE)
             {
@@ -1251,7 +1473,9 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             }
 
             qv.packedColor = PackRgba8Fx(cr, cg, cb, ca);
-            qv.cluster = isSelfLitSpark ? 0xFFFFFFFFu : 0u;
+            qv.cluster = isParticleSprite ? (isSelfLitSpark ? QrayEffects::SelfLitCluster()
+                                                            : particleCluster)
+                                          : 0u;
         }
         if (isSpectrumDecal && maxSpecContribution <= 1e-4f)
         {
@@ -1271,14 +1495,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                                        ? (1.5f * std::max(0.0f, authoredEmissiveScale))
                                        : 1.0f;
         const float scale = (isGuiSurface ? 1.0f : std::max(0.0f, colorScale)) * emissionMult;
-        if (isSmokeSprite)
-        {
-            uploadInfo.color = { { 2.5f * scale, 2.5f * scale, 2.5f * scale, 0.70f } };
-        }
-        else
-        {
-            uploadInfo.color = { { scale, scale, scale, 1.0f } };
-        }
+        uploadInfo.color = { { scale, scale, scale, 1.0f } };
         uploadInfo.texCoordScale[0] = 1.0f;
         uploadInfo.texCoordScale[1] = 1.0f;
         uploadInfo.material = qrMat;
@@ -1297,7 +1514,15 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
         }
         if (isParticleSprite)
         {
-            uploadInfo.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+            // When authored screen emission is active, keep PARTICLE_SPRITE (proxy capture +
+            // behind-glass discard) but omit STATE_PARTICLE so RsWorld outputs outScreenEmission.
+            uploadInfo.pipelineState |=
+                QrayEffects::LitParticlePipelineState(
+                    r_qrayParticleLighting.GetBool() && !useStageScreenEmission, true);
+            if (!useStageScreenEmission)
+            {
+                uploadInfo.smokeLook = QrayEffects::LitParticleSmokeLook();
+            }
         }
 
         if (qrUploadRasterizedGeometry(inst, &uploadInfo, nullptr, nullptr) == QR_SUCCESS)
@@ -1312,15 +1537,109 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
 
 } // namespace
 
-void QrayEffects_UploadView(const struct viewDef_s *vd)
+namespace
 {
-    g_lastUploadedEffects = 0;
-    QrInstance inst = QrayBackend_GetInstance();
-    if (!inst || !vd)
+
+struct FxDrawCandidate
+{
+    int dsIndex = -1;
+    float colorScale = 1.0f;
+    bool useScreenEmission = false;
+    float emissiveScale = 1.0f;
+    bool isSpectrumDecal = false;
+    int spectrum = 0;
+    std::string normName;
+    std::string assetKey;
+    uint64_t instanceId = 0;
+    float originUnits[3] = {};
+    float originMeters[3] = {};
+    uint32_t cluster = QR_CLUSTER_NONE;
+    bool hiddenByLevelEffects = false;
+};
+
+struct FxObsPrev
+{
+    float prevOrigin[3] = {};
+    double prevTime = 0.0;
+    uint64_t lastSeenFrame = 0;
+    bool valid = false;
+};
+
+struct FxSmokeBirth
+{
+    double birthTime = 0.0;
+    uint64_t lastSeenFrame = 0;
+};
+
+struct FxFrameState
+{
+    const viewDef_t *vd = nullptr;
+    QrInstance inst = nullptr;
+    bool classified = false;
+    std::vector<FxDrawCandidate> passDecals;
+    std::vector<int> passGuisAndCinematics;
+    std::vector<FxDrawCandidate> passWorldFx;
+    std::vector<FxDrawCandidate> passParticles;
+    std::vector<FxDrawCandidate> passSmoke;
+    std::vector<QrDistortionPrimitive> distortions;
+    std::vector<D3ActiveSpectrumLight> spectrumLights;
+};
+
+FxFrameState g_frameState;
+std::unordered_map<uint64_t, FxObsPrev> g_obsPrev;
+std::unordered_map<uint64_t, FxSmokeBirth> g_smokeBirth;
+double g_prevViewTime = -1.0;
+
+uint64_t HashFxString(const std::string &s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : s)
+    {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+float HashFxToUnit(uint64_t h)
+{
+    return static_cast<float>((h >> 40u) & 0xFFFFFFu) / 16777215.0f;
+}
+
+uint64_t MakeFxInstanceId(const idRenderEntityLocal *ent, const std::string &normName)
+{
+    const uint64_t entPart = static_cast<uint64_t>(ent ? (ent->index + 1) : 0) << 32u;
+    return entPart ^ (HashFxString(normName) & 0xFFFFFFFFULL);
+}
+
+std::string MakeFxAssetKey(const std::string &normName, const idRenderEntityLocal *ent)
+{
+    std::string out = normName;
+    if (ent && ent->parms.hModel && ent->parms.hModel->Name() &&
+        ent->parms.hModel->Name()[0] != '\0')
+    {
+        out += ' ';
+        out += ToLowerAsciiFx(ent->parms.hModel->Name());
+    }
+    return out;
+}
+
+void ComputeSurfCentroidUnits(const drawSurf_t *ds, float out[3])
+{
+    out[0] = out[1] = out[2] = 0.0f;
+    if (!ds || !ds->geo || !ds->space)
     {
         return;
     }
+    const idVec3 centerLocal = ds->geo->bounds.GetCenter();
+    const float *mm = ds->space->modelMatrix;
+    out[0] = mm[0] * centerLocal.x + mm[4] * centerLocal.y + mm[8] * centerLocal.z + mm[12];
+    out[1] = mm[1] * centerLocal.x + mm[5] * centerLocal.y + mm[9] * centerLocal.z + mm[13];
+    out[2] = mm[2] * centerLocal.x + mm[6] * centerLocal.y + mm[10] * centerLocal.z + mm[14];
+}
 
+void EnsureFxInstanceCaches(QrInstance inst)
+{
     if (g_fxInstance != inst)
     {
         g_cinematicMats.clear();
@@ -1330,27 +1649,72 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
         g_imageHasAlphaCache.clear();
         g_fxMaterialParamsCache.clear();
         g_fxInstance = inst;
+        g_smokeSettingsValid = false;
     }
+}
+
+void SyncSmokeAndParticleSettings(QrInstance inst)
+{
+    if (!inst)
+    {
+        return;
+    }
+    const bool instanceChanged = !g_smokeSettingsValid || g_smokeSettingsInstance != inst;
+
+    const std::string modeStr = ToLowerAsciiFx(r_qraySmokeMode.GetString());
+    const QrSmokeRenderMode mode = (modeStr == "legacy") ? QR_SMOKE_RENDER_MODE_LEGACY
+                                                         : QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+    if (instanceChanged || mode != g_lastSmokeMode)
+    {
+        qrSetSmokeRenderMode(inst, mode);
+        g_lastSmokeMode = mode;
+    }
+
+    float wx = 0.0f, wy = 0.0f, wz = 0.0f;
+    if (const char *windStr = r_qraySmokeWind.GetString())
+    {
+        if (std::sscanf(windStr, "%f %f %f", &wx, &wy, &wz) != 3)
+        {
+            wx = wy = wz = 0.0f;
+        }
+    }
+    if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz))
+    {
+        wx = wy = wz = 0.0f;
+    }
+    const QrFloat3D wind = { { wx, wy, wz } };
+    if (instanceChanged ||
+        g_lastSmokeWind.data[0] != wind.data[0] ||
+        g_lastSmokeWind.data[1] != wind.data[1] ||
+        g_lastSmokeWind.data[2] != wind.data[2])
+    {
+        qrSetSmokeWindDirection(inst, &wind);
+        g_lastSmokeWind = wind;
+    }
+
+    // FX-05: enable particle proxy capture only when behind-glass particles are on.
+    qrSetParticleProxyGate(inst, 1u, QrayEffects_GetGlassParticlesEnabled() ? 1u : 0u);
+
+    g_smokeSettingsInstance = inst;
+    g_smokeSettingsValid = true;
+}
+
+void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
+{
+    g_frameState.vd = vd;
+    g_frameState.inst = inst;
+    g_frameState.classified = true;
+    g_frameState.passDecals.clear();
+    g_frameState.passGuisAndCinematics.clear();
+    g_frameState.passWorldFx.clear();
+    g_frameState.passParticles.clear();
+    g_frameState.passSmoke.clear();
+    g_frameState.distortions.clear();
 
     EditorAssetSource &assets = QrayScene_GetAssets();
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
-
-    static std::vector<D3ActiveSpectrumLight> activeSpectrumLights;
-    CollectActiveSpectrumLights(vd, activeSpectrumLights);
-
-    struct FxDrawCandidate
-    {
-        int dsIndex = -1;
-        float colorScale = 1.0f;
-        bool useScreenEmission = false;
-        float emissiveScale = 1.0f;
-        bool isSpectrumDecal = false;
-        int spectrum = 0;
-    };
-    std::vector<FxDrawCandidate> passDecals;
-    std::vector<int> passGuisAndCinematics;
-    std::vector<FxDrawCandidate> passParticlesAndFx;
-    std::vector<QrDistortionPrimitive> distortions;
+    CollectActiveSpectrumLights(vd, g_frameState.spectrumLights);
+    std::unordered_map<uint64_t, uint32_t> entityMatOccurrences;
 
     for (int i = 0; i < vd->numDrawSurfs; ++i)
     {
@@ -1374,10 +1738,10 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             continue;
         }
 
-        // Pass 2 candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens
+        // World FX pass candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens
         if (ds->space->entityDef == nullptr || HasCinematicStage(mat))
         {
-            passGuisAndCinematics.push_back(i);
+            g_frameState.passGuisAndCinematics.push_back(i);
             continue;
         }
 
@@ -1398,36 +1762,13 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             continue;
         }
 
-        bool fxAuthored = false;
-        const EditorMaterialParams fxParams = ResolveAuthoredFxMaterialParams(normName, &fxAuthored);
-        if (!fxParams.enabled ||
-            ((d3Def && d3Def->IsOverlayOnly()) && (fxParams.disabledStagesMask & 1u) != 0u))
-        {
-            continue;
-        }
-        const float fxColorScale = std::max(0.0f, fxParams.baseFactor);
-        const bool fxScreenEmission =
-            fxAuthored && fxParams.emissiveEnabled &&
-            (!fxParams.emissiveTexture.empty() || fxParams.luma);
-        const float fxEmissiveScale = std::max(0.0f, fxParams.emissiveFactor);
-
-        // Spectrum-gated decals/surfaces ("invisible ink" pentagrams revealed only during spawn FX)
-        const int surfSpectrum = mat->Spectrum();
-        if (surfSpectrum != 0)
-        {
-            if (SurfaceOverlapsSpectrumLight(ds, activeSpectrumLights, surfSpectrum))
-            {
-                passDecals.push_back(
-                    FxDrawCandidate{ i, fxColorScale, false, 0.0f, true, surfSpectrum });
-            }
-            continue;
-        }
-
-        // Pass 4 candidates: heat-haze / plasma shockwave distortions (never Doom 3 glass)
+        // Distortions: heat-haze / plasma shockwave (never Doom 3 glass). Checked before
+        // authored stage masks so _currentRender-only distortion materials (vpstatic) still
+        // produce distortion primitives even when overlay stages are disabled.
         if (!IsGlassExcludedFromDistortion(mat, d3Def, normName) &&
-            IsHeatHazeOrDistortion(mat, normName))
+            IsHeatHazeOrDistortion(mat, d3Def, normName))
         {
-            if (distortions.size() < QR_MAX_DISTORTION_PRIMITIVES)
+            if (g_frameState.distortions.size() < QR_MAX_DISTORTION_PRIMITIVES)
             {
                 const idVec3 centerLocal = ds->geo->bounds.GetCenter();
                 const float *mm = ds->space->modelMatrix;
@@ -1458,7 +1799,37 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
                 prim.rimHighlight = 0.0f;
                 prim.fade = 1.0f;
                 prim.seed = static_cast<float>(i);
-                distortions.push_back(prim);
+                g_frameState.distortions.push_back(prim);
+            }
+            continue;
+        }
+
+        bool fxAuthored = false;
+        const EditorMaterialParams fxParams = ResolveAuthoredFxMaterialParams(normName, &fxAuthored);
+        if (!fxParams.enabled ||
+            ((d3Def && d3Def->IsOverlayOnly()) && (fxParams.disabledStagesMask & 1u) != 0u))
+        {
+            continue;
+        }
+        const float fxColorScale = std::max(0.0f, fxParams.baseFactor);
+        const bool fxScreenEmission =
+            fxAuthored && fxParams.emissiveEnabled &&
+            (!fxParams.emissiveTexture.empty() || fxParams.luma);
+        const float fxEmissiveScale = std::max(0.0f, fxParams.emissiveFactor);
+
+        // Spectrum-gated decals/surfaces ("invisible ink" pentagrams revealed only during spawn FX)
+        const int surfSpectrum = mat->Spectrum();
+        if (surfSpectrum != 0)
+        {
+            if (SurfaceOverlapsSpectrumLight(ds, g_frameState.spectrumLights, surfSpectrum))
+            {
+                FxDrawCandidate cand;
+                cand.dsIndex = i;
+                cand.colorScale = fxColorScale;
+                cand.isSpectrumDecal = true;
+                cand.spectrum = surfSpectrum;
+                cand.normName = normName;
+                g_frameState.passDecals.push_back(cand);
             }
             continue;
         }
@@ -1474,71 +1845,601 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
             continue;
         }
 
-        if (IsTracedOpaqueGlassWaterMirror(mat, d3Def, normName) && !isLiveDecal)
+        if (IsTracedOpaqueGlassWaterMirror(mat, d3Def, normName) && !isLiveDecal &&
+            !IsNonTracedFxDrawSurf(ds, mat, entDef))
         {
             // Traced opaque / cutout / mirror / glass / water handled by QrayDynamics.
             continue;
         }
 
-        const FxDrawCandidate cand{ i, fxColorScale, fxScreenEmission, fxEmissiveScale };
+        FxDrawCandidate cand;
+        cand.dsIndex = i;
+        cand.colorScale = fxColorScale;
+        cand.useScreenEmission = fxScreenEmission;
+        cand.emissiveScale = fxEmissiveScale;
+        cand.normName = normName;
         if (isLiveDecal || IsDecalOrOverlayMaterial(mat, d3Def, normName))
         {
-            passDecals.push_back(cand);
+            g_frameState.passDecals.push_back(cand);
         }
         else
         {
-            passParticlesAndFx.push_back(cand);
+            cand.assetKey = MakeFxAssetKey(normName, entDef);
+            const uint64_t baseInstanceId = MakeFxInstanceId(entDef, normName);
+            const uint32_t occ = entityMatOccurrences[baseInstanceId]++;
+            cand.instanceId = (occ == 0u)
+                                  ? baseInstanceId
+                                  : (baseInstanceId ^
+                                     (static_cast<uint64_t>(occ) * 0x9E3779B97F4A7C15ULL));
+            ComputeSurfCentroidUnits(ds, cand.originUnits);
+            cand.originMeters[0] = EditorMetersLength(cand.originUnits[0]);
+            cand.originMeters[1] = EditorMetersLength(cand.originUnits[1]);
+            cand.originMeters[2] = EditorMetersLength(cand.originUnits[2]);
+            cand.cluster = ResolveEditorLightCluster(QrayScene_GetRuntime().scene, cand.originUnits);
+
+            const bool particleOrSprite = IsParticleOrSpriteMaterial(ds, mat, normName);
+            if (IsSmokeMaterial(normName) &&
+                (IsBillboardOrParticleSmokeSource(ds) || particleOrSprite) &&
+                !IsAdditiveOnlyFxMaterial(mat, ds->shaderRegisters))
+            {
+                g_frameState.passSmoke.push_back(cand);
+            }
+            else if (particleOrSprite)
+            {
+                g_frameState.passParticles.push_back(cand);
+            }
+            else
+            {
+                g_frameState.passWorldFx.push_back(cand);
+            }
         }
     }
 
-    // Strictly ordered submission:
+    // FX-10: observe classic sprites for the authored level-effects runtime, then hide
+    // sprites replaced by referenced smoke/particle effects.
+    EditorSceneRuntime &runtime = QrayScene_GetRuntime();
+    runtime.SyncLevelEffectsRuntime();
+
+    const double now = static_cast<double>(vd->floatTime);
+    const float frameDt = (g_prevViewTime >= 0.0 && now >= g_prevViewTime)
+                              ? static_cast<float>(std::clamp(now - g_prevViewTime, 0.001, 0.05))
+                              : (1.0f / 60.0f);
+    g_prevViewTime = now;
+    runtime.levelEffectsSimTime += static_cast<double>(frameDt);
+
+    ++g_levelEffectsFrameCounter;
+    const uint64_t frameSerial = g_levelEffectsFrameCounter;
+
+    static std::vector<qray::fx::Observation> observations;
+    observations.clear();
+    auto appendObservation = [&](const FxDrawCandidate &cand) {
+        if (cand.assetKey.empty())
+        {
+            return;
+        }
+        const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
+        qray::fx::Observation obs{};
+        obs.asset = cand.assetKey.c_str();
+        obs.instanceId = cand.instanceId;
+        obs.origin[0] = cand.originMeters[0];
+        obs.origin[1] = cand.originMeters[1];
+        obs.origin[2] = cand.originMeters[2];
+        FxObsPrev &prev = g_obsPrev[cand.instanceId];
+        if (prev.valid && prev.lastSeenFrame + 2u >= frameSerial)
+        {
+            obs.prevOrigin[0] = prev.prevOrigin[0];
+            obs.prevOrigin[1] = prev.prevOrigin[1];
+            obs.prevOrigin[2] = prev.prevOrigin[2];
+            obs.prevDt = static_cast<float>(std::clamp(now - prev.prevTime, 0.0, 0.1));
+        }
+        else
+        {
+            obs.prevOrigin[0] = cand.originMeters[0];
+            obs.prevOrigin[1] = cand.originMeters[1];
+            obs.prevOrigin[2] = cand.originMeters[2];
+            obs.prevDt = 0.0f;
+        }
+        if (ds && ds->space && ds->space->entityDef)
+        {
+            const idVec3 &fwd = ds->space->entityDef->parms.axis[0];
+            obs.forward[0] = fwd.x;
+            obs.forward[1] = fwd.y;
+            obs.forward[2] = fwd.z;
+        }
+        if (ds && ds->geo)
+        {
+            obs.radius = std::max(0.0f, EditorMetersLength(ds->geo->bounds.GetRadius()));
+            obs.isStatic = false;
+        }
+        obs.alpha = 1.0f;
+        obs.frame = static_cast<uint32_t>(frameSerial);
+        obs.cluster = cand.cluster;
+        observations.push_back(obs);
+
+        prev.prevOrigin[0] = cand.originMeters[0];
+        prev.prevOrigin[1] = cand.originMeters[1];
+        prev.prevOrigin[2] = cand.originMeters[2];
+        prev.prevTime = now;
+        prev.lastSeenFrame = frameSerial;
+        prev.valid = true;
+    };
+    for (const FxDrawCandidate &cand : g_frameState.passWorldFx)
+    {
+        appendObservation(cand);
+    }
+    for (const FxDrawCandidate &cand : g_frameState.passParticles)
+    {
+        appendObservation(cand);
+    }
+    for (const FxDrawCandidate &cand : g_frameState.passSmoke)
+    {
+        appendObservation(cand);
+    }
+
+    const float camMeters[3] = {
+        EditorMetersLength(vd->renderView.vieworg.x),
+        EditorMetersLength(vd->renderView.vieworg.y),
+        EditorMetersLength(vd->renderView.vieworg.z),
+    };
+    runtime.levelEffectsRuntime.Step(runtime.levelEffectsSimTime, frameDt, false, camMeters,
+                                     observations.empty() ? nullptr : observations.data(),
+                                     observations.size());
+
+    auto filterLevelEffectsHidden = [&](std::vector<FxDrawCandidate> &list) {
+        for (FxDrawCandidate &cand : list)
+        {
+            bool keepLight = false;
+            if (!cand.assetKey.empty() &&
+                runtime.levelEffectsRuntime.ShouldHide(cand.assetKey.c_str(), cand.instanceId,
+                                                       cand.originMeters, &keepLight))
+            {
+                cand.hiddenByLevelEffects = true;
+            }
+        }
+    };
+    filterLevelEffectsHidden(g_frameState.passWorldFx);
+    filterLevelEffectsHidden(g_frameState.passParticles);
+    filterLevelEffectsHidden(g_frameState.passSmoke);
+
+    // Prune stale observation / smoke trackers periodically.
+    if ((frameSerial % 600u) == 0u)
+    {
+        for (auto it = g_obsPrev.begin(); it != g_obsPrev.end();)
+        {
+            it = (it->second.lastSeenFrame + 120u < frameSerial) ? g_obsPrev.erase(it) : std::next(it);
+        }
+        for (auto it = g_smokeBirth.begin(); it != g_smokeBirth.end();)
+        {
+            it = (it->second.lastSeenFrame + 600u < frameSerial) ? g_smokeBirth.erase(it)
+                                                                 : std::next(it);
+        }
+    }
+}
+
+struct FxSmokePuff
+{
+    float centerMeters[3] = {};
+    float distSq = 0.0f;
+    float sizeMeters = 0.5f;
+    float alpha = 0.7f;
+    float density = 1.0f;
+    float age01 = 0.25f;
+    float seed = 0.0f;
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    uint32_t cluster = QR_CLUSTER_NONE;
+};
+
+void UploadSmokeCandidates(QrInstance inst, const viewDef_t *vd)
+{
+    if (!inst || !vd || !g_frameState.classified || g_frameState.vd != vd)
+    {
+        return;
+    }
+    const float *vieworg = &vd->renderView.vieworg.x;
+    const float camMeters[3] = {
+        EditorMetersLength(vieworg[0]),
+        EditorMetersLength(vieworg[1]),
+        EditorMetersLength(vieworg[2]),
+    };
+    const double now = static_cast<double>(vd->floatTime);
+    std::vector<FxSmokePuff> puffs;
+    puffs.reserve(g_frameState.passSmoke.size());
+
+    for (const FxDrawCandidate &cand : g_frameState.passSmoke)
+    {
+        if (cand.hiddenByLevelEffects)
+        {
+            continue;
+        }
+        const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
+        if (!ds || !ds->geo || !ds->material || !ds->space)
+        {
+            continue;
+        }
+        if (QrayGameplayFx_IsReplacedDrawSurf(ds, cand.normName.c_str()))
+        {
+            continue;
+        }
+        const float *regs = ds->shaderRegisters;
+        if (!regs)
+        {
+            continue;
+        }
+        const idMaterial *mat = ds->material;
+        float sr = 1.0f, sg = 1.0f, sb = 1.0f, sa = 0.7f;
+        bool foundStage = false;
+        for (int s = 0; s < mat->GetNumStages(); ++s)
+        {
+            const shaderStage_t *st = mat->GetStage(s);
+            if (!st || st->newStage != nullptr || regs[st->conditionRegister] == 0.0f)
+            {
+                continue;
+            }
+            sr = regs[st->color.registers[0]];
+            sg = regs[st->color.registers[1]];
+            sb = regs[st->color.registers[2]];
+            sa = regs[st->color.registers[3]];
+            if (!std::isfinite(sr) || !std::isfinite(sg) || !std::isfinite(sb) || !std::isfinite(sa))
+            {
+                sr = sg = sb = 1.0f;
+                sa = 0.7f;
+            }
+            foundStage = true;
+            break;
+        }
+        if (!foundStage)
+        {
+            continue;
+        }
+
+        FxSmokeBirth &birth = g_smokeBirth[cand.instanceId];
+        if (QrayEffects::ShouldResetSmokeBirth(birth.lastSeenFrame, g_levelEffectsFrameCounter))
+        {
+            birth.birthTime = now;
+        }
+        birth.lastSeenFrame = g_levelEffectsFrameCounter;
+        const float baseAge01 =
+            std::clamp(static_cast<float>((now - birth.birthTime) / 1.5), 0.05f, 0.95f);
+
+        const float density = std::clamp(cand.colorScale, 0.05f, 4.0f);
+        const float *mm = ds->space->modelMatrix;
+        const idDrawVert *verts = ds->geo->verts;
+        if (!verts && ds->geo->ambientCache)
+        {
+            verts = static_cast<const idDrawVert *>(vertexCache.Position(ds->geo->ambientCache));
+        }
+
+        const int numVerts = ds->geo->numVerts;
+        const int numIndexes = ds->geo->numIndexes;
+        const bool isQuadStripMesh =
+            verts != nullptr && QrayEffects::IsQuadStripSmokeMesh(numVerts, numIndexes);
+        if (isQuadStripMesh)
+        {
+            const int quadCount = numVerts / 4;
+            static constexpr size_t kMaxSmokePuffsPerFrame = 1024u;
+            for (int q = 0; q < quadCount; ++q)
+            {
+                if (puffs.size() >= kMaxSmokePuffsPerFrame)
+                {
+                    break;
+                }
+                const int base = q * 4;
+                float quadAlpha = 0.0f;
+                float quadR = 0.0f, quadG = 0.0f, quadB = 0.0f;
+                float cxU = 0.0f, cyU = 0.0f, czU = 0.0f;
+                for (int k = 0; k < 4; ++k)
+                {
+                    const idDrawVert &sv = verts[base + k];
+                    cxU += mm[0] * sv.xyz.x + mm[4] * sv.xyz.y + mm[8] * sv.xyz.z + mm[12];
+                    cyU += mm[1] * sv.xyz.x + mm[5] * sv.xyz.y + mm[9] * sv.xyz.z + mm[13];
+                    czU += mm[2] * sv.xyz.x + mm[6] * sv.xyz.y + mm[10] * sv.xyz.z + mm[14];
+                    if (!QrayEffects::IsZeroedVertexRgba(sv.color))
+                    {
+                        quadR += sv.color[0] / 255.0f;
+                        quadG += sv.color[1] / 255.0f;
+                        quadB += sv.color[2] / 255.0f;
+                        quadAlpha += sv.color[3] / 255.0f;
+                    }
+                    else
+                    {
+                        quadR += 1.0f;
+                        quadG += 1.0f;
+                        quadB += 1.0f;
+                        quadAlpha += 1.0f;
+                    }
+                }
+                cxU *= 0.25f;
+                cyU *= 0.25f;
+                czU *= 0.25f;
+                float radSumU = 0.0f;
+                for (int k = 0; k < 4; ++k)
+                {
+                    const idDrawVert &sv = verts[base + k];
+                    const float wx = mm[0] * sv.xyz.x + mm[4] * sv.xyz.y + mm[8] * sv.xyz.z + mm[12];
+                    const float wy = mm[1] * sv.xyz.x + mm[5] * sv.xyz.y + mm[9] * sv.xyz.z + mm[13];
+                    const float wz = mm[2] * sv.xyz.x + mm[6] * sv.xyz.y + mm[10] * sv.xyz.z + mm[14];
+                    const float dx = wx - cxU;
+                    const float dy = wy - cyU;
+                    const float dz = wz - czU;
+                    radSumU += std::sqrt(dx * dx + dy * dy + dz * dz);
+                }
+                const float quadAlphaAvg = (quadAlpha * 0.25f) * sa;
+                if (quadAlphaAvg <= 0.01f)
+                {
+                    continue;
+                }
+
+                FxSmokePuff puff;
+                puff.centerMeters[0] = EditorMetersLength(cxU);
+                puff.centerMeters[1] = EditorMetersLength(cyU);
+                puff.centerMeters[2] = EditorMetersLength(czU);
+                const float dx = puff.centerMeters[0] - camMeters[0];
+                const float dy = puff.centerMeters[1] - camMeters[1];
+                const float dz = puff.centerMeters[2] - camMeters[2];
+                puff.distSq = dx * dx + dy * dy + dz * dz;
+                puff.sizeMeters = std::max(0.05f, EditorMetersLength(radSumU * 0.25f));
+                puff.alpha = std::clamp(quadAlphaAvg, 0.05f, 1.0f);
+                puff.density = density;
+                puff.age01 = std::clamp(baseAge01 + static_cast<float>((q * 37) & 63) * (0.6f / 63.0f),
+                                        0.05f, 0.95f);
+                puff.seed = HashFxToUnit(
+                    cand.instanceId ^ (0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(q + 1)));
+                const float vr = quadR * 0.25f;
+                const float vg = quadG * 0.25f;
+                const float vb = quadB * 0.25f;
+                puff.r = std::max(0.0f, sr) * vr * std::max(0.0f, cand.colorScale);
+                puff.g = std::max(0.0f, sg) * vg * std::max(0.0f, cand.colorScale);
+                puff.b = std::max(0.0f, sb) * vb * std::max(0.0f, cand.colorScale);
+                puff.cluster = cand.cluster; // QR_CLUSTER_NONE on clusterless hosts
+                puffs.push_back(puff);
+            }
+            continue;
+        }
+
+        float radiusUnits = ds->geo->bounds.GetRadius();
+        if (!(radiusUnits > 0.0f))
+        {
+            float bMin[3], bMax[3];
+            ComputeDrawSurfWorldAabb(ds, bMin, bMax);
+            if (bMin[0] <= bMax[0])
+            {
+                const float ex = (bMax[0] - bMin[0]) * 0.5f;
+                const float ey = (bMax[1] - bMin[1]) * 0.5f;
+                const float ez = (bMax[2] - bMin[2]) * 0.5f;
+                radiusUnits = std::sqrt(ex * ex + ey * ey + ez * ez);
+            }
+        }
+        const float sizeMeters = std::max(0.05f, EditorMetersLength(radiusUnits));
+
+        FxSmokePuff puff;
+        std::memcpy(puff.centerMeters, cand.originMeters, sizeof(puff.centerMeters));
+        const float dx = puff.centerMeters[0] - camMeters[0];
+        const float dy = puff.centerMeters[1] - camMeters[1];
+        const float dz = puff.centerMeters[2] - camMeters[2];
+        puff.distSq = dx * dx + dy * dy + dz * dz;
+        puff.sizeMeters = sizeMeters;
+        puff.alpha = std::clamp(sa, 0.05f, 1.0f);
+        puff.density = density;
+        puff.age01 = baseAge01;
+        puff.seed = HashFxToUnit(cand.instanceId ^ 0x9E3779B97F4A7C15ULL);
+        puff.r = std::max(0.0f, sr) * std::max(0.0f, cand.colorScale);
+        puff.g = std::max(0.0f, sg) * std::max(0.0f, cand.colorScale);
+        puff.b = std::max(0.0f, sb) * std::max(0.0f, cand.colorScale);
+        puff.cluster = cand.cluster; // QR_CLUSTER_NONE on clusterless hosts
+        puffs.push_back(puff);
+    }
+
+    if (puffs.empty())
+    {
+        return;
+    }
+
+    std::sort(puffs.begin(), puffs.end(), [](const FxSmokePuff &a, const FxSmokePuff &b) {
+        return a.distSq > b.distSq; // back-to-front
+    });
+
+    static const float kCorners[6][2] = {
+        { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f },
+        { -1.0f, -1.0f }, { 1.0f, 1.0f },  { -1.0f, 1.0f },
+    };
+    g_fxVerts.clear();
+    g_fxVerts.reserve(puffs.size() * 6u);
+    for (const FxSmokePuff &p : puffs)
+    {
+        const uint32_t packed = PackRgba8Fx(p.r, p.g, p.b, 1.0f);
+        for (int c = 0; c < 6; ++c)
+        {
+            g_fxVerts.push_back(QrayEffects::SmokeVertex(
+                p.centerMeters[0], p.centerMeters[1], p.centerMeters[2],
+                kCorners[c][0], kCorners[c][1],
+                p.age01, p.sizeMeters, p.seed,
+                p.alpha, p.density, packed, p.cluster));
+        }
+    }
+
+    QrRasterizedGeometryUploadInfo uploadInfo{};
+    uploadInfo.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    uploadInfo.vertexCount = static_cast<uint32_t>(g_fxVerts.size());
+    uploadInfo.pVertices = g_fxVerts.data();
+    uploadInfo.indexCount = 0u;
+    uploadInfo.pIndices = nullptr;
+    uploadInfo.transform.matrix[0][0] = 1.0f;
+    uploadInfo.transform.matrix[1][1] = 1.0f;
+    uploadInfo.transform.matrix[2][2] = 1.0f;
+    uploadInfo.color.data[0] = uploadInfo.color.data[1] = uploadInfo.color.data[2] =
+        uploadInfo.color.data[3] = 1.0f;
+    uploadInfo.texCoordScale[0] = 1.0f;
+    uploadInfo.texCoordScale[1] = 1.0f;
+    uploadInfo.material = QR_NO_MATERIAL;
+    uploadInfo.pipelineState =
+        QrayEffects::SmokePipelineState(QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                                        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST);
+    uploadInfo.blendFuncSrc = QR_BLEND_FACTOR_ONE;
+    uploadInfo.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    uploadInfo.smokeNoise = QrayEffects::DefaultSmokeNoise();
+    uploadInfo.smokeLook = QrayEffects::DefaultSmokeLook();
+    if (qrUploadRasterizedGeometry(inst, &uploadInfo, nullptr, nullptr) == QR_SUCCESS)
+    {
+        ++g_lastUploadedEffects;
+    }
+}
+
+} // namespace
+
+void QrayEffects_BeginViewAndUploadDecals(const struct viewDef_s *vd)
+{
+    g_lastUploadedEffects = 0;
+    g_frameState = FxFrameState{};
+    QrInstance inst = QrayBackend_GetInstance();
+    if (!inst || !vd)
+    {
+        return;
+    }
+    EnsureFxInstanceCaches(inst);
+    SyncSmokeAndParticleSettings(inst);
+    ClassifyViewDrawSurfs(inst, vd);
+
     // Pass 1: Decals & monster overlays BEFORE particles/explosions/smoke
-    for (const FxDrawCandidate &cand : passDecals)
+    for (const FxDrawCandidate &cand : g_frameState.passDecals)
     {
         if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
         {
             break;
         }
         const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
-        UploadEffectDrawSurf(inst, vd, ds, NormalizeD3MaterialName(ds->material->GetName()),
+        if (QrayGameplayFx_IsEffectParticleDrawSurf(ds) &&
+            QrayGameplayFx_IsReplacedDrawSurf(ds, cand.normName.c_str()))
+        {
+            continue;
+        }
+        UploadEffectDrawSurf(inst, vd, ds, cand.normName,
                              true, false, false, 0.10f, cand.colorScale,
                              cand.useScreenEmission, cand.emissiveScale,
-                             cand.isSpectrumDecal, &activeSpectrumLights, cand.spectrum);
+                             cand.isSpectrumDecal, &g_frameState.spectrumLights, cand.spectrum);
+    }
+}
+
+void QrayEffects_UploadWorldFxPass(const struct viewDef_s *vd)
+{
+    if (!vd || !g_frameState.classified || g_frameState.vd != vd)
+    {
+        return;
+    }
+    QrInstance inst = g_frameState.inst ? g_frameState.inst : QrayBackend_GetInstance();
+    if (!inst)
+    {
+        return;
     }
 
-    // Pass 2: 3D in-world GUI surfaces & RoQ screens (constant anti-Z-fight bias; painter's order preserved)
+    // 3D in-world GUI surfaces & RoQ screens (constant anti-Z-fight bias; painter's order preserved)
     constexpr float kGuiSurfaceBias = 0.06f;
-    for (size_t gi = 0; gi < passGuisAndCinematics.size(); ++gi)
+    for (size_t gi = 0; gi < g_frameState.passGuisAndCinematics.size(); ++gi)
     {
         if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
         {
             break;
         }
-        const drawSurf_t *ds = vd->drawSurfs[passGuisAndCinematics[gi]];
+        const drawSurf_t *ds = vd->drawSurfs[g_frameState.passGuisAndCinematics[gi]];
         UploadEffectDrawSurf(inst, vd, ds, NormalizeD3MaterialName(ds->material->GetName()),
                              false, true, false, kGuiSurfaceBias, 1.0f);
     }
 
-    // Pass 3: Sprites, beams, particles, volumetric smoke, and translucent FX
-    for (const FxDrawCandidate &cand : passParticlesAndFx)
+    // World translucent FX / beams / additive shells
+    for (const FxDrawCandidate &cand : g_frameState.passWorldFx)
     {
         if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
         {
             break;
         }
+        if (cand.hiddenByLevelEffects)
+        {
+            continue;
+        }
         const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
-        const std::string normName = NormalizeD3MaterialName(ds->material->GetName());
-        const bool isSprite = IsParticleOrSpriteMaterial(ds, ds->material, normName);
-        UploadEffectDrawSurf(inst, vd, ds, normName, false, false, isSprite, 0.0f,
+        if (QrayGameplayFx_IsReplacedDrawSurf(ds, cand.normName.c_str()))
+        {
+            continue;
+        }
+        UploadEffectDrawSurf(inst, vd, ds, cand.normName, false, false, false, 0.0f,
                              cand.colorScale, cand.useScreenEmission, cand.emissiveScale);
     }
+}
 
-    // Pass 4: Distortions
-    QrayScene_GetRuntime().UploadDistortions(inst, &distortions);
+void QrayEffects_UploadParticlesPass(const struct viewDef_s *vd)
+{
+    if (!vd || !g_frameState.classified || g_frameState.vd != vd)
+    {
+        return;
+    }
+    QrInstance inst = g_frameState.inst ? g_frameState.inst : QrayBackend_GetInstance();
+    if (!inst)
+    {
+        return;
+    }
+
+    for (const FxDrawCandidate &cand : g_frameState.passParticles)
+    {
+        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame)
+        {
+            break;
+        }
+        if (cand.hiddenByLevelEffects)
+        {
+            continue;
+        }
+        const drawSurf_t *ds = vd->drawSurfs[cand.dsIndex];
+        if (QrayGameplayFx_IsReplacedDrawSurf(ds, cand.normName.c_str()))
+        {
+            continue;
+        }
+        UploadEffectDrawSurf(inst, vd, ds, cand.normName, false, false, true, 0.0f,
+                             cand.colorScale, cand.useScreenEmission, cand.emissiveScale);
+    }
+}
+
+void QrayEffects_UploadSmokePass(const struct viewDef_s *vd)
+{
+    if (!vd || !g_frameState.classified || g_frameState.vd != vd)
+    {
+        return;
+    }
+    QrInstance inst = g_frameState.inst ? g_frameState.inst : QrayBackend_GetInstance();
+    if (!inst)
+    {
+        return;
+    }
+    UploadSmokeCandidates(inst, vd);
+}
+
+void QrayEffects_UploadDistortionsPass(void)
+{
+    QrInstance inst = g_frameState.inst ? g_frameState.inst : QrayBackend_GetInstance();
+    if (!inst)
+    {
+        return;
+    }
+    QrayScene_GetRuntime().UploadDistortions(inst, &g_frameState.distortions);
+}
+
+void QrayEffects_UploadView(const struct viewDef_s *vd)
+{
+    QrayEffects_BeginViewAndUploadDecals(vd);
+    QrayEffects_UploadWorldFxPass(vd);
+    QrayEffects_UploadParticlesPass(vd);
+    QrayEffects_UploadSmokePass(vd);
+    QrayEffects_UploadDistortionsPass();
+}
+
+bool QrayEffects_GetGlassParticlesEnabled(void)
+{
+    return r_qrayGlassParticles.GetBool();
 }
 
 void QrayEffects_DestroyGpuResources(void)
 {
+    QrayGameplayFx_Reset();
     QrInstance activeInst = QrayBackend_GetInstance();
     if (g_fxInstance != nullptr && activeInst != nullptr && g_fxInstance == activeInst)
     {
@@ -1567,6 +2468,15 @@ void QrayEffects_DestroyGpuResources(void)
     g_imageHasAlphaCache.clear();
     g_fxMaterialParamsCache.clear();
     g_fxInstance = nullptr;
+
+    g_frameState = FxFrameState{};
+    g_obsPrev.clear();
+    g_smokeBirth.clear();
+    g_prevViewTime = -1.0;
+    g_smokeSettingsInstance = nullptr;
+    g_smokeSettingsValid = false;
+    g_lastSmokeMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+    g_lastSmokeWind = { { 0.0f, 0.0f, 0.0f } };
 }
 
 uint32_t QrayEffects_GetLastUploadedEffects(void)
