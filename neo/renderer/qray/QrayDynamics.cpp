@@ -1290,7 +1290,8 @@ void FinalizeDynamicSurfaceEmissionAndFlags(const EditorSceneRuntime &runtime,
         upload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
         upload.flags &= ~QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
     }
-    else if (upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
+    else if (upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE &&
+             upload.visibilityType != QR_GEOMETRY_VISIBILITY_TYPE_SKY)
     {
         const idRenderModel *hModel = entDef ? entDef->parms.hModel : nullptr;
         const dynamicModel_t dm = hModel ? hModel->IsDynamicModel() : DM_STATIC;
@@ -1305,6 +1306,33 @@ void FinalizeDynamicSurfaceEmissionAndFlags(const EditorSceneRuntime &runtime,
             upload.stainObjectId = entIdx + 1u;
         }
     }
+}
+
+bool IsD3DynamicSkyMaterial(const idMaterial *mat, const D3MaterialDef *d3Def)
+{
+    if (!mat)
+    {
+        return false;
+    }
+    if (mat->IsPortalSky() || mat->GetSort() == static_cast<float>(SS_PORTAL_SKY))
+    {
+        return true;
+    }
+    if (d3Def && d3Def->isSky)
+    {
+        return true;
+    }
+    const int numStages = mat->GetNumStages();
+    for (int s = 0; s < numStages; ++s)
+    {
+        const shaderStage_t *st = mat->GetStage(s);
+        if (st &&
+            (st->texture.texgen == TG_SKYBOX_CUBE || st->texture.texgen == TG_WOBBLESKY_CUBE))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
@@ -1328,19 +1356,22 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     }
 
     const DynMatMetaEntry &matMeta = GetOrBuildDynMatMeta(matLib, mat);
-    if (matMeta.isToolNoDraw)
+    const bool isDynamicSky = IsD3DynamicSkyMaterial(mat, matMeta.d3Def);
+    if (matMeta.isToolNoDraw && !isDynamicSky)
     {
         return false;
     }
 
     const std::string &normName = matMeta.normName;
     const D3MaterialDef *d3Def = matMeta.d3Def;
-    const bool isEyeball = (mat->Deform() == DFRM_EYEBALL);
+    const bool isEyeball = !isDynamicSky && (mat->Deform() == DFRM_EYEBALL);
     bool skipOverlay = false;
     const QrGeometryPassThroughType passThrough =
-        ClassifyDynamicPassThrough(mat, d3Def, normName, shaderRegisters, skipOverlay);
+        isDynamicSky
+            ? QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE
+            : ClassifyDynamicPassThrough(mat, d3Def, normName, shaderRegisters, skipOverlay);
     const bool emitOverlayDtalOnly =
-        skipOverlay && d3Def != nullptr && !d3Def->IsHelperNoDraw() &&
+        !isDynamicSky && skipOverlay && d3Def != nullptr && !d3Def->IsHelperNoDraw() &&
         d3Def->IsOverlayOnly() && QrayScene_MaterialUsesAuthoredDtal(normName);
     if (skipOverlay && !emitOverlayDtalOnly)
     {
@@ -1607,11 +1638,13 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     upload.passThroughType = passThrough;
 
     const int viewId = vd ? vd->renderView.viewID : 0;
-    upload.visibilityType = ClassifyD3EntityVisibility(
-        entDef ? entDef->parms.weaponDepthHack : false,
-        entDef ? entDef->parms.allowSurfaceInViewID : 0,
-        entDef ? entDef->parms.suppressSurfaceInViewID : 0,
-        viewId);
+    upload.visibilityType = isDynamicSky
+        ? QR_GEOMETRY_VISIBILITY_TYPE_SKY
+        : ClassifyD3EntityVisibility(
+              entDef ? entDef->parms.weaponDepthHack : false,
+              entDef ? entDef->parms.allowSurfaceInViewID : 0,
+              entDef ? entDef->parms.suppressSurfaceInViewID : 0,
+              viewId);
     const bool isTrueFpv =
         (upload.visibilityType == QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER);
 
@@ -1654,7 +1687,7 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
         EditorSurfaceUsesDtalLighting(runtime.settings.truelight, resolved.editorParams) &&
         resolved.editorParams.lightBrightness > 0.0f;
     const bool emitDynamicDtal =
-        explicitDtal && runtime.settings.modelLights &&
+        explicitDtal && runtime.settings.modelLights && !isDynamicSky &&
         upload.visibilityType == QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
 
     if (emitDynamicDtal && g_dynDtalBudget > 0)

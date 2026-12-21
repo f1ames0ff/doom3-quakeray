@@ -108,6 +108,12 @@ std::string SerializeEditorSettingsToConfigText(const EditorRenderSettings &sett
                                                 const EditorSunState &sun,
                                                 const QrayHostExtras *host = nullptr);
 
+// Applies editor-key (`rt_*`) config lines through the registry's own parsers (covers keys
+// such as rt_sky_godrays_quality, rt_fog_* and rt_light_shafts_* not handled by ApplyEditorConfigText).
+int ApplyD3ParamRegistryConfigText(const std::string &cfgText,
+                                   EditorRenderSettings &settings,
+                                   EditorSunState &sun);
+
 // Remaps stale surface override ordinals in `qray.lights.yaml` by matching `<tex>` prefix and
 // `@<x>_<y>_<z>` world center against rebuilt static islands in `scene`.
 size_t RemapD3SurfaceOverridesByCoordinate(const EditorScene &scene,

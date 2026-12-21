@@ -1727,8 +1727,10 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
             continue;
         }
         const idMaterial *mat = ds->material;
-        if (!mat->IsDrawn() || mat->GetSort() == static_cast<float>(SS_SUBVIEW) ||
-            mat->IsFogLight() || mat->IsBlendLight() || mat->Deform() == DFRM_EYEBALL)
+        if (!mat->IsDrawn() || mat->IsPortalSky() ||
+            mat->GetSort() == static_cast<float>(SS_SUBVIEW) ||
+            mat->GetSort() == static_cast<float>(SS_PORTAL_SKY) || mat->IsFogLight() ||
+            mat->IsBlendLight() || mat->Deform() == DFRM_EYEBALL)
         {
             continue;
         }

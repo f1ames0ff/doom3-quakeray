@@ -2,6 +2,8 @@
 
 #include "Scene.h"
 
+#include <qray/qray.h>
+
 #include <array>
 #include <cstdint>
 #include <string>
@@ -105,3 +107,42 @@ bool ExtractD3ImmutableStaticEntitiesMemory(const std::vector<uint8_t> &bytes,
 
 bool IsBakedD3EntityMatch(const std::vector<D3BakedStaticEntity> &candidates,
                           const float origin[3], const float rot[3][3]);
+
+// sRGB -> linear RGB conversion (IEC 61966-2-1).
+float D3SrgbToLinear(float c);
+
+// Converts scene.generatedSkyboxFaces[0..5] (QuakeRay skybox slot order) into native
+// Vulkan QrCubemapFaceData order [+X, -X, +Y, -Y, +Z, -Z] with RGBA8 pixels.
+bool BuildD3VulkanCubemapFaces(const EditorScene &scene,
+                               std::array<std::vector<uint8_t>, 6> &outFaces,
+                               uint32_t &outSideSize);
+
+// Finds the brightest skybox texel direction above lumaThreshold (prefers upper hemisphere).
+bool ComputeD3SkyboxBrightPoint(const EditorScene &scene, float lumaThreshold,
+                                float outDir[3], float outLinearRgb[3]);
+
+// Doom 3 fogLight entity data (Quake units) for metric QrFogVolume conversion.
+struct D3FogLightInput
+{
+    float minsUnits[3] = { 0.0f, 0.0f, 0.0f };
+    float maxsUnits[3] = { 0.0f, 0.0f, 0.0f };
+    float colorRgb[3] = { 1.0f, 1.0f, 1.0f }; // sRGB [0, 1]
+    float fogDistanceUnits = 500.0f;          // <= 1 uses DEFAULT_FOG_DISTANCE (500u)
+    uint32_t softface = 0u;                   // 0 = uniform, 6 = soft +Z top face
+    uint64_t sortKey = 0ull;                  // deterministic tie-break
+    bool valid = false;
+};
+
+bool BuildD3MetricFogVolume(const D3FogLightInput &input, QrFogVolume &outVolume);
+
+void SelectTopD3FogVolumes(const std::vector<D3FogLightInput> &inputs,
+                           const float viewerPosUnits[3],
+                           std::vector<QrFogVolume> &outVolumes,
+                           uint32_t maxCount = QR_MAX_FOG_VOLUMES);
+
+bool ExtractD3ProcFogVolumesMemory(const std::vector<uint8_t> &bytes,
+                                   const std::string &sourceName,
+                                   const EditorSceneLoadOptions &options,
+                                   const float viewerPosUnits[3],
+                                   std::vector<QrFogVolume> &outVolumes,
+                                   uint32_t maxCount = QR_MAX_FOG_VOLUMES);

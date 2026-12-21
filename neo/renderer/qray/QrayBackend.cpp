@@ -236,7 +236,7 @@ void Cmd_QrayStats_f(const idCmdArgs &args)
     const EditorSceneRuntime &rt = QrayScene_GetRuntime();
     uint64_t ignoreFpvLightId = 0ull;
     QrayLights_GetIgnoreFpvShadowLightId(&ignoreFpvLightId);
-    common->Printf("  Scene: staticSurfs=%zu overlays=%zu bakedStatic=%zu lastDynSurfs=%u rigidHits=%u instanced=%u rigidCache=%u fpvSurfs=%u lastFx=%u staticAreaLights=%zu dynAreaLights=%zu authoredLights=%zu lastLights=%u ignoreFpvLight=%llu worldReady=%d tonemap=%s minLum=%.3f skyType=%d\n",
+    common->Printf("  Scene: staticSurfs=%zu overlays=%zu bakedStatic=%zu lastDynSurfs=%u rigidHits=%u instanced=%u rigidCache=%u fpvSurfs=%u lastFx=%u staticAreaLights=%zu dynAreaLights=%zu authoredLights=%zu lastLights=%u fogVols=%u skyCubemap=%d ignoreFpvLight=%llu worldReady=%d tonemap=%s minLum=%.3f skyType=%d\n",
                    rt.scene.surfaces.size(), rt.scene.overlaySurfaces.size(),
                    QrayScene_GetBakedStaticEntityCount(),
                    QrayDynamics_GetLastUploadedSurfaces(),
@@ -248,6 +248,8 @@ void Cmd_QrayStats_f(const idCmdArgs &args)
                    QrayDynamics_GetEmissiveLights().size(),
                    rt.scene.lights.size() + rt.customLights.size(),
                    QrayLights_GetLastUploadedLights(),
+                   QrayLights_GetLastUploadedFogVolumes(),
+                   QrayScene_HasSkyCubemap() ? 1 : 0,
                    static_cast<unsigned long long>(ignoreFpvLightId),
                    QrayScene_HasLoadedWorld() ? 1 : 0,
                    QrayScene_GetTonemapName(), QrayScene_GetMinLuminance(), rt.settings.skyType);
@@ -683,6 +685,120 @@ void EndQrayFrameUiOnly()
     QrayGpuContext_SyncHooksAfterFrame(g_instance);
 }
 
+static_assert(static_cast<uint32_t>(RC_DRAW_VIEW) == QrayBackend_kDrawViewCommandId,
+              "RC_DRAW_VIEW command id mismatch");
+static_assert(static_cast<uint32_t>(RC_COPY_RENDER) == QrayBackend_kCopyRenderCommandId,
+              "RC_COPY_RENDER command id mismatch");
+static_assert(static_cast<uint32_t>(RC_SWAP_BUFFERS) == QrayBackend_kSwapBuffersCommandId,
+              "RC_SWAP_BUFFERS command id mismatch");
+
+const drawSurfsCommand_t *FindLastPrimaryWorldView(const void *rawCmds,
+                                                   const emptyCommand_t *stopBefore)
+{
+    std::vector<uint32_t> ids;
+    std::vector<uint8_t> eligible;
+    std::vector<const drawSurfsCommand_t *> views;
+    for (const emptyCommand_t *c = static_cast<const emptyCommand_t *>(rawCmds);
+         c && c != stopBefore; c = reinterpret_cast<const emptyCommand_t *>(c->next))
+    {
+        ids.push_back(static_cast<uint32_t>(c->commandId));
+        if (c->commandId == RC_DRAW_VIEW)
+        {
+            const drawSurfsCommand_t *drawCmd = reinterpret_cast<const drawSurfsCommand_t *>(c);
+            const viewDef_t *vd = drawCmd->viewDef;
+            const bool ok = vd && vd->viewEntitys != nullptr && !vd->isSubview &&
+                            vd->superView == nullptr && !vd->isMirror && !vd->isXraySubview;
+            eligible.push_back(ok ? 1u : 0u);
+            views.push_back(ok ? drawCmd : nullptr);
+        }
+        else
+        {
+            eligible.push_back(0u);
+            views.push_back(nullptr);
+        }
+    }
+    const int idx = QrayBackend_SelectPrimaryWorldViewIndex(ids.data(), eligible.data(), ids.size());
+    if (idx < 0 || static_cast<size_t>(idx) >= views.size())
+    {
+        return nullptr;
+    }
+    return views[static_cast<size_t>(idx)];
+}
+
+void ApplyHostSkyAndFogFrameOverrides(EditorSceneRuntime &runtime, QrDrawFrameInfo &drawInfo)
+{
+    QrDrawFrameSkyParams &sky = g_frameParams.sky;
+    const EditorRenderSettings &settings = runtime.settings;
+
+    // Native Vulkan cubemap sky (qrCreateCubemap) replaces the downscaled raster skybox pass.
+    // Note: skyCubemapRotationTransform is a rotation for CUBEMAP and is NEVER a cloud block
+    // outside QR_SKY_TYPE_PROCEDURAL.
+    if (settings.skyType == QR_SKY_TYPE_CUBEMAP && QrayScene_HasSkyCubemap())
+    {
+        const float visibleSkyScale = std::max(
+            0.0f, settings.skyScale * settings.skyBrightness * settings.brightness);
+        sky.skyType = QR_SKY_TYPE_CUBEMAP;
+        sky.skyCubemap = QrayScene_GetSkyCubemap();
+        std::memset(&sky.skyCubemapRotationTransform, 0, sizeof(sky.skyCubemapRotationTransform));
+        sky.skyCubemapRotationTransform.matrix[0][0] = 1.0f;
+        sky.skyCubemapRotationTransform.matrix[1][1] = 1.0f;
+        sky.skyCubemapRotationTransform.matrix[2][2] = 1.0f;
+        // PopulateDrawFrame already emitted the RASTERIZED_GEOMETRY calibration multiplier
+        // (lumNorm * kSkyRadianceScale / skyBrightness); multiply by visibleSkyScale to get
+        // identical radiance for unscaled native cubemap faces.
+        sky.skyColorMultiplier *= visibleSkyScale;
+    }
+
+    // Sync procedural sun with a Doom 3 parallel light when no authored/editor sun is active.
+    if (sky.skyType == QR_SKY_TYPE_PROCEDURAL && !QrayScene_HasActiveSun())
+    {
+        float toSun[3] = { 0.0f, 0.0f, 1.0f };
+        float sunRgb[3] = { 1.0f, 1.0f, 1.0f };
+        if (QrayLights_GetUploadedParallelSun(toSun, sunRgb))
+        {
+            const float maxCh = std::max({ sunRgb[0], sunRgb[1], sunRgb[2], 1e-4f });
+            sky.proceduralAtmosphereConfigured = QR_TRUE;
+            sky.proceduralSunEnabled = QR_TRUE;
+            sky.proceduralSunDirection = { { toSun[0], toSun[1], toSun[2] } };
+            sky.proceduralSunTint = { {
+                std::clamp(sunRgb[0] / maxCh, 0.0f, 1.0f),
+                std::clamp(sunRgb[1] / maxCh, 0.0f, 1.0f),
+                std::clamp(sunRgb[2] / maxCh, 0.0f, 1.0f),
+            } };
+            sky.proceduralSunStrength =
+                std::clamp(maxCh * 0.25f, 0.25f, 8.0f);
+        }
+    }
+
+    // Raster-sky bright-point god rays when no directional light source exists.
+    if (sky.skyType == QR_SKY_TYPE_RASTERIZED_GEOMETRY && sky.godRaysEnabled != 0 &&
+        !QrayScene_HasActiveSun() && !QrayLights_HasUploadedParallelSun())
+    {
+        float skyDir[3] = { 0.0f, 0.0f, 1.0f };
+        float skyCol[3] = { 0.0f, 0.0f, 0.0f };
+        if (QrayScene_GetSkyBrightPoint(settings.godRaysSkyThreshold, skyDir, skyCol))
+        {
+            sky.godRaysFromSkyTexture = QR_TRUE;
+            sky.godRaysSkyDirection = { { skyDir[0], skyDir[1], skyDir[2] } };
+            sky.godRaysSkyColor = { { skyCol[0], skyCol[1], skyCol[2] } };
+        }
+    }
+
+    // Level distance fog: linearize color and omit the block entirely when density is zero.
+    if (g_frameParams.fog.density <= 0.0f)
+    {
+        drawInfo.pLevelFogParams = nullptr;
+    }
+    else
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            g_frameParams.fog.color.data[c] =
+                D3SrgbToLinear(std::clamp(g_frameParams.fog.color.data[c], 0.0f, 1.0f));
+        }
+    }
+}
+
 void EndQrayFrameWorld3D()
 {
     if (!g_instance || !g_frameStarted || !g_main3DView.active)
@@ -745,6 +861,7 @@ void EndQrayFrameWorld3D()
 
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
+    ApplyHostSkyAndFogFrameOverrides(runtime, drawInfo);
     g_frameParams.reflectRefract.glassParticles =
         QrayEffects_GetGlassParticlesEnabled() ? 1u : 0u;
     float customMinLum = 0.0f;
@@ -1037,7 +1154,7 @@ bool QrayBackend_Init(void)
     info.rasterizedMaxVertexCount = 1u << 18;
     info.rasterizedMaxIndexCount = 1u << 19;
     info.rasterizedVertexColorGamma = QR_TRUE;
-    info.rasterizedSkyCubemapSize = 256;
+    info.rasterizedSkyCubemapSize = 512;
     info.maxTextureCount = 4096;
     info.textureSamplerForceMinificationFilterLinear = QR_TRUE;
     info.textureSamplerForceNormalMapFilterLinear = QR_TRUE;
@@ -1052,7 +1169,9 @@ bool QrayBackend_Init(void)
                                        : nullptr;
     info.pbrTextureSwizzling = QR_TEXTURE_SWIZZLING_ROUGHNESS_METALLIC_EMISSIVE;
     info.effectWipeIsUsed = QR_FALSE;
-    info.godRaysQuality = 1;
+    // Note: RHI consumes per-frame QrDrawFrameSkyParams::godRaysQuality; this create-time value
+    // is not used for step scaling, kept at the documented default (2).
+    info.godRaysQuality = 2;
 
     if (!CreateQrayInstanceWithGpuContext(info, g_instance))
     {
@@ -1444,6 +1563,24 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
             else if (isEligibleMain3DView(vd) && cmdOrd == primary3DOrd &&
                      !g_main3DViewUploadedThisFrame)
             {
+                // On d3xp portalSky maps, the command list contains an auxiliary portalView,
+                // RC_COPY_RENDER, and then the primary player view before RC_SWAP_BUFFERS.
+                // Only the last primary 3D view owns per-frame scene/light/clock uploads so
+                // nothing uploads twice or resets dynamic IDs/light clocks.
+                const emptyCommand_t *segmentEnd = nullptr;
+                for (const emptyCommand_t *peek = cmds; peek;
+                     peek = reinterpret_cast<const emptyCommand_t *>(peek->next))
+                {
+                    if (peek->commandId == RC_SWAP_BUFFERS)
+                    {
+                        segmentEnd = peek;
+                        break;
+                    }
+                }
+                if (drawCmd != FindLastPrimaryWorldView(cmds, segmentEnd))
+                {
+                    break;
+                }
                 if (BeginQrayFrame())
                 {
                     g_main3DViewUploadedThisFrame = true;
@@ -1503,8 +1640,14 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     g_prevViewId = currentViewId;
 
                     const auto t0 = std::chrono::steady_clock::now();
+                    const bool nativeCubemapActive =
+                        runtime.settings.skyType == QR_SKY_TYPE_CUBEMAP &&
+                        QrayScene_HasSkyCubemap();
                     runtime.AdvanceCelestialClock(frameDt);
-                    runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, rayEnvelopeQu);
+                    if (!nativeCubemapActive)
+                    {
+                        runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, rayEnvelopeQu);
+                    }
                     runtime.UploadSun(g_instance);
                     runtime.UploadLights(g_instance, vd->floatTime, true);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
