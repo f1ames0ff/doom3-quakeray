@@ -70,9 +70,7 @@ jobs:
         cp Changelog.md publish/$PKGDIR/Changelog.txt
         cp Configuration.md publish/$PKGDIR/Configuration.txt
         # copy runtime libraries (SDL, OpenAL, cURL)
-        cd ../dhewm3-libs-master/i686-w64-mingw32/bin/
-        cp OpenAL32.dll SDL2.dll libcurl-4.dll ../../../dhewm3/publish/$PKGDIR/
-        cd -
+        cp ../dhewm3-libs-master/i686-w64-mingw32/bin/OpenAL32.dll ../dhewm3-libs-master/i686-w64-mingw32/bin/SDL2.dll ../dhewm3-libs-master/i686-w64-mingw32/bin/libcurl-4.dll publish/$PKGDIR/
     - name: Upload testbuild package
       uses: actions/upload-artifact@v7
       with:
@@ -142,9 +140,7 @@ jobs:
         cp Changelog.md publish/$PKGDIR/Changelog.txt
         cp Configuration.md publish/$PKGDIR/Configuration.txt
         # copy runtime libraries (SDL, OpenAL, cURL)
-        cd ../dhewm3-libs-master/x86_64-w64-mingw32/bin/
-        cp OpenAL32.dll SDL2.dll libcurl-4.dll ../../../dhewm3/publish/$PKGDIR/
-        cd -
+        cp ../dhewm3-libs-master/x86_64-w64-mingw32/bin/OpenAL32.dll ../dhewm3-libs-master/x86_64-w64-mingw32/bin/SDL2.dll ../dhewm3-libs-master/x86_64-w64-mingw32/bin/libcurl-4.dll publish/$PKGDIR/
     - name: Upload testbuild package
       uses: actions/upload-artifact@v7
       with:
