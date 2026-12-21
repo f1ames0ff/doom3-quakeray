@@ -620,8 +620,7 @@ void EndQrayFrameUiOnly()
     {
         QrayScene_SyncSettings();
     }
-    const EditorRenderSettings &uiSettings =
-        QrayScene_HasLoadedWorld() ? QrayScene_GetRuntime().settings : g_editorSettings;
+    const EditorRenderSettings &uiSettings = QrayScene_GetRuntime().settings;
 
     BuildEditorFrameParams(uiSettings, sunDir, moonDir, 0.0f, 0.0f, viewerPos, nullptr,
                            g_frameParams);
