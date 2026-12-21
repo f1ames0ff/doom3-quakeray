@@ -11,6 +11,7 @@
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayScene.h"
@@ -18,6 +19,7 @@
 #include <EditorSceneRuntime.h>
 #include <EditorSession.h>
 #include <EditorSpatial.h>
+#include <Scene.h>
 #include <qray/qray.h>
 
 #include <algorithm>
@@ -906,6 +908,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
     }
 
     const float *mm = ds->space->modelMatrix;
+    const float modelDet = ComputeD3ModelMatrixDet(mm);
     const float *vieworg = &vd->renderView.vieworg.x;
     const int nVerts = tri->numVerts;
     const int nIndices = tri->numIndexes;
@@ -919,6 +922,8 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
     // Precompute Doom 3 world coordinates once in meters (with anti-Z-fight camera push if requested).
     static std::vector<std::array<float, 3>> worldPts;
     worldPts.resize(static_cast<size_t>(nVerts));
+    float centroidQu[3] = { 0.0f, 0.0f, 0.0f };
+    const float invVerts = (nVerts > 0) ? (1.0f / static_cast<float>(nVerts)) : 0.0f;
     for (int v = 0; v < nVerts; ++v)
     {
         const idVec3 &xyz = srcVerts[v].xyz;
@@ -940,6 +945,9 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             }
         }
         worldPts[static_cast<size_t>(v)] = { wx, wy, wz };
+        centroidQu[0] += wx * invVerts;
+        centroidQu[1] += wy * invVerts;
+        centroidQu[2] += wz * invVerts;
     }
 
     g_fxIndices.clear();
@@ -960,17 +968,9 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             const auto &p0 = worldPts[i0];
             const auto &p1 = worldPts[i1];
             const auto &p2 = worldPts[i2];
-            const float e1[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
-            const float e2[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
-            const float fn[3] = {
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            };
-            const float toCam[3] = { vieworg[0] - p0[0], vieworg[1] - p0[1], vieworg[2] - p0[2] };
-            const float facing = fn[0] * toCam[0] + fn[1] * toCam[1] + fn[2] * toCam[2];
-            if ((cullType == CT_FRONT_SIDED && facing <= 0.0f) ||
-                (cullType == CT_BACK_SIDED && facing >= 0.0f))
+            if (ShouldCullD3EffectTriangle(p0.data(), p1.data(), p2.data(), vieworg, modelDet,
+                                           cullType == CT_FRONT_SIDED,
+                                           cullType == CT_BACK_SIDED))
             {
                 continue;
             }
@@ -1185,6 +1185,23 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
         const bool isSelfLitSpark = isParticleSprite &&
                                     (dstBlend == QR_BLEND_FACTOR_ONE);
 
+        uint32_t resolvedCluster = QR_CLUSTER_NONE;
+        if (!isSelfLitSpark)
+        {
+            const EditorScene &scene = QrayScene_GetRuntime().scene;
+            uint32_t probed = ResolveEditorLightCluster(scene, centroidQu);
+            if (probed == 0u || probed == QR_CLUSTER_NONE)
+            {
+                float nudged[3]{};
+                NudgeD3PointTowardCamera(centroidQu, vieworg, 4.0f, nudged);
+                probed = ResolveEditorLightCluster(scene, nudged);
+            }
+            if (probed != 0u && probed != QR_CLUSTER_NONE)
+            {
+                resolvedCluster = probed;
+            }
+        }
+
         g_fxVerts.resize(static_cast<size_t>(nVerts));
         float maxSpecContribution = isSpectrumDecal ? 0.0f : 1.0f;
         for (int v = 0; v < nVerts; ++v)
@@ -1251,7 +1268,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             }
 
             qv.packedColor = PackRgba8Fx(cr, cg, cb, ca);
-            qv.cluster = isSelfLitSpark ? 0xFFFFFFFFu : 0u;
+            qv.cluster = resolvedCluster;
         }
         if (isSpectrumDecal && maxSpecContribution <= 1e-4f)
         {
@@ -1435,7 +1452,8 @@ void QrayEffects_UploadView(const struct viewDef_s *vd)
                                  mm[9] * centerLocal.z + mm[13];
                 const float cz = mm[2] * centerLocal.x + mm[6] * centerLocal.y +
                                  mm[10] * centerLocal.z + mm[14];
-                const float radiusU = std::max(8.0f, ds->geo->bounds.GetRadius());
+                const float maxAxisScale = ComputeD3ModelMatrixMaxAxisScale(mm);
+                const float radiusU = std::max(8.0f, ds->geo->bounds.GetRadius() * maxAxisScale);
 
                 QrDistortionPrimitive prim{};
                 prim.type = ContainsLower(normName, "shockwave")

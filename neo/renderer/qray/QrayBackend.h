@@ -27,6 +27,8 @@ bool QrayBackend_IsInitialized(void);
 QrInstance QrayBackend_GetInstance(void);
 uint32_t QrayBackend_GetWhiteMaterial(void);
 void QrayBackend_ClearViewPose(void);
+void QrayBackend_SetSmokeWindDirection(const float dir[3]);
+void QrayBackend_GetSmokeWindDirection(float outDir[3]);
 
 // Backend render command execution replacement for RB_ExecuteBackEndCommands.
 void QrayBackend_ExecuteBackEndCommands(const void *cmds);

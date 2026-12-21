@@ -6,6 +6,7 @@
 #include "D3Model.h"
 #include "D3Proc.h"
 #include "D3QrayParamRegistry.h"
+#include "D3SpatialHelpers.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
@@ -6075,6 +6076,389 @@ void RunSingleSlotWorkerTests()
            "worker Stop()/Start()/Stop() restart cycle completes cleanly");
 }
 
+void RunSpatialContractTests()
+{
+    std::cout << "=== Spatial Contract Tests ===\n";
+
+    // 1. Spatial convention declaration and readback validation
+    const QrSpatialConvention conv = MakeD3SpatialConvention();
+    Expect(conv.size == sizeof(QrSpatialConvention) &&
+               conv.version == QR_SPATIAL_CONVENTION_VERSION &&
+               conv.sceneXAxis == QR_AXIS_POSITIVE_X &&
+               conv.sceneYAxis == QR_AXIS_POSITIVE_Y &&
+               conv.sceneZAxis == QR_AXIS_POSITIVE_Z &&
+               conv.hostIsRightHanded == QR_TRUE &&
+               conv.reserved0 == 0u &&
+               conv.reserved[0] == 0u && conv.reserved[1] == 0u &&
+               conv.reserved[2] == 0u && conv.reserved[3] == 0u,
+           "MakeD3SpatialConvention declares identity right-handed Z-up with zero reserved fields");
+    Expect(ValidateD3SpatialConventionReadback(conv, conv),
+           "ValidateD3SpatialConventionReadback accepts matching convention");
+    QrSpatialConvention badReserved = conv;
+    badReserved.reserved[2] = 1u;
+    QrSpatialConvention badAxis = conv;
+    badAxis.sceneYAxis = QR_AXIS_NEGATIVE_Y;
+    QrSpatialConvention badHand = conv;
+    badHand.hostIsRightHanded = QR_FALSE;
+    Expect(!ValidateD3SpatialConventionReadback(conv, badReserved) &&
+               !ValidateD3SpatialConventionReadback(conv, badAxis) &&
+               !ValidateD3SpatialConventionReadback(conv, badHand),
+           "ValidateD3SpatialConventionReadback rejects mutated reserved, axis, or handedness fields");
+
+    // 2. Smoke wind direction sanitization
+    {
+        const float rawWind[3] = { 3.0f, 0.0f, 4.0f };
+        QrFloat3D out{};
+        SanitizeD3SmokeWindDirection(rawWind, out);
+        Expect(std::fabs(out.data[0] - 0.6f) < 1e-5f &&
+                   std::fabs(out.data[1]) < 1e-5f &&
+                   std::fabs(out.data[2] - 0.8f) < 1e-5f,
+               "SanitizeD3SmokeWindDirection normalizes finite non-zero vector");
+
+        const float zeroWind[3] = { 0.0f, 0.0f, 0.0f };
+        const float nanWind[3] = { std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f };
+        const float infWind[3] = { std::numeric_limits<float>::infinity(), 0.0f, 1.0f };
+        QrFloat3D outZ{}, outN{}, outI{};
+        SanitizeD3SmokeWindDirection(zeroWind, outZ);
+        SanitizeD3SmokeWindDirection(nanWind, outN);
+        SanitizeD3SmokeWindDirection(infWind, outI);
+        const auto isUnitUp = [](const QrFloat3D &v) {
+            const float len = std::sqrt(v.data[0] * v.data[0] + v.data[1] * v.data[1] +
+                                        v.data[2] * v.data[2]);
+            return std::isfinite(len) && std::fabs(len - 1.0f) < 1e-5f && v.data[2] > 0.0f;
+        };
+        Expect(isUnitUp(outZ) && isUnitUp(outN) && isUnitUp(outI),
+               "SanitizeD3SmokeWindDirection falls back to unit +Z-up default for zero/NaN/Inf");
+    }
+
+    // 3. Inverse-transpose normal transform under reflection (det < 0) and non-uniform scale
+    {
+        const float mirrorX[16] = {
+            -1.0f, 0.0f, 0.0f, 0.0f,
+             0.0f, 1.0f, 0.0f, 0.0f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float nX[3] = { 1.0f, 0.0f, 0.0f };
+        const float nZ[3] = { 0.0f, 0.0f, 1.0f };
+        float outNX[3]{}, outNZ[3]{};
+        TransformD3NormalInverseTranspose(mirrorX, nX, outNX);
+        TransformD3NormalInverseTranspose(mirrorX, nZ, outNZ);
+        Expect(std::fabs(outNX[0] + 1.0f) < 1e-5f &&
+                   std::fabs(outNX[1]) < 1e-5f &&
+                   std::fabs(outNX[2]) < 1e-5f &&
+                   std::fabs(outNZ[2] - 1.0f) < 1e-5f,
+               "TransformD3NormalInverseTranspose reflects X normal and keeps Z normal for det=-1");
+
+        // Verify exact agreement with BuildD3DynamicCcwIndices for mirrored and backSided triangle
+        // Doom 3 CW front triangle in local space: geometric outward normal (1,1,1)/sqrt(3)
+        const float p0[3] = { 0.0f, 0.0f, 0.0f };
+        const float p1[3] = { 0.0f, 1.0f, 0.0f };
+        const float p2[3] = { 1.0f, 0.0f, 1.0f };
+        auto xformPt = [](const float m[16], const float p[3], float out[3]) {
+            out[0] = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+            out[1] = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+            out[2] = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+        };
+        const float eA[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+        const float eB[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+        float localGeoN[3] = {
+            eA[1] * eB[2] - eA[2] * eB[1],
+            eA[2] * eB[0] - eA[0] * eB[2],
+            eA[0] * eB[1] - eA[1] * eB[0],
+        };
+        d3dyn::Normalize3(localGeoN);
+
+        const float mirrorScale[16] = {
+            -2.0f, 0.0f, 0.0f, 0.0f,
+             0.0f, 1.0f, 0.0f, 0.0f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float nonUniform[16] = {
+            2.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float rotNonUniform[3][3] = {
+            { 2.0f, 0.0f, 0.0f },
+            { 0.0f, 1.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },
+        };
+
+        const uint32_t rawIdx[3] = { 0u, 1u, 2u };
+        auto checkWindingAndNormal = [&](const float m[16], bool backSided, const char *label) {
+            const float pts[3][3] = {
+                { p0[0], p0[1], p0[2] },
+                { p1[0], p1[1], p1[2] },
+                { p2[0], p2[1], p2[2] },
+            };
+            float wpts[3][3]{};
+            for (int k = 0; k < 3; ++k)
+            {
+                xformPt(m, pts[k], wpts[k]);
+            }
+            std::vector<uint32_t> outIdx;
+            BuildD3DynamicCcwIndices(rawIdx, 3u, 3u, ComputeD3ModelMatrixDet(m),
+                                     backSided, false, outIdx);
+            const float *a = wpts[outIdx[0]];
+            const float *b = wpts[outIdx[1]];
+            const float *c = wpts[outIdx[2]];
+            const float we1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            const float we2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+            float ccwN[3] = {
+                we1[1] * we2[2] - we1[2] * we2[1],
+                we1[2] * we2[0] - we1[0] * we2[2],
+                we1[0] * we2[1] - we1[1] * we2[0],
+            };
+            d3dyn::Normalize3(ccwN);
+            float vn[3]{};
+            TransformD3NormalInverseTranspose(m, localGeoN, vn);
+            if (backSided)
+            {
+                vn[0] = -vn[0];
+                vn[1] = -vn[1];
+                vn[2] = -vn[2];
+            }
+            const float align = vn[0] * ccwN[0] + vn[1] * ccwN[1] + vn[2] * ccwN[2];
+            const float ortho1 = std::fabs(vn[0] * we1[0] + vn[1] * we1[1] + vn[2] * we1[2]);
+            const float ortho2 = std::fabs(vn[0] * we2[0] + vn[1] * we2[1] + vn[2] * we2[2]);
+            Expect(align > 0.999f && ortho1 < 1e-5f && ortho2 < 1e-5f, label);
+        };
+
+        checkWindingAndNormal(mirrorX, false, "Mirror det=-1 normal aligns with CCW winding");
+        checkWindingAndNormal(mirrorX, true, "Mirror det=-1 backSided normal aligns with flipped CCW winding");
+        checkWindingAndNormal(nonUniform, false, "Non-uniform scale (2,1,1) normal matches inverse-transpose");
+        checkWindingAndNormal(mirrorScale, false, "Combined mirror+scale (-2,1,1) normal matches inverse-transpose");
+
+        const float diagN[3] = { 1.0f / std::sqrt(2.0f), 1.0f / std::sqrt(2.0f), 0.0f };
+        float outCol[3]{}, outRow[3]{};
+        TransformD3NormalInverseTranspose(nonUniform, diagN, outCol);
+        TransformD3RowBasisNormalInverseTranspose(rotNonUniform, diagN, outRow);
+        const float expectedLen = std::sqrt(0.25f + 1.0f);
+        const float expX = 0.5f / expectedLen;
+        const float expY = 1.0f / expectedLen;
+        Expect(std::fabs(outCol[0] - expX) < 1e-5f && std::fabs(outCol[1] - expY) < 1e-5f &&
+                   std::fabs(outRow[0] - expX) < 1e-5f && std::fabs(outRow[1] - expY) < 1e-5f,
+               "TransformD3RowBasisNormalInverseTranspose matches column-major inverse-transpose");
+    }
+
+    // 4. Scene ray-length envelope clamping
+    {
+        const float cam[3] = { 0.0f, 0.0f, 0.0f };
+        const float smallMin[3] = { -1000.0f, -1000.0f, -500.0f };
+        const float smallMax[3] = { 1000.0f, 1000.0f, 500.0f };
+        Expect(ComputeD3SceneRayEnvelopeUnits(smallMin, smallMax, true, cam, 40.0f) == 32768.0f,
+               "ComputeD3SceneRayEnvelopeUnits floors small scene at 32768 u (819.2 m)");
+
+        const float largeMin[3] = { -100000.0f, -100000.0f, -50000.0f };
+        const float largeMax[3] = { 100000.0f, 100000.0f, 50000.0f };
+        const float expectedCorner = std::sqrt(100000.0f * 100000.0f + 100000.0f * 100000.0f +
+                                               50000.0f * 50000.0f);
+        const float largeEnv = ComputeD3SceneRayEnvelopeUnits(largeMin, largeMax, true, cam, 40.0f);
+        Expect(largeEnv >= expectedCorner * 1.24f && largeEnv <= 200000.0f * 40.0f,
+               "ComputeD3SceneRayEnvelopeUnits expands for large scene with 1.25x margin");
+
+        const float hugeMin[3] = { -1e9f, -1e9f, -1e9f };
+        const float hugeMax[3] = { 1e9f, 1e9f, 1e9f };
+        const float hugeEnv = ComputeD3SceneRayEnvelopeUnits(hugeMin, hugeMax, true, cam, 40.0f);
+        const float nanMin[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+        const float nanEnv = ComputeD3SceneRayEnvelopeUnits(nanMin, smallMax, true, cam, 40.0f);
+        Expect(std::isfinite(hugeEnv) && hugeEnv == 200000.0f * 40.0f &&
+                   (hugeEnv / 40.0f) <= 250000.0f &&
+                   std::isfinite(nanEnv) && nanEnv == 32768.0f,
+               "ComputeD3SceneRayEnvelopeUnits clamps extreme scenes below 250000 m and handles NaN");
+    }
+
+    // 5. Doom 3 local fog volume conversion & proximity selection
+    {
+        const float mins[3] = { -40.0f, 0.0f, -80.0f };
+        const float maxs[3] = { 120.0f, 200.0f, 40.0f };
+        const float rgb[3] = { 0.2f, 0.5f, 1.4f };
+        QrFogVolume volDefault{};
+        QrFogVolume volExplicit{};
+        Expect(BuildD3FogVolumeMeters(mins, maxs, rgb, 1.0f, 40.0f, volDefault) &&
+                   BuildD3FogVolumeMeters(mins, maxs, rgb, 1000.0f, 40.0f, volExplicit),
+               "BuildD3FogVolumeMeters builds valid metric fog volumes");
+        const float expectedHalfDefault = (500.0f * kD3FogHalfExtinctionRatio) / 40.0f;
+        const float expectedHalfExplicit = (1000.0f * kD3FogHalfExtinctionRatio) / 40.0f;
+        Expect(std::fabs(volDefault.pointA.data[0] + 1.0f) < 1e-5f &&
+                   std::fabs(volDefault.pointB.data[0] - 3.0f) < 1e-5f &&
+                   std::fabs(volDefault.pointB.data[1] - 5.0f) < 1e-5f &&
+                   std::fabs(volDefault.pointA.data[2] + 2.0f) < 1e-5f &&
+                   std::fabs(volDefault.color.data[2] - 1.0f) < 1e-5f &&
+                   std::fabs(volDefault.halfExtinctionDistance - expectedHalfDefault) < 1e-4f &&
+                   std::fabs(volExplicit.halfExtinctionDistance - expectedHalfExplicit) < 1e-4f &&
+                   volDefault.softface == 0u,
+               "BuildD3FogVolumeMeters converts corners, color clamp, softface=0, and halfExtinctionDistance");
+
+        const float flatMaxs[3] = { -40.0f, 200.0f, 40.0f };
+        const float nanRgb[3] = { std::numeric_limits<float>::quiet_NaN(), 0.2f, 0.2f };
+        QrFogVolume badVol{};
+        Expect(!BuildD3FogVolumeMeters(mins, flatMaxs, rgb, 500.0f, 40.0f, badVol) &&
+                   !BuildD3FogVolumeMeters(mins, maxs, nanRgb, 500.0f, 40.0f, badVol),
+               "BuildD3FogVolumeMeters rejects degenerate and NaN fog volumes");
+
+        std::vector<D3FogVolumeCandidate> many;
+        for (uint32_t i = 0; i < 12u; ++i)
+        {
+            D3FogVolumeCandidate c{};
+            c.uniqueID = 100u + i;
+            const float x0 = (i == 9u) ? -50.0f : (500.0f + float(i) * 100.0f);
+            const float x1 = x0 + 100.0f;
+            c.minsQu[0] = x0; c.minsQu[1] = -50.0f; c.minsQu[2] = -50.0f;
+            c.maxsQu[0] = x1; c.maxsQu[1] = 50.0f;  c.maxsQu[2] = 50.0f;
+            BuildD3FogVolumeMeters(c.minsQu, c.maxsQu, rgb, 500.0f, 40.0f, c.volume);
+            many.push_back(c);
+        }
+        const float camAtOrigin[3] = { 0.0f, 0.0f, 0.0f };
+        std::vector<QrFogVolume> picked;
+        SelectD3FogVolumes(many, camAtOrigin, picked);
+        Expect(picked.size() == QR_MAX_FOG_VOLUMES &&
+                   std::fabs(picked[0].pointA.data[0] - (-50.0f / 40.0f)) < 1e-5f,
+               "SelectD3FogVolumes prioritizes camera-containing volume and caps at QR_MAX_FOG_VOLUMES");
+    }
+
+    // 6. Primary 3D view selection (d3xp portalSky, Event_CamShot, FullscreenFX)
+    {
+        const std::vector<D3ViewCandidate> portalSkyFrame = {
+            { 0, 1920 * 1080, true },  // portalView -> RC_COPY_RENDER
+            { 1, 1920 * 1080, false }, // hackedView (primary player view)
+        };
+        Expect(SelectD3Primary3DViewIndex(portalSkyFrame) == 1,
+               "SelectD3Primary3DViewIndex skips d3xp portalSky pre-pass and picks hackedView");
+
+        const std::vector<D3ViewCandidate> camShotFrame = {
+            { 0, 1920 * 1080, true }, // portalSky
+            { 1, 256 * 256, false },  // Event_CamShot fullView
+        };
+        Expect(SelectD3Primary3DViewIndex(camShotFrame) == 1,
+               "SelectD3Primary3DViewIndex skips portalSky pre-pass in d3xp Event_CamShot");
+
+        const std::vector<D3ViewCandidate> thumbAndMain = {
+            { 0, 256 * 256, false },
+            { 1, 1920 * 1080, false },
+        };
+        Expect(SelectD3Primary3DViewIndex(thumbAndMain) == 1,
+               "SelectD3Primary3DViewIndex picks full-size view over thumbnail");
+
+        const std::vector<D3ViewCandidate> lowResFxOnly = {
+            { 0, 512 * 512, true },
+        };
+        Expect(SelectD3Primary3DViewIndex(lowResFxOnly) == 0,
+               "SelectD3Primary3DViewIndex preserves single low-res FullscreenFX view");
+    }
+
+    // 7. Distortion modelMatrix max axis scale
+    {
+        const float identity[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float scaled[16] = {
+            0.5f, 0.0f, 0.0f, 0.0f,
+            0.0f, 3.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 2.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float mirScaled[16] = {
+            -2.5f, 0.0f, 0.0f, 0.0f,
+             0.0f, 1.0f, 0.0f, 0.0f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float zeroMat[16] = {};
+        Expect(std::fabs(ComputeD3ModelMatrixMaxAxisScale(identity) - 1.0f) < 1e-5f &&
+                   std::fabs(ComputeD3ModelMatrixMaxAxisScale(scaled) - 3.0f) < 1e-5f &&
+                   std::fabs(ComputeD3ModelMatrixMaxAxisScale(mirScaled) - 2.5f) < 1e-5f &&
+                   std::fabs(ComputeD3ModelMatrixMaxAxisScale(zeroMat) - 1.0f) < 1e-5f,
+               "ComputeD3ModelMatrixMaxAxisScale handles identity, scale, reflection, and zero matrix");
+    }
+
+    // 8. Effect backface culling invariant under det < 0
+    {
+        // Triangle in XY plane facing +Z under det > 0 (e1=p2-p0=(0,1,0), e2=p1-p0=(1,0,0), cross=(0,0,-1))
+        const float a[3] = { 0.0f, 0.0f, 0.0f };
+        const float b[3] = { 0.0f, 1.0f, 0.0f };
+        const float c[3] = { 1.0f, 0.0f, 0.0f };
+        const float camFront[3] = { 0.0f, 0.0f, 10.0f };
+        const float camBack[3] = { 0.0f, 0.0f, -10.0f };
+        // Mirrored across X: p0=(0,0,0), p1=(0,1,0), p2=(-1,0,0) flips cross sign
+        const float cm[3] = { -1.0f, 0.0f, 0.0f };
+        Expect(!ShouldCullD3EffectTriangle(a, b, c, camFront, 1.0f, true, false) &&
+                   ShouldCullD3EffectTriangle(a, b, c, camBack, 1.0f, true, false) &&
+                   !ShouldCullD3EffectTriangle(a, b, cm, camFront, -1.0f, true, false) &&
+                   ShouldCullD3EffectTriangle(a, b, cm, camBack, -1.0f, true, false) &&
+                   ShouldCullD3EffectTriangle(a, b, cm, camFront, -1.0f, false, true) &&
+                   !ShouldCullD3EffectTriangle(a, b, cm, camBack, -1.0f, false, true),
+               "ShouldCullD3EffectTriangle keeps front/back culling consistent across det > 0 and det < 0");
+    }
+
+    // 9. qray_smoke_wind registry round-trip
+    {
+        const QrayParamDesc *desc = FindQrayParamByName("qray_smoke_wind");
+        Expect(desc != nullptr && desc->group == QrayParamGroup::Volumetrics &&
+                   desc->editorKey == nullptr,
+               "qray_smoke_wind registered under Volumetrics as host-only parameter");
+        if (desc)
+        {
+            QrayRuntimeBridgeState st{};
+            const std::string defStr = FormatQrayParamDefaultValue(*desc);
+            Expect(desc->parseAndApply(defStr.c_str(), st) &&
+                       ValuesEqualForQrayParam(*desc, QrayRuntimeBridgeState{}, st) &&
+                       !desc->parseAndApply("0 0 0", st),
+                   "qray_smoke_wind round-trips default vector and rejects zero vector");
+        }
+    }
+
+    // 10. Readback buffer sizing, retail fog FP16 safety floor, and wall-plane cluster nudge
+    {
+        const QrSpatialConvention rb = MakeD3SpatialConventionReadbackBuffer();
+        Expect(rb.size == sizeof(QrSpatialConvention) &&
+                   rb.reserved0 == 0u &&
+                   rb.reserved[0] == 0u && rb.reserved[1] == 0u &&
+                   rb.reserved[2] == 0u && rb.reserved[3] == 0u,
+               "MakeD3SpatialConventionReadbackBuffer sets size and zeros reserved fields");
+
+        const float mins[3] = { 0.0f, 0.0f, 0.0f };
+        const float maxs[3] = { 160.0f, 160.0f, 160.0f };
+        const float rgb[3] = { 0.4f, 0.4f, 0.4f };
+        bool allFp16Safe = true;
+        for (float parm3 : { 4.0f, 16.0f, 128.0f, 200.0f })
+        {
+            QrFogVolume v{};
+            if (!BuildD3FogVolumeMeters(mins, maxs, rgb, parm3, 40.0f, v))
+            {
+                allFp16Safe = false;
+                continue;
+            }
+            const float packedDensity = (0.69315f / v.halfExtinctionDistance) * 65536.0f;
+            if (v.halfExtinctionDistance < kD3MinFogHalfExtinctionMeters ||
+                !std::isfinite(packedDensity) || packedDensity >= 65504.0f)
+            {
+                allFp16Safe = false;
+            }
+        }
+        Expect(allFp16Safe,
+               "BuildD3FogVolumeMeters keeps retail small shaderParm3 (4..200) strictly fp16-finite");
+
+        const float pt[3] = { 10.0f, 0.0f, 0.0f };
+        const float camFar[3] = { 30.0f, 0.0f, 0.0f };
+        const float camNear[3] = { 12.0f, 0.0f, 0.0f };
+        float outFar[3]{}, outNear[3]{}, outSame[3]{};
+        NudgeD3PointTowardCamera(pt, camFar, 4.0f, outFar);
+        NudgeD3PointTowardCamera(pt, camNear, 4.0f, outNear);
+        NudgeD3PointTowardCamera(pt, pt, 4.0f, outSame);
+        Expect(std::fabs(outFar[0] - 14.0f) < 1e-5f &&
+                   std::fabs(outNear[0] - 11.0f) < 1e-5f &&
+                   std::fabs(outSame[0] - 10.0f) < 1e-5f,
+               "NudgeD3PointTowardCamera offsets 4u far, caps at half-distance near, safe at coincidence");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -6101,6 +6485,7 @@ int main(int argc, char **argv)
     RunRigidInstancingHelperTests();
     RunEyeballAndDecalSpectrumBugTests();
     RunSingleSlotWorkerTests();
+    RunSpatialContractTests();
 
     if (gFailures == 0)
     {

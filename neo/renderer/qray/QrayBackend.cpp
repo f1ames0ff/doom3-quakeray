@@ -20,6 +20,7 @@
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "sys/sys_imgui.h"
 #include "sys/qray_surface_x11.h"
 
@@ -56,6 +57,8 @@ bool g_useQuakeRay = true;
 QrInstance g_instance = nullptr;
 QrMaterial g_whiteMaterial = QR_NULL_HANDLE;
 bool g_frameStarted = false;
+bool g_main3DViewUploadedThisFrame = false;
+std::array<float, 3> g_smokeWindDir = kD3DefaultSmokeWindDir;
 bool g_presentFallbackLogged = false;
 bool g_cmdRegistered = false;
 bool g_inExecuteBackEnd = false;
@@ -355,7 +358,7 @@ std::string EnsureTrailingSlash(std::string s)
     return s;
 }
 
-void RebindFrameParamPointers()
+void RebindFrameParamPointers(const EditorRenderSettings &settings)
 {
     g_frameParams.postEffects.pChromaticAberration = &g_frameParams.chromaticAberration;
     g_frameParams.postEffects.pBloom = &g_frameParams.bloomEffect;
@@ -369,7 +372,7 @@ void RebindFrameParamPointers()
     g_frameParams.postEffects.pBloodDrops = &g_frameParams.waterDrops;
     g_frameParams.postEffects.pAcidDrops = &g_frameParams.waterDrops;
     g_frameParams.postEffects.pUnderwater = &g_frameParams.underwater;
-    g_frameParams.postEffects.localExposure = g_editorSettings.localExposure;
+    g_frameParams.postEffects.localExposure = settings.localExposure;
 }
 
 bool BeginQrayFrame()
@@ -505,26 +508,30 @@ void EndQrayFrameUiOnly()
     const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
     const float viewerPos[3] = { 0.0f, 0.0f, 0.0f };
 
-    BuildEditorFrameParams(g_editorSettings, sunDir, moonDir, 0.0f, 0.0f, viewerPos, nullptr,
-                           g_frameParams);
-    RebindFrameParamPointers();
-
-    const uint32_t evenWidth = static_cast<uint32_t>(std::max(2, glConfig.vidWidth & ~1));
-    const uint32_t height = static_cast<uint32_t>(std::max(1, glConfig.vidHeight));
     if (!QrayScene_IsUploading())
     {
         QrayScene_SyncSettings();
     }
-    ApplyEditorResolutionParams(g_instance, QrayScene_GetRuntime().settings, evenWidth, height,
+    const EditorRenderSettings &uiSettings =
+        QrayScene_HasLoadedWorld() ? QrayScene_GetRuntime().settings : g_editorSettings;
+
+    BuildEditorFrameParams(uiSettings, sunDir, moonDir, 0.0f, 0.0f, viewerPos, nullptr,
+                           g_frameParams);
+    RebindFrameParamPointers(uiSettings);
+
+    const uint32_t evenWidth = static_cast<uint32_t>(std::max(2, glConfig.vidWidth & ~1));
+    const uint32_t height = static_cast<uint32_t>(std::max(1, glConfig.vidHeight));
+    ApplyEditorResolutionParams(g_instance, uiSettings, evenWidth, height,
                                 g_frameParams.resolution);
 
     QrDrawFrameInfo drawInfo{};
     std::memcpy(drawInfo.view, kIdentityView, sizeof(kIdentityView));
     drawInfo.worldUpVector = { { 0.0f, 0.0f, 1.0f } };
     drawInfo.fovYRadians = 1.04719755f;
-    drawInfo.cameraNear = 0.05f;
-    drawInfo.cameraFar = 250.0f;
-    drawInfo.rayLength = 250.0f;
+    // Supply Quake-unit distances because EditorDrawFrame converts once at 40 u/m -> 0.05/250/250 m.
+    drawInfo.cameraNear = 2.0f;
+    drawInfo.cameraFar = 10000.0f;
+    drawInfo.rayLength = 10000.0f;
     drawInfo.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
@@ -549,13 +556,14 @@ void EndQrayFrameUiOnly()
 
     TryIssuePendingReadback();
 
-    const QrResult res = qrDrawFrame(g_instance, &drawInfo);
+    const QrResult res = EditorDrawFrame(g_instance, &drawInfo);
     g_acquireWorker.WaitIdle();
     if (res != QR_SUCCESS)
     {
-        common->Warning("QuakeRay: qrDrawFrame(renderUiOnly) returned %d\n", static_cast<int>(res));
+        common->Warning("QuakeRay: EditorDrawFrame(renderUiOnly) returned %d\n", static_cast<int>(res));
     }
     g_frameStarted = false;
+    g_main3DViewUploadedThisFrame = false;
 }
 
 void EndQrayFrameWorld3D()
@@ -594,11 +602,21 @@ void EndQrayFrameWorld3D()
     drawInfo.view[14] = (f[0] * e[0] + f[1] * e[1] + f[2] * e[2]);
     drawInfo.view[15] = 1.0f;
 
+    EditorSceneRuntime &runtime = QrayScene_GetRuntime();
+    const bool hasSceneBounds =
+        !runtime.scene.surfaces.empty() &&
+        runtime.scene.boundsMin[0] <= runtime.scene.boundsMax[0] &&
+        runtime.scene.boundsMin[1] <= runtime.scene.boundsMax[1] &&
+        runtime.scene.boundsMin[2] <= runtime.scene.boundsMax[2];
+    const float rayEnvelopeQu = ComputeD3SceneRayEnvelopeUnits(
+        runtime.scene.boundsMin, runtime.scene.boundsMax, hasSceneBounds,
+        g_main3DView.origin, kEditorUnitsPerMeter);
+
     drawInfo.worldUpVector = { { 0.0f, 0.0f, 1.0f } };
     drawInfo.fovYRadians = g_main3DView.fovYDeg * (3.14159265358979323846f / 180.0f);
     drawInfo.cameraNear = g_main3DView.cramZNear ? 1.0f : 2.5f;
-    drawInfo.cameraFar = 32768.0f;
-    drawInfo.rayLength = 32768.0f;
+    drawInfo.cameraFar = rayEnvelopeQu;
+    drawInfo.rayLength = rayEnvelopeQu;
     drawInfo.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
@@ -608,7 +626,6 @@ void EndQrayFrameWorld3D()
     drawInfo.renderUiOnly = QR_FALSE;
     drawInfo.enableCpuProfiling = QR_FALSE;
 
-    EditorSceneRuntime &runtime = QrayScene_GetRuntime();
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
     float customMinLum = 0.0f;
@@ -633,6 +650,7 @@ void EndQrayFrameWorld3D()
         common->Warning("QuakeRay: EditorDrawFrame(3D) returned %d\n", static_cast<int>(res));
     }
     g_frameStarted = false;
+    g_main3DViewUploadedThisFrame = false;
     g_main3DView.active = false;
 }
 
@@ -860,17 +878,47 @@ bool QrayBackend_Init(void)
         return false;
     }
 
-    QrSpatialConvention conv{};
-    conv.size = sizeof(QrSpatialConvention);
-    conv.version = QR_SPATIAL_CONVENTION_VERSION;
-    conv.sceneXAxis = QR_AXIS_POSITIVE_X;
-    conv.sceneYAxis = QR_AXIS_POSITIVE_Y;
-    conv.sceneZAxis = QR_AXIS_POSITIVE_Z;
-    conv.hostIsRightHanded = QR_TRUE;
+    const QrSpatialConvention conv = MakeD3SpatialConvention();
     const QrResult spatialRes = qrSetSpatialConvention(g_instance, &conv);
     if (spatialRes != QR_SUCCESS)
     {
         common->Warning("QuakeRay: qrSetSpatialConvention failed (%d)\n", static_cast<int>(spatialRes));
+        qrDestroyInstance(g_instance);
+        g_instance = nullptr;
+        return false;
+    }
+    QrSpatialConvention readback = MakeD3SpatialConventionReadbackBuffer();
+    const QrResult readbackRes = qrGetSpatialConvention(g_instance, &readback);
+    if (readbackRes != QR_SUCCESS || !ValidateD3SpatialConventionReadback(conv, readback))
+    {
+        common->Warning("QuakeRay: qrGetSpatialConvention verification failed (%d)\n",
+                        static_cast<int>(readbackRes));
+        qrDestroyInstance(g_instance);
+        g_instance = nullptr;
+        return false;
+    }
+
+    QrFloat3D windDir{};
+    SanitizeD3SmokeWindDirection(g_smokeWindDir.data(), windDir);
+    const QrResult windRes = qrSetSmokeWindDirection(g_instance, &windDir);
+    if (windRes != QR_SUCCESS)
+    {
+        common->Warning("QuakeRay: qrSetSmokeWindDirection failed (%d)\n",
+                        static_cast<int>(windRes));
+    }
+    else
+    {
+        QrFloat3D windReadback{};
+        const QrResult windGetRes = qrGetSmokeWindDirection(g_instance, &windReadback);
+        const float windLenSq =
+            windReadback.data[0] * windReadback.data[0] +
+            windReadback.data[1] * windReadback.data[1] +
+            windReadback.data[2] * windReadback.data[2];
+        if (windGetRes != QR_SUCCESS || !std::isfinite(windLenSq) || windLenSq <= 1e-6f)
+        {
+            common->Warning("QuakeRay: qrGetSmokeWindDirection verification failed (%d)\n",
+                            static_cast<int>(windGetRes));
+        }
     }
 
     ConfigureDynamicBlasControls(g_instance);
@@ -956,6 +1004,7 @@ void QrayBackend_Shutdown(void)
     qrDestroyInstance(g_instance);
     g_instance = nullptr;
     g_frameStarted = false;
+    g_main3DViewUploadedThisFrame = false;
 
     // Release host readback buffer only after qrDestroyInstance (Pitfall 27).
     g_readbackPendingRequest = false;
@@ -986,6 +1035,45 @@ void QrayBackend_ClearViewPose(void)
 {
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
+    g_main3DViewUploadedThisFrame = false;
+}
+
+void QrayBackend_SetSmokeWindDirection(const float dir[3])
+{
+    if (dir && std::isfinite(dir[0]) && std::isfinite(dir[1]) && std::isfinite(dir[2]) &&
+        (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) > 1e-8f)
+    {
+        g_smokeWindDir[0] = dir[0];
+        g_smokeWindDir[1] = dir[1];
+        g_smokeWindDir[2] = dir[2];
+    }
+    else
+    {
+        g_smokeWindDir = kD3DefaultSmokeWindDir;
+    }
+
+    if (g_instance)
+    {
+        QrFloat3D sanitized{};
+        SanitizeD3SmokeWindDirection(g_smokeWindDir.data(), sanitized);
+        const QrResult res = qrSetSmokeWindDirection(g_instance, &sanitized);
+        if (res != QR_SUCCESS && common)
+        {
+            common->Warning("QuakeRay: qrSetSmokeWindDirection failed (%d)\n",
+                            static_cast<int>(res));
+        }
+    }
+}
+
+void QrayBackend_GetSmokeWindDirection(float outDir[3])
+{
+    if (!outDir)
+    {
+        return;
+    }
+    outDir[0] = g_smokeWindDir[0];
+    outDir[1] = g_smokeWindDir[1];
+    outDir[2] = g_smokeWindDir[2];
 }
 
 void QrayBackend_CreateOrUpdateImage(idImage *img, const unsigned char *rgba, int width, int height,
@@ -1088,7 +1176,49 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
         QrayScene_EnsureGpuUploaded();
     }
 
-    for (; cmds; cmds = reinterpret_cast<const emptyCommand_t *>(cmds->next))
+    auto isEligibleMain3DView = [](const viewDef_t *vd) -> bool {
+        return vd && vd->viewEntitys != nullptr && !vd->isSubview && vd->superView == nullptr &&
+               !vd->isMirror && !vd->isXraySubview && QrayScene_IsWorldReady(vd->renderWorld);
+    };
+
+    // Pre-scan the command list so d3xp portalSky/CamShot pre-passes never trigger a second 3D upload.
+    std::vector<D3ViewCandidate> viewCandidates;
+    {
+        int scanOrd = 0;
+        for (const emptyCommand_t *scan = cmds; scan;
+             scan = reinterpret_cast<const emptyCommand_t *>(scan->next), ++scanOrd)
+        {
+            if (scan->commandId == RC_COPY_RENDER)
+            {
+                if (!viewCandidates.empty())
+                {
+                    viewCandidates.back().followedByCopyRender = true;
+                }
+                continue;
+            }
+            if (scan->commandId == RC_SWAP_BUFFERS)
+            {
+                break;
+            }
+            if (scan->commandId != RC_DRAW_VIEW)
+            {
+                continue;
+            }
+            const drawSurfsCommand_t *drawCmd = reinterpret_cast<const drawSurfsCommand_t *>(scan);
+            const viewDef_t *vd = drawCmd->viewDef;
+            if (!isEligibleMain3DView(vd))
+            {
+                continue;
+            }
+            const int64_t vpW = std::max<int64_t>(1, vd->viewport.x2 + 1 - vd->viewport.x1);
+            const int64_t vpH = std::max<int64_t>(1, vd->viewport.y2 + 1 - vd->viewport.y1);
+            viewCandidates.push_back(D3ViewCandidate{ scanOrd, vpW * vpH, false });
+        }
+    }
+    const int primary3DOrd = SelectD3Primary3DViewIndex(viewCandidates);
+
+    int cmdOrd = 0;
+    for (; cmds; cmds = reinterpret_cast<const emptyCommand_t *>(cmds->next), ++cmdOrd)
     {
         switch (cmds->commandId)
         {
@@ -1112,11 +1242,12 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     QrayUi_SubmitViewDef(vd);
                 }
             }
-            else if (!vd->isSubview && vd->superView == nullptr && !vd->isMirror &&
-                     !vd->isXraySubview && QrayScene_IsWorldReady(vd->renderWorld))
+            else if (isEligibleMain3DView(vd) && cmdOrd == primary3DOrd &&
+                     !g_main3DViewUploadedThisFrame)
             {
                 if (BeginQrayFrame())
                 {
+                    g_main3DViewUploadedThisFrame = true;
                     const renderView_t &rv = vd->renderView;
                     g_main3DView.origin[0] = rv.vieworg.x;
                     g_main3DView.origin[1] = rv.vieworg.y;
@@ -1155,6 +1286,14 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
 
                     EditorSceneRuntime &runtime = QrayScene_GetRuntime();
                     EditorAssetSource &assets = QrayScene_GetAssets();
+                    const bool hasSceneBounds =
+                        !runtime.scene.surfaces.empty() &&
+                        runtime.scene.boundsMin[0] <= runtime.scene.boundsMax[0] &&
+                        runtime.scene.boundsMin[1] <= runtime.scene.boundsMax[1] &&
+                        runtime.scene.boundsMin[2] <= runtime.scene.boundsMax[2];
+                    const float rayEnvelopeQu = ComputeD3SceneRayEnvelopeUnits(
+                        runtime.scene.boundsMin, runtime.scene.boundsMax, hasSceneBounds,
+                        g_main3DView.origin, kEditorUnitsPerMeter);
                     static float s_prevFrameTime = -1.0f;
                     const float frameDt = (s_prevFrameTime >= 0.0f && vd->floatTime >= s_prevFrameTime)
                                               ? std::clamp(vd->floatTime - s_prevFrameTime, 0.001f, 0.05f)
@@ -1163,7 +1302,7 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
 
                     const auto t0 = std::chrono::steady_clock::now();
                     runtime.AdvanceCelestialClock(frameDt);
-                    runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, 32768.0f);
+                    runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, rayEnvelopeQu);
                     runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
                     runtime.UploadSun(g_instance);
                     runtime.UploadLights(g_instance, vd->floatTime, true);

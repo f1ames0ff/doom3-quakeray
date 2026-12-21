@@ -753,6 +753,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
 
     if (QrInstance inst = QrayBackend_GetInstance())
     {
+        qrSetFogVolumes(inst, 0u, nullptr);
         g_runtime.DestroyGpuResources(inst);
     }
     else
@@ -852,6 +853,7 @@ void QrayScene_DestroyGpuResources(void)
 
     if (QrInstance inst = QrayBackend_GetInstance())
     {
+        qrSetFogVolumes(inst, 0u, nullptr);
         g_runtime.DestroyGpuResources(inst);
     }
     else
