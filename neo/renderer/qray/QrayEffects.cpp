@@ -11,6 +11,7 @@
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
@@ -31,6 +32,7 @@ bool QrayDecals_IsManagedRasterDecal(const struct drawSurf_s *ds);
 #include <EditorSceneRuntime.h>
 #include <EditorSession.h>
 #include <EditorSpatial.h>
+#include <Scene.h>
 #include <qray/qray.h>
 
 #include <algorithm>
@@ -1105,6 +1107,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
     }
 
     const float *mm = ds->space->modelMatrix;
+    const float modelDet = ComputeD3ModelMatrixDet(mm);
     const float *vieworg = &vd->renderView.vieworg.x;
     const int nVerts = tri->numVerts;
     const int nIndices = tri->numIndexes;
@@ -1160,17 +1163,9 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             const auto &p0 = worldPts[i0];
             const auto &p1 = worldPts[i1];
             const auto &p2 = worldPts[i2];
-            const float e1[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
-            const float e2[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
-            const float fn[3] = {
-                e1[1] * e2[2] - e1[2] * e2[1],
-                e1[2] * e2[0] - e1[0] * e2[2],
-                e1[0] * e2[1] - e1[1] * e2[0],
-            };
-            const float toCam[3] = { vieworg[0] - p0[0], vieworg[1] - p0[1], vieworg[2] - p0[2] };
-            const float facing = fn[0] * toCam[0] + fn[1] * toCam[1] + fn[2] * toCam[2];
-            if ((cullType == CT_FRONT_SIDED && facing <= 0.0f) ||
-                (cullType == CT_BACK_SIDED && facing >= 0.0f))
+            if (ShouldCullD3EffectTriangle(p0.data(), p1.data(), p2.data(), vieworg, modelDet,
+                                           cullType == CT_FRONT_SIDED,
+                                           cullType == CT_BACK_SIDED))
             {
                 continue;
             }
@@ -1392,11 +1387,21 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                                     (dstBlend == QR_BLEND_FACTOR_ONE ||
                                      stageUsesLumaAlpha ||
                                      MatchesSelfLitFxKeywords(normName));
-        uint32_t particleCluster = QrayEffects::SelfLitCluster();
-        if (isParticleSprite && !isSelfLitSpark)
+        uint32_t resolvedCluster = QrayEffects::SelfLitCluster();
+        if (!isSelfLitSpark)
         {
-            // Resolve the real cluster; clusterless hosts fall back to QR_CLUSTER_NONE.
-            particleCluster = ResolveEditorLightCluster(QrayScene_GetRuntime().scene, centroidUnits);
+            const EditorScene &scene = QrayScene_GetRuntime().scene;
+            uint32_t probed = ResolveEditorLightCluster(scene, centroidUnits);
+            if (probed == 0u || probed == QR_CLUSTER_NONE)
+            {
+                float nudged[3]{};
+                NudgeD3PointTowardCamera(centroidUnits, vieworg, 4.0f, nudged);
+                probed = ResolveEditorLightCluster(scene, nudged);
+            }
+            if (probed != 0u && probed != QR_CLUSTER_NONE)
+            {
+                resolvedCluster = probed;
+            }
         }
 
         g_fxVerts.resize(static_cast<size_t>(nVerts));
@@ -1473,9 +1478,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
             }
 
             qv.packedColor = PackRgba8Fx(cr, cg, cb, ca);
-            qv.cluster = isParticleSprite ? (isSelfLitSpark ? QrayEffects::SelfLitCluster()
-                                                            : particleCluster)
-                                          : 0u;
+            qv.cluster = resolvedCluster;
         }
         if (isSpectrumDecal && maxSpecContribution <= 1e-4f)
         {
@@ -1778,7 +1781,8 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
                                  mm[9] * centerLocal.z + mm[13];
                 const float cz = mm[2] * centerLocal.x + mm[6] * centerLocal.y +
                                  mm[10] * centerLocal.z + mm[14];
-                const float radiusU = std::max(8.0f, ds->geo->bounds.GetRadius());
+                const float maxAxisScale = ComputeD3ModelMatrixMaxAxisScale(mm);
+                const float radiusU = std::max(8.0f, ds->geo->bounds.GetRadius() * maxAxisScale);
 
                 QrDistortionPrimitive prim{};
                 prim.type = ContainsLower(normName, "shockwave")

@@ -163,6 +163,7 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
     {
         host.audioAcousticsOverride = c->GetBool();
     }
+    QrayBackend_GetSmokeWindDirection(host.smokeWindDir.data());
     return host;
 }
 
@@ -290,6 +291,7 @@ void PushStateToLegacyCvars(const QrayRuntimeBridgeState &state, bool syncUpscal
     SetLegacyCvarQuietString("s_qrayHrtfProfile", state.host.audioHrtf.c_str());
     SetLegacyCvarQuietInt("s_qrayAcousticsMode", state.host.audioAcoustics);
     SetLegacyCvarQuietBool("s_qrayAcousticsOverride", state.host.audioAcousticsOverride);
+    QrayBackend_SetSmokeWindDirection(state.host.smokeWindDir.data());
 
     SetLegacyCvarQuietBool("r_qrayNoTextures", state.settings.noTextures > 0.0f);
     SetLegacyCvarQuietFloat("r_qrayExposureBias", state.settings.exposureBias);

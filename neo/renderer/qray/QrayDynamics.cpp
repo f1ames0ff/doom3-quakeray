@@ -8,6 +8,7 @@
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayScene.h"
@@ -1216,7 +1217,7 @@ void EmitRigidCachedDynamicDtal(uint64_t surfaceUid, const RigidLocalMeshEntry &
         };
         QrVertex &wv = g_dtalVertsScratch[i];
         TransformD3Point(modelMatrix, localQu, wv.position);
-        TransformD3DirectionNormalized(modelMatrix, lv.normal, wv.normal);
+        TransformD3NormalInverseTranspose(modelMatrix, lv.normal, wv.normal);
         wv.texCoord[0] = lv.texCoord[0];
         wv.texCoord[1] = lv.texCoord[1];
         wv.packedColor = lv.packedColor;
@@ -1428,7 +1429,6 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
 
         const size_t nEyeVerts = eyeballVerts.size();
         g_vertsScratch.resize(twoSided ? (nEyeVerts * 2u) : nEyeVerts);
-        const float normalSign = ((det < 0.0f) ? -1.0f : 1.0f) * (backSided ? -1.0f : 1.0f);
         const float invVerts = 1.0f / static_cast<float>(nEyeVerts);
         constexpr float kEyeballOutwardBiasUnits = 0.06f;
 
@@ -1436,13 +1436,14 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
         {
             const D3EyeballOutVert &ev = eyeballVerts[i];
             QrVertex dv{};
-            dv.normal[0] = (modelMatrix[0] * ev.normal[0] + modelMatrix[4] * ev.normal[1] +
-                            modelMatrix[8] * ev.normal[2]) * normalSign;
-            dv.normal[1] = (modelMatrix[1] * ev.normal[0] + modelMatrix[5] * ev.normal[1] +
-                            modelMatrix[9] * ev.normal[2]) * normalSign;
-            dv.normal[2] = (modelMatrix[2] * ev.normal[0] + modelMatrix[6] * ev.normal[1] +
-                            modelMatrix[10] * ev.normal[2]) * normalSign;
-            d3dyn::Normalize3(dv.normal);
+            const float localN[3] = { ev.normal[0], ev.normal[1], ev.normal[2] };
+            TransformD3NormalInverseTranspose(modelMatrix, localN, dv.normal);
+            if (backSided)
+            {
+                dv.normal[0] = -dv.normal[0];
+                dv.normal[1] = -dv.normal[1];
+                dv.normal[2] = -dv.normal[2];
+            }
 
             dv.position[0] = modelMatrix[0] * ev.xyz[0] + modelMatrix[4] * ev.xyz[1] +
                              modelMatrix[8] * ev.xyz[2] + modelMatrix[12] +
@@ -1502,7 +1503,7 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
             return false;
         }
         TransformD3Point(modelMatrix, rigidCached->localCentroidQu, centroid);
-        TransformD3DirectionNormalized(modelMatrix, rigidCached->localAvgNormal, avgVertNormal);
+        TransformD3NormalInverseTranspose(modelMatrix, rigidCached->localAvgNormal, avgVertNormal);
     }
     else
     {
@@ -1515,7 +1516,6 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
         const size_t nIndices = static_cast<size_t>(geo->numIndexes);
         g_vertsScratch.resize(twoSided ? (nVerts * 2u) : nVerts);
 
-        const float normalSign = ((det < 0.0f) ? -1.0f : 1.0f) * (backSided ? -1.0f : 1.0f);
         const float invVerts = (nVerts > 0u) ? (1.0f / static_cast<float>(nVerts)) : 0.0f;
 
         for (size_t i = 0; i < nVerts; ++i)
@@ -1531,13 +1531,14 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
 
             if (!useSmoothRecompute)
             {
-                dv.normal[0] = (modelMatrix[0] * sv.normal.x + modelMatrix[4] * sv.normal.y +
-                                modelMatrix[8] * sv.normal.z) * normalSign;
-                dv.normal[1] = (modelMatrix[1] * sv.normal.x + modelMatrix[5] * sv.normal.y +
-                                modelMatrix[9] * sv.normal.z) * normalSign;
-                dv.normal[2] = (modelMatrix[2] * sv.normal.x + modelMatrix[6] * sv.normal.y +
-                                modelMatrix[10] * sv.normal.z) * normalSign;
-                d3dyn::Normalize3(dv.normal);
+                const float localN[3] = { sv.normal.x, sv.normal.y, sv.normal.z };
+                TransformD3NormalInverseTranspose(modelMatrix, localN, dv.normal);
+                if (backSided)
+                {
+                    dv.normal[0] = -dv.normal[0];
+                    dv.normal[1] = -dv.normal[1];
+                    dv.normal[2] = -dv.normal[2];
+                }
                 avgVertNormal[0] += dv.normal[0];
                 avgVertNormal[1] += dv.normal[1];
                 avgVertNormal[2] += dv.normal[2];

@@ -4,6 +4,7 @@
 #include "D3ImageDecoder.h"
 #include "D3Material.h"
 #include "D3Model.h"
+#include "D3SpatialHelpers.h"
 
 #include <algorithm>
 #include <array>
@@ -1061,13 +1062,7 @@ public:
                                   rot[2][1] * src.position[2] + offset[1];
                 dst.position[2] = rot[0][2] * src.position[0] + rot[1][2] * src.position[1] +
                                   rot[2][2] * src.position[2] + offset[2];
-                dst.normal[0] = rot[0][0] * src.normal[0] + rot[1][0] * src.normal[1] +
-                                rot[2][0] * src.normal[2];
-                dst.normal[1] = rot[0][1] * src.normal[0] + rot[1][1] * src.normal[1] +
-                                rot[2][1] * src.normal[2];
-                dst.normal[2] = rot[0][2] * src.normal[0] + rot[1][2] * src.normal[1] +
-                                rot[2][2] * src.normal[2];
-                Normalize3(dst.normal);
+                TransformD3RowBasisNormalInverseTranspose(rot, src.normal, dst.normal);
             }
             if (!std::isfinite(dst.position[0]) || !std::isfinite(dst.position[1]) ||
                 !std::isfinite(dst.position[2]))

@@ -448,6 +448,26 @@ bool ParseAudioHrtf(const char *text, QrayRuntimeBridgeState &s)
     return true;
 }
 
+std::string FmtHostSmokeWind(const QrayRuntimeBridgeState &s)
+{
+    return FormatVec3Raw(s.host.smokeWindDir.data());
+}
+bool ParseHostSmokeWind(const char *text, QrayRuntimeBridgeState &s)
+{
+    float parsed[3]{};
+    if (!ParseRawVec3(text, -1000.0f, 1000.0f, parsed))
+    {
+        return false;
+    }
+    const float lenSq = parsed[0] * parsed[0] + parsed[1] * parsed[1] + parsed[2] * parsed[2];
+    if (!std::isfinite(lenSq) || lenSq <= 1e-8f)
+    {
+        return false;
+    }
+    s.host.smokeWindDir = { parsed[0], parsed[1], parsed[2] };
+    return true;
+}
+
 #define QRAY_BOOL(cvar, edKey, grp, field, dtal, stRebuild, desc) \
     { cvar, edKey, QrayParamGroup::grp, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", desc, dtal, stRebuild, &FmtSettingsBool<&EditorRenderSettings::field>, &ParseSettingsBool<&EditorRenderSettings::field> }
 
@@ -622,6 +642,7 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         QRAY_BOOL("qray_light_shafts_sun", "rt_light_shafts_sun", Volumetrics, lightShaftsSun, false, false, "Include directional sun in light shafts pass"),
         QRAY_INT("qray_light_shafts_debug", "rt_light_shafts_debug", Volumetrics, lightShaftsDebug, 0, 5, "0=off,1..5=debug", false, false, "Light shafts diagnostic visualization mode"),
         QRAY_INT("qray_light_shafts_rays", "rt_light_shafts_rays", Volumetrics, lightShaftsRayBudget, 0, 1048576, nullptr, false, false, "Per-frame volumetric light shaft ray budget"),
+        { "qray_smoke_wind", nullptr, QrayParamGroup::Volumetrics, QrayParamType::Vec3Raw, -1000.0f, 1000.0f, nullptr, "Volumetric smoke wind direction vector in host scene space (+Z up)", false, false, &FmtHostSmokeWind, &ParseHostSmokeWind },
 
         // 6. Tonemapping & HDR Display
         { "qray_tonemap", "rt_tonemap", QrayParamGroup::Tonemap, QrayParamType::Enum, 0.0f, float(QR_TONEMAP_MODE_MAX), "0=q2rtx,1=agx,2=aces,3=reinhard,4=sdr,5=off", "Tonemapper curve (0/q2rtx, 1/agx, 2/aces, 3/reinhard, 4/sdr, 5/off)", false, false, &FmtTonemapType, &ParseTonemapType },

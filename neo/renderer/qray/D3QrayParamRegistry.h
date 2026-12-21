@@ -4,6 +4,7 @@
 #include <EditorSettings.h>
 #include <Scene.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -50,6 +51,7 @@ struct QrayHostExtras
     std::string audioHrtf = "neutral";
     int32_t audioAcoustics = 1;
     bool audioAcousticsOverride = false;
+    std::array<float, 3> smokeWindDir = { 0.45f, 0.20f, 0.87f };
 
     bool operator==(const QrayHostExtras &) const = default;
 };

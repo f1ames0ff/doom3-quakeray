@@ -8,6 +8,7 @@
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayScene.h"
@@ -313,6 +314,7 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
     }
 
     const float lightScale = std::max(0.0f, r_qrayLightScale.GetFloat());
+    const bool uploadRegularLights = (lightScale > 0.0f);
 
     static std::unordered_map<const idRenderLightLocal *, const viewLight_t *> visibleLightMap;
     static std::vector<const idRenderLightLocal *> collectedLights;
@@ -377,7 +379,7 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         const viewLight_t *vLight = (visIt != visibleLightMap.end()) ? visIt->second : nullptr;
 
         const idMaterial *lightShader = vLight ? vLight->lightShader : lightDef->lightShader;
-        if (!lightShader)
+        if (!lightShader || lightShader->IsBlendLight() || lightShader->Spectrum() != 0)
         {
             continue;
         }
@@ -451,6 +453,16 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
             }
         }
 
+        const idVec3 &origin = vLight ? vLight->globalLightOrigin : lightDef->globalLightOrigin;
+        const uint64_t uniqueID = (lightDef->index >= 0)
+            ? (0x5000000000000000ull | static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index)))
+            : (0x5100000000000000ull | (reinterpret_cast<uintptr_t>(lightDef) & 0x00FFFFFFFFFFFFFFull));
+
+        if (!uploadRegularLights)
+        {
+            continue;
+        }
+
         float rgb[3]{};
         EvaluateDoom3LightColor(lightShader, regs, parms, rgb);
         if (!std::isfinite(rgb[0]) || !std::isfinite(rgb[1]) || !std::isfinite(rgb[2]) ||
@@ -463,11 +475,6 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         {
             continue;
         }
-
-        const idVec3 &origin = vLight ? vLight->globalLightOrigin : lightDef->globalLightOrigin;
-        const uint64_t uniqueID = (lightDef->index >= 0)
-            ? (0x5000000000000000ull | static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index)))
-            : (0x5100000000000000ull | (reinterpret_cast<uintptr_t>(lightDef) & 0x00FFFFFFFFFFFFFFull));
 
         if (parms.parallel)
         {
