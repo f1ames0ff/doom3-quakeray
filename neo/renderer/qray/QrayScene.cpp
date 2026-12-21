@@ -10,6 +10,7 @@
 #include "renderer/qray/D3QrayParamRegistry.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayConsole.h"
+#include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayGameplayFx.h"
@@ -584,6 +585,17 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
             {
                 params.forceRasterize = true;
             }
+            // FX-09: automatically tag Doom 3 lava/slime/water materials as particle media
+            // unless qray.materials.yaml already authored an explicit particle_medium.
+            if (params.particleMedium == EditorParticleMediumType::None)
+            {
+                const EditorParticleMediumType medium = D3MaterialLiquidMedium(*def);
+                if (medium != EditorParticleMediumType::None)
+                {
+                    params.particleMedium = medium;
+                    g_runtime.mediumVolumesDirty = true;
+                }
+            }
         }
     }
 
@@ -637,10 +649,20 @@ bool UploadStaticSceneToGpu(QrInstance inst)
     }
     g_runtime.hasSavedLocalVolumes = !g_runtime.localLightVolumes.empty();
 
-    if (!g_runtime.levelEffects.empty())
-    {
-        g_runtime.SyncLevelEffectsRuntime();
-    }
+    // [Map Load] SDK lifecycle order (particles-fx-and-decals.md §2):
+    // reset GPU particles -> medium volumes -> vector fields -> authored fx runtime.
+    qrResetGpuParticles(inst);
+    g_runtime.UploadMediumVolumes(inst, nullptr, QraySceneLog);
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
+    g_runtime.SyncLevelEffectsRuntime();
+    // Game mode honors authored syncToSource emitters (only editor previews ignore them).
+    g_runtime.levelEffectsRuntime.SetIgnoreSourceSync(false);
+    // Mark particles dirty so Frame 1 QrayGameplayFx_UploadAndStep uploads all editor /
+    // gameplay / level-FX emitters together with stable FNV-1a uniqueIDs (no index+1 -> hash
+    // emitter ID switch between map load and the first rendered frame).
+    g_runtime.particlesDirty = true;
+    QrayDecals_Reset(inst);
 
     QrayPhysics_OnWorldLoaded(g_runtime.scene);
 
@@ -690,7 +712,10 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayDecals_DestroyGpuResources();
     QrayPhysics_OnWorldFreed();
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
 
     if (activeInst)
     {
@@ -731,7 +756,10 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayDecals_DestroyGpuResources();
     QrayPhysics_OnWorldFreed();
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
 
     if (QrInstance inst = QrayBackend_GetInstance())
     {
@@ -829,6 +857,9 @@ void QrayScene_DestroyGpuResources(void)
 {
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayDecals_DestroyGpuResources();
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
 
     if (QrInstance inst = QrayBackend_GetInstance())
     {

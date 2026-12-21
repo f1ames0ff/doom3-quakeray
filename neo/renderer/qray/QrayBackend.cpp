@@ -10,6 +10,7 @@
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayAudio.h"
 #include "renderer/qray/QrayConsole.h"
+#include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayScene.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
@@ -612,6 +613,8 @@ void EndQrayFrameWorld3D()
     EditorSceneRuntime &runtime = QrayScene_GetRuntime();
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
+    g_frameParams.reflectRefract.glassParticles =
+        QrayEffects_GetGlassParticlesEnabled() ? 1u : 0u;
     float customMinLum = 0.0f;
     if (QrayScene_HasCustomMinLuminance(&customMinLum))
     {
@@ -1165,17 +1168,8 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const auto t0 = std::chrono::steady_clock::now();
                     runtime.AdvanceCelestialClock(frameDt);
                     runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, 32768.0f);
-                    runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
                     runtime.UploadSun(g_instance);
                     runtime.UploadLights(g_instance, vd->floatTime, true);
-                    runtime.StepAndUploadLevelEffects(g_instance, g_main3DView.origin, frameDt);
-                    // Keep the SDK vector-field volumes in sync with gameplay emitters that are
-                    // merged into the particle list below (UploadParticleSystems early-outs when
-                    // particlesDirty is false).
-                    runtime.particlesDirty = true;
-                    runtime.UploadParticleSystems(g_instance, assets, false);
-                    QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
-                                                 vd->floatTime);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
@@ -1194,7 +1188,23 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     QrayLights_UploadView(vd);
                     const auto t4 = std::chrono::steady_clock::now();
 
-                    QrayEffects_UploadView(vd);
+                    // Strict Section 2 FX upload order (particles-fx-and-decals.md):
+                    // 1. Surface decals FIRST (PBR decals, world overlays, clipped raster decals)
+                    QrayDecals_UploadView(vd);
+                    runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
+                    QrayEffects_BeginViewAndUploadDecals(vd);
+                    // 2. World translucent FX / beams / additive shells
+                    QrayEffects_UploadWorldFxPass(vd);
+                    // 3. Lit raster particles
+                    QrayEffects_UploadParticlesPass(vd);
+                    // 4. Volumetric / legacy smoke quads + authored runtime smoke
+                    QrayEffects_UploadSmokePass(vd);
+                    runtime.levelEffectsRuntime.SubmitSmoke(g_instance);
+                    // 5. Single merged GPU particles / vector fields / medium volumes / bursts
+                    QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
+                                                 vd->floatTime);
+                    // 6. Distortions (heat haze / shockwaves)
+                    QrayEffects_UploadDistortionsPass();
                     const auto t5 = std::chrono::steady_clock::now();
 
                     QrayAudio_UpdateRoomProbeMainThread(g_main3DView.origin, vd->floatTime);

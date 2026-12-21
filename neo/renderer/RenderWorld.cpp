@@ -35,7 +35,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/tr_local.h"
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayGameplayFx.h"
+#include "renderer/qray/QrayScene.h"
 #endif
 
 /*
@@ -517,6 +519,13 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 	if ( !idRenderModelDecal::CreateProjectionInfo( info, winding, projectionOrigin, parallel, fadeDepth, material, startTime ) ) {
 		return;
 	}
+#ifdef D3_QUAKERAY
+	// Collect up to two distinct non-static-world (mover brush) entities touched by this decal;
+	// 2 means "multiple" so the decal stays in world space instead of attaching.
+	const idRenderEntityLocal *qrayTouchedEntities[2] = { NULL, NULL };
+	int qrayNumTouchedEntities = 0;
+	bool qrayAnyTouched = false;
+#endif
 
 	// get the world areas touched by the projection volume
 	numAreas = BoundsInAreas( info.projectionBounds, areas, 10 );
@@ -556,8 +565,26 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 				def->decals = idRenderModelDecal::Alloc();
 			}
 			def->decals->CreateDecal( model, localInfo );
+#ifdef D3_QUAKERAY
+			qrayAnyTouched = true;
+			if ( !model->IsStaticWorldModel() && !QrayScene_IsBakedStaticEntity( def ) &&
+			     qrayNumTouchedEntities < 2 ) {
+				if ( qrayNumTouchedEntities == 0 ) {
+					qrayTouchedEntities[0] = def;
+					qrayNumTouchedEntities = 1;
+				} else if ( qrayTouchedEntities[0] != def ) {
+					qrayTouchedEntities[1] = def;
+					qrayNumTouchedEntities = 2;
+				}
+			}
+#endif
 		}
 	}
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() && qrayAnyTouched ) {
+		::QrayDecals_RecordWorldProjection( info, qrayTouchedEntities, qrayNumTouchedEntities );
+	}
+#endif
 }
 
 /*
@@ -604,6 +631,11 @@ void idRenderWorldLocal::ProjectDecal( qhandle_t entityHandle, const idFixedWind
 		def->decals = idRenderModelDecal::Alloc();
 	}
 	def->decals->CreateDecal( model, localInfo );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		::QrayDecals_RecordEntityProjection( def, info );
+	}
+#endif
 }
 
 /*
@@ -635,6 +667,11 @@ void idRenderWorldLocal::ProjectOverlay( qhandle_t entityHandle, const idPlane l
 		def->overlay = idRenderModelOverlay::Alloc();
 	}
 	def->overlay->CreateOverlay( model, localTextureAxis, material );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		::QrayDecals_RecordOverlay( def, localTextureAxis, material );
+	}
+#endif
 }
 
 /*
@@ -655,6 +692,11 @@ void idRenderWorldLocal::RemoveDecals( qhandle_t entityHandle ) {
 
 	R_FreeEntityDefDecals( def );
 	R_FreeEntityDefOverlay( def );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		::QrayDecals_RemoveForEntity( def );
+	}
+#endif
 }
 
 /*

@@ -847,6 +847,23 @@ void idProjectile::Explode( const trace_t &collision, idEntity *ignore ) {
 		removeTime = ( removeTime > 3000 ) ? removeTime : 3000;
 	}
 
+	if ( gameRenderWorld != NULL ) {
+		const char *detonateModel = spawnArgs.GetString( "model_detonate" );
+		const bool isExplosive = ( detonateModel != NULL && *detonateModel != '\0' );
+		const idVec3 impactOrigin = collision.endpos + 2.0f * collision.c.normal;
+		idVec3 impactFwd = collision.c.normal;
+		if ( impactFwd.Normalize() < 0.001f ) {
+			impactFwd.Set( 0.0f, 0.0f, 1.0f );
+		}
+		const idMat3 impactAxis = impactFwd.ToMat3();
+		gameRenderWorld->QrayGameplayFx_Event(
+			isExplosive ? "projectile.explode" : "weapon.impact",
+			( fxname && *fxname ) ? fxname : "",
+			GetName(),
+			spawnArgs.GetString( "classname" ),
+			impactOrigin, impactAxis, 1.0f );
+	}
+
 	// explosion light
 	light_shader = spawnArgs.GetString( "mtr_explode_light_shader" );
 	if ( *light_shader ) {

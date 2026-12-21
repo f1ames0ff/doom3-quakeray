@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -90,6 +91,10 @@ std::vector<EditorEffectBindingDef> g_defaultBindings;
 std::vector<EditorEffectBindingDef> g_levelBindings;
 bool g_configLoaded = false;
 std::string g_loadedLevelKey;
+// Cached merged vector-field upload state (see QrayGameplayFx_UploadAndStep).
+bool g_vectorFieldsUploaded = false;
+uint64_t g_lastFxVectorFieldHash = 0;
+size_t g_lastFxVectorFieldCount = 0;
 
 std::string ToLower(std::string_view in)
 {
@@ -329,12 +334,18 @@ void AddBuiltInPresets()
         g_presetIndex[p.name] = g_presets.size();
         g_presets.push_back(std::move(p));
     };
+    // Sparks and fire presets must be pushed by vector fields/wind, dragged and
+    // quenched by liquids, and extinguished when they enter liquid media.
+    auto applySparkFireMediumFlags = [](EditorParticleEmitterDef &em) {
+        QrayGameplayFx_ApplySparkFireMediumFlags(em);
+    };
 
     {
         EditorEffectPresetDef p;
         p.name = "default_muzzle_flash";
         p.emitter = MakeBasePreset(EditorParticlePreset::ExplosionSparks);
         p.emitter.preset = EditorParticlePreset::Custom;
+        applySparkFireMediumFlags(p.emitter);
         p.emitter.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
         p.emitter.coneHalfAngleDeg = 36.0f;
         p.emitter.spawnRate = 0.0f;
@@ -364,6 +375,7 @@ void AddBuiltInPresets()
         EditorEffectPresetDef p;
         p.name = "default_sparks";
         p.emitter = MakeBasePreset(EditorParticlePreset::MetalStrikeSparks);
+        applySparkFireMediumFlags(p.emitter);
         p.emitter.spawnRate = 0.0f;
         p.emitter.burstCount = 22u;
         p.emitter.originJitterUnits = 2.0f;
@@ -378,6 +390,7 @@ void AddBuiltInPresets()
         EditorEffectPresetDef p;
         p.name = "default_fire";
         p.emitter = MakeBasePreset(EditorParticlePreset::FireEmbers);
+        applySparkFireMediumFlags(p.emitter);
         p.emitter.spawnRate = 18.0f;
         p.emitter.burstCount = 10u;
         p.emitter.originJitterUnits = 2.0f;
@@ -438,6 +451,7 @@ void AddBuiltInPresets()
         EditorEffectPresetDef p;
         p.name = "default_sparks_continuous";
         p.emitter = MakeBasePreset(EditorParticlePreset::MetalStrikeSparks);
+        applySparkFireMediumFlags(p.emitter);
         p.emitter.spawnRate = 12.0f;
         p.emitter.burstCount = 1u;
         p.emitter.originJitterUnits = 2.0f;
@@ -494,29 +508,39 @@ void AddBuiltInBindings()
         g_defaultBindings.push_back(std::move(b));
     };
 
-    add("weapon.muzzleflash", "", "default_muzzle_flash");
+    add("weapon.muzzleflash", "", "");
     add("damage.blood", "", "default_blood");
 
-    add("particle.oneshot", "*muzzle*", "default_smoke_muzzle");
+    add("particle.oneshot", "*muzzle*", "");
     add("particle.oneshot", "*smoke*", "default_smoke_puff");
     add("particle.oneshot", "*steam*", "default_smoke_puff");
     add("particle.oneshot", "*dust*", "default_smoke_muzzle");
     add("particle.oneshot", "*blood*", "default_blood");
     add("particle.oneshot", "*gore*", "default_blood");
-    add("particle.oneshot", "*fire*", "default_fire");
-    add("particle.oneshot", "*flame*", "default_fire");
-    add("particle.oneshot", "*ember*", "default_fire");
+    add("particle.oneshot", "*fire*", "");
+    add("particle.oneshot", "*flame*", "");
+    add("particle.oneshot", "*ember*", "");
+    add("particle.oneshot", "*fireball*", "");
+    add("particle.oneshot", "*imp*", "");
+    add("particle.oneshot", "*projectile*", "");
+    add("particle.oneshot", "*plasma*", "");
+    add("particle.oneshot", "*rocket*", "");
     add("particle.oneshot", "*spark*", "default_sparks");
     add("particle.oneshot", "*", "default_smoke");
-    add("particle.continuous", "*muzzle*", "default_smoke_muzzle");
+    add("particle.continuous", "*muzzle*", "");
     add("particle.continuous", "*smoke*", "default_smoke_muzzle");
     add("particle.continuous", "*steam*", "default_smoke_muzzle");
     add("particle.continuous", "*dust*", "default_smoke_muzzle");
     add("particle.continuous", "*blood*", "default_blood_wound");
     add("particle.continuous", "*gore*", "default_blood_wound");
-    add("particle.continuous", "*fire*", "default_fire");
-    add("particle.continuous", "*flame*", "default_fire");
-    add("particle.continuous", "*ember*", "default_fire");
+    add("particle.continuous", "*fire*", "");
+    add("particle.continuous", "*flame*", "");
+    add("particle.continuous", "*ember*", "");
+    add("particle.continuous", "*fireball*", "");
+    add("particle.continuous", "*imp*", "");
+    add("particle.continuous", "*projectile*", "");
+    add("particle.continuous", "*plasma*", "");
+    add("particle.continuous", "*rocket*", "");
     add("particle.continuous", "*spark*", "default_sparks_continuous");
     add("particle.continuous", "*", "default_smoke");
 
@@ -525,12 +549,17 @@ void AddBuiltInBindings()
     add("entity.particle_model", "*smoke*", "default_smoke");
     add("entity.particle_model", "*steam*", "default_smoke");
     add("entity.particle_model", "*dust*", "default_smoke");
-    add("entity.particle_model", "*fire*", "default_fire");
-    add("entity.particle_model", "*flame*", "default_fire");
-    add("entity.particle_model", "*ember*", "default_fire");
-    add("entity.particle_model", "*muzzle*", "default_muzzle_flash");
+    add("entity.particle_model", "*fire*", "");
+    add("entity.particle_model", "*flame*", "");
+    add("entity.particle_model", "*ember*", "");
+    add("entity.particle_model", "*muzzle*", "");
     add("entity.particle_model", "*spark*", "default_sparks");
-    add("entity.particle_model", "*plasma*", "default_muzzle_flash");
+    add("entity.particle_model", "*plasma*", "");
+    add("entity.particle_model", "*fireball*", "");
+    add("entity.particle_model", "*imp*", "");
+    add("entity.particle_model", "*projectile*", "");
+    add("entity.particle_model", "*rocket*", "");
+    add("entity.particle_model", "*tracer*", "");
 
     add("entity.sprite", "*blood*", "default_blood");
     add("entity.sprite", "*gore*", "default_blood");
@@ -540,14 +569,18 @@ void AddBuiltInBindings()
     add("entity.sprite", "*mist*", "default_smoke");
     add("entity.sprite", "*fog*", "default_smoke");
     add("entity.sprite", "*cloud*", "default_smoke");
-    add("entity.sprite", "*fire*", "default_fire");
-    add("entity.sprite", "*flame*", "default_fire");
-    add("entity.sprite", "*ember*", "default_fire");
+    add("entity.sprite", "*fire*", "");
+    add("entity.sprite", "*flame*", "");
+    add("entity.sprite", "*ember*", "");
     add("entity.sprite", "*spark*", "default_sparks");
-    add("entity.sprite", "*muzzle*", "default_muzzle_flash");
-    add("entity.sprite", "*plasma*", "default_muzzle_flash");
-    add("entity.sprite", "*shot*", "default_muzzle_flash");
-    add("entity.sprite", "*tracer*", "default_sparks");
+    add("entity.sprite", "*muzzle*", "");
+    add("entity.sprite", "*plasma*", "");
+    add("entity.sprite", "*fireball*", "");
+    add("entity.sprite", "*imp*", "");
+    add("entity.sprite", "*projectile*", "");
+    add("entity.sprite", "*rocket*", "");
+    add("entity.sprite", "*shot*", "");
+    add("entity.sprite", "*tracer*", "");
 }
 
 std::string DeriveLevelKey(const char *procPath)
@@ -788,8 +821,38 @@ bool ResolveEvent(EditorSceneRuntime &runtime, const std::string &eventName,
     return true;
 }
 
+uint64_t StableEditorEmitterId(const EditorParticleEmitterDef &def, size_t index,
+                               std::unordered_set<uint64_t> &usedIds)
+{
+    const std::string key = def.name + "@" + std::to_string(def.origin[0]) + "," +
+                            std::to_string(def.origin[1]) + "," +
+                            std::to_string(def.origin[2]);
+    uint64_t id = Fnv1a64(key);
+    if (id == 0)
+    {
+        id = Fnv1a64(key + "|uid");
+    }
+    if (!usedIds.insert(id).second)
+    {
+        // Deterministic disambiguation for duplicate name+origin pairs: probe with
+        // a salted hash so identical emitters still receive distinct, stable IDs.
+        for (uint32_t attempt = 0; attempt < 256u; ++attempt)
+        {
+            const uint64_t candidate =
+                Fnv1a64(key + "#" + std::to_string(attempt) + ":" + std::to_string(index));
+            if (candidate != 0 && usedIds.insert(candidate).second)
+            {
+                id = candidate;
+                break;
+            }
+        }
+    }
+    return id;
+}
+
 bool BuildEditorEmitterInfo(EditorSceneRuntime &runtime, QrInstance instance,
                             EditorAssetSource &assets, size_t index,
+                            std::unordered_set<uint64_t> &usedIds,
                             QrParticleEmitterInfo &outInfo)
 {
     if (index >= runtime.particleEmitters.size())
@@ -836,7 +899,7 @@ bool BuildEditorEmitterInfo(EditorSceneRuntime &runtime, QrInstance instance,
     }
 
     outInfo = {};
-    outInfo.uniqueID = static_cast<uint64_t>(index + 1u);
+    outInfo.uniqueID = StableEditorEmitterId(def, index, usedIds);
     outInfo.spawnRate = def.spawnRate;
     outInfo.burst = BuildEditorBurstQuakeUnits(def, mat);
     if (outInfo.burst.cluster == 0u)
@@ -883,6 +946,7 @@ bool BuildGameplayEmitterInfo(const GameplayEmitter &emitter, EditorSceneRuntime
     const QrMaterial mat = ResolvePresetMaterial(runtime, instance, assets, def);
     outInfo.burst = BuildEditorBurstQuakeUnits(def, mat);
     outInfo.burst.cluster = def.cluster;
+    QrayGameplayFx_ResetGameplayEmitterLightStyle(outInfo);
     EditorMetersParticleEmitter(outInfo);
     return true;
 }
@@ -1271,6 +1335,110 @@ void UpdateSpriteEntityEmitters(const struct viewDef_s *vd, EditorSceneRuntime &
     }
 }
 
+QrVectorField ResolveGameplayVectorFieldHandle(QrInstance instance, EditorAssetSource &assets,
+                                               const EditorVectorFieldDef &vf,
+                                               std::unordered_map<std::string, QrVectorField> &cache)
+{
+    if (vf.fgaPath.empty())
+    {
+        return QR_EMPTY_VECTOR_FIELD;
+    }
+    const auto cachedIt = cache.find(vf.fgaPath);
+    if (cachedIt != cache.end())
+    {
+        return cachedIt->second;
+    }
+    EditorFgaGrid grid;
+    std::string error;
+    if (!LoadEditorFgaFile(vf.fgaPath, &assets, grid, error))
+    {
+        return QR_EMPTY_VECTOR_FIELD;
+    }
+    EditorMetersFgaVectors(grid.vectorsXYZ);
+    const QrVectorFieldCreateInfo ci = {
+        grid.width,
+        grid.height,
+        grid.depth,
+        grid.vectorsXYZ.data(),
+    };
+    QrVectorField handle = QR_EMPTY_VECTOR_FIELD;
+    if (qrCreateVectorField(instance, &ci, &handle) != QR_SUCCESS ||
+        handle == QR_EMPTY_VECTOR_FIELD)
+    {
+        return QR_EMPTY_VECTOR_FIELD;
+    }
+    cache[vf.fgaPath] = handle;
+    return handle;
+}
+
+uint64_t HashVectorFieldVolumes(const std::vector<QrVectorFieldVolume> &volumes)
+{
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&h](const void *data, size_t bytes) {
+        const auto *p = static_cast<const unsigned char *>(data);
+        for (size_t i = 0; i < bytes; ++i)
+        {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+    };
+    const uint64_t count = static_cast<uint64_t>(volumes.size());
+    mix(&count, sizeof(count));
+    for (const QrVectorFieldVolume &v : volumes)
+    {
+        mix(&v.field, sizeof(v.field));
+        mix(&v.kind, sizeof(v.kind));
+        mix(v.worldFromLocal.matrix, sizeof(v.worldFromLocal.matrix));
+        mix(&v.intensity, sizeof(v.intensity));
+        mix(&v.maxSpeed, sizeof(v.maxSpeed));
+        mix(&v.tightness, sizeof(v.tightness));
+        mix(&v.edgeFalloff, sizeof(v.edgeFalloff));
+        mix(&v.curlFrequency, sizeof(v.curlFrequency));
+        mix(&v.curlScrollSpeed, sizeof(v.curlScrollSpeed));
+        mix(v.axis.data, sizeof(v.axis.data));
+    }
+    return h;
+}
+
+void UploadMergedVectorFieldVolumes(QrInstance instance, EditorSceneRuntime &runtime,
+                                    EditorAssetSource &assets,
+                                    const std::vector<QrVectorFieldVolume> &fxVolumes)
+{
+    std::vector<QrVectorFieldVolume> gpuVolumes;
+    gpuVolumes.reserve(std::min<size_t>(runtime.vectorFields.size() + fxVolumes.size(),
+                                        QR_MAX_VECTOR_FIELD_VOLUMES));
+    for (const EditorVectorFieldDef &vf : runtime.vectorFields)
+    {
+        if (!vf.enabled || gpuVolumes.size() >= QR_MAX_VECTOR_FIELD_VOLUMES)
+        {
+            continue;
+        }
+        QrVectorField handle = QR_EMPTY_VECTOR_FIELD;
+        if (vf.kind == QR_VECTOR_FIELD_KIND_LUT_3D)
+        {
+            handle = ResolveGameplayVectorFieldHandle(instance, assets, vf,
+                                                      runtime.vectorFieldCache);
+            if (handle == QR_EMPTY_VECTOR_FIELD)
+            {
+                continue;
+            }
+        }
+        QrVectorFieldVolume vol = BuildEditorVectorFieldVolumeQuakeUnits(vf, handle);
+        EditorMetersVectorFieldVolume(vol);
+        gpuVolumes.push_back(vol);
+    }
+    for (const QrVectorFieldVolume &vol : fxVolumes)
+    {
+        if (gpuVolumes.size() >= QR_MAX_VECTOR_FIELD_VOLUMES)
+        {
+            break;
+        }
+        gpuVolumes.push_back(vol);
+    }
+    qrSetVectorFieldVolumes(instance, static_cast<uint32_t>(gpuVolumes.size()),
+                            gpuVolumes.empty() ? nullptr : gpuVolumes.data());
+}
+
 } // namespace
 
 bool QrayGameplayFx_IsEffectParticleDrawSurf(const struct drawSurf_s *ds)
@@ -1355,6 +1523,9 @@ void QrayGameplayFx_Reset(void)
     g_levelBindings.clear();
     g_configLoaded = false;
     g_loadedLevelKey.clear();
+    g_vectorFieldsUploaded = false;
+    g_lastFxVectorFieldHash = 0;
+    g_lastFxVectorFieldCount = 0;
     g_frameSerial = 1;
 }
 
@@ -1432,6 +1603,12 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
     const float dt = std::clamp(frameDt, 0.0f, 0.1f);
     (void)timeSeconds;
 
+    runtime.SyncLevelEffectsRuntime();
+    if (runtime.mediumVolumesDirty)
+    {
+        runtime.UploadMediumVolumes(instance, nullptr, nullptr);
+    }
+
     std::deque<GameplayEvent> events;
     std::deque<QueuedBurst> bursts;
     {
@@ -1503,14 +1680,19 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
         bursts.swap(g_pendingBursts);
     }
 
+    // Editor emitters + gameplay emitters + authored level-FX GPU emitters are
+    // merged into ONE qrUploadParticleEmitters call so nobody overwrites another.
     std::vector<QrParticleEmitterInfo> emitters;
     emitters.reserve(runtime.particleEmitters.size() + 128u + 32u);
-    for (size_t i = 0; i < runtime.particleEmitters.size() && emitters.size() < 96u; ++i)
     {
-        QrParticleEmitterInfo info;
-        if (BuildEditorEmitterInfo(runtime, instance, assets, i, info))
+        std::unordered_set<uint64_t> usedEditorIds;
+        for (size_t i = 0; i < runtime.particleEmitters.size() && emitters.size() < 96u; ++i)
         {
-            emitters.push_back(info);
+            QrParticleEmitterInfo info;
+            if (BuildEditorEmitterInfo(runtime, instance, assets, i, usedEditorIds, info))
+            {
+                emitters.push_back(info);
+            }
         }
     }
     {
@@ -1541,9 +1723,22 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
         }
         emitters.push_back(e);
     }
+    const std::vector<QrParticleBurstInfo> fxBursts = runtime.levelEffectsRuntime.TakeBursts();
 
     qrUploadParticleEmitters(instance, static_cast<uint32_t>(emitters.size()),
                              emitters.empty() ? nullptr : emitters.data());
+
+    const uint64_t fxVolumesHash = HashVectorFieldVolumes(fxVolumes);
+    if (runtime.particlesDirty || !g_vectorFieldsUploaded ||
+        fxVolumesHash != g_lastFxVectorFieldHash ||
+        fxVolumes.size() != g_lastFxVectorFieldCount)
+    {
+        UploadMergedVectorFieldVolumes(instance, runtime, assets, fxVolumes);
+        runtime.particlesDirty = false;
+        g_vectorFieldsUploaded = true;
+        g_lastFxVectorFieldHash = fxVolumesHash;
+        g_lastFxVectorFieldCount = fxVolumes.size();
+    }
 
     for (QueuedBurst &qb : bursts)
     {
@@ -1553,5 +1748,9 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
         burst.cluster = def.cluster;
         EditorMetersParticleBurst(burst);
         qrSpawnParticleBurst(instance, &burst);
+    }
+    for (const QrParticleBurstInfo &fxBurst : fxBursts)
+    {
+        qrSpawnParticleBurst(instance, &fxBurst);
     }
 }

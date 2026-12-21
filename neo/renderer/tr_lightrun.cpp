@@ -33,6 +33,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "ui/UserInterface.h"
 
 #include "renderer/tr_local.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayDecals.h"
+#endif
 
 /*
 
@@ -668,6 +672,11 @@ void R_FreeEntityDefDerivedData( idRenderEntityLocal *def, bool keepDecals, bool
 	if ( !keepDecals ) {
 		R_FreeEntityDefDecals( def );
 		R_FreeEntityDefOverlay( def );
+#ifdef D3_QUAKERAY
+		if ( R_UseQuakeRay() ) {
+			::QrayDecals_RemoveForEntity( def );
+		}
+#endif
 	}
 
 	if ( !keepCachedDynamicModel ) {
