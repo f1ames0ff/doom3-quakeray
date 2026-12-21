@@ -6,6 +6,7 @@
 #include "renderer/RenderWorld_local.h"
 #include "renderer/tr_local.h"
 #include "renderer/qray/D3DynamicWinding.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayScene.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -191,21 +193,21 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
     }
 
     const float lightScale = std::max(0.0f, r_qrayLightScale.GetFloat());
-    if (lightScale <= 0.0f)
-    {
-        qrSetLightGridReachOverrides(inst, nullptr, nullptr, 0);
-        return;
-    }
+    const bool uploadRegularLights = (lightScale > 0.0f);
 
     static std::unordered_map<const idRenderLightLocal *, const viewLight_t *> visibleLightMap;
     static std::vector<const idRenderLightLocal *> collectedLights;
     static std::vector<uint64_t> reachIds;
     static std::vector<float> reachMeters;
+    static std::vector<D3FogVolumeCandidate> fogCandidates;
+    static std::vector<QrFogVolume> selectedFogVolumes;
 
     visibleLightMap.clear();
     collectedLights.clear();
     reachIds.clear();
     reachMeters.clear();
+    fogCandidates.clear();
+    selectedFogVolumes.clear();
 
     // 1. Build a lookup of pre-evaluated viewLights for visible shaderRegisters reuse.
     for (const viewLight_t *vLight = vd->viewLights; vLight; vLight = vLight->next)
@@ -255,8 +257,7 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         const viewLight_t *vLight = (visIt != visibleLightMap.end()) ? visIt->second : nullptr;
 
         const idMaterial *lightShader = vLight ? vLight->lightShader : lightDef->lightShader;
-        if (!lightShader || lightShader->IsFogLight() || lightShader->IsBlendLight() ||
-            lightShader->Spectrum() != 0)
+        if (!lightShader || lightShader->IsBlendLight() || lightShader->Spectrum() != 0)
         {
             continue;
         }
@@ -288,6 +289,73 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
             }
         }
 
+        const idVec3 &origin = vLight ? vLight->globalLightOrigin : lightDef->globalLightOrigin;
+        const uint64_t uniqueID = (lightDef->index >= 0)
+            ? (0x5000000000000000ull | static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index)))
+            : (0x5100000000000000ull | (reinterpret_cast<uintptr_t>(lightDef) & 0x00FFFFFFFFFFFFFFull));
+
+        if (lightShader->IsFogLight())
+        {
+            float fogRgb[3] = {
+                parms.shaderParms[SHADERPARM_RED],
+                parms.shaderParms[SHADERPARM_GREEN],
+                parms.shaderParms[SHADERPARM_BLUE],
+            };
+            float fogAlpha = parms.shaderParms[SHADERPARM_ALPHA];
+            if (lightShader->GetNumStages() > 0 && regs)
+            {
+                const shaderStage_t *st = lightShader->GetStage(0);
+                if (!st || regs[st->conditionRegister] == 0.0f)
+                {
+                    continue;
+                }
+                fogRgb[0] = regs[st->color.registers[0]];
+                fogRgb[1] = regs[st->color.registers[1]];
+                fogRgb[2] = regs[st->color.registers[2]];
+                fogAlpha = regs[st->color.registers[3]];
+            }
+
+            float minsQu[3]{};
+            float maxsQu[3]{};
+            if (lightDef->frustumTris && !lightDef->frustumTris->bounds.IsCleared())
+            {
+                for (int a = 0; a < 3; ++a)
+                {
+                    minsQu[a] = lightDef->frustumTris->bounds[0][a];
+                    maxsQu[a] = lightDef->frustumTris->bounds[1][a];
+                }
+            }
+            else
+            {
+                const float rx = std::fabs(parms.lightRadius.x);
+                const float ry = std::fabs(parms.lightRadius.y);
+                const float rz = std::fabs(parms.lightRadius.z);
+                minsQu[0] = origin.x - rx;
+                minsQu[1] = origin.y - ry;
+                minsQu[2] = origin.z - rz;
+                maxsQu[0] = origin.x + rx;
+                maxsQu[1] = origin.y + ry;
+                maxsQu[2] = origin.z + rz;
+            }
+
+            QrFogVolume vol{};
+            if (BuildD3FogVolumeMeters(minsQu, maxsQu, fogRgb, fogAlpha, kEditorUnitsPerMeter, vol))
+            {
+                D3FogVolumeCandidate cand{};
+                cand.uniqueID = uniqueID;
+                std::memcpy(cand.minsQu, minsQu, sizeof(minsQu));
+                std::memcpy(cand.maxsQu, maxsQu, sizeof(maxsQu));
+                cand.volume = vol;
+                fogCandidates.push_back(cand);
+            }
+            continue;
+        }
+
+        if (!uploadRegularLights)
+        {
+            continue;
+        }
+
         float rgb[3]{};
         EvaluateDoom3LightColor(lightShader, regs, parms, rgb);
         if (!std::isfinite(rgb[0]) || !std::isfinite(rgb[1]) || !std::isfinite(rgb[2]) ||
@@ -300,11 +368,6 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         {
             continue;
         }
-
-        const idVec3 &origin = vLight ? vLight->globalLightOrigin : lightDef->globalLightOrigin;
-        const uint64_t uniqueID = (lightDef->index >= 0)
-            ? (0x5000000000000000ull | static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index)))
-            : (0x5100000000000000ull | (reinterpret_cast<uintptr_t>(lightDef) & 0x00FFFFFFFFFFFFFFull));
 
         if (parms.parallel)
         {
@@ -458,6 +521,15 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
     qrSetLightGridReachOverrides(inst, reachIds.empty() ? nullptr : reachIds.data(),
                                  reachMeters.empty() ? nullptr : reachMeters.data(),
                                  static_cast<uint32_t>(reachIds.size()));
+
+    const float camOriginQu[3] = {
+        vd->renderView.vieworg.x,
+        vd->renderView.vieworg.y,
+        vd->renderView.vieworg.z,
+    };
+    SelectD3FogVolumes(fogCandidates, camOriginQu, selectedFogVolumes);
+    qrSetFogVolumes(inst, static_cast<uint32_t>(selectedFogVolumes.size()),
+                    selectedFogVolumes.empty() ? nullptr : selectedFogVolumes.data());
 }
 
 uint32_t QrayLights_GetLastUploadedLights(void)
