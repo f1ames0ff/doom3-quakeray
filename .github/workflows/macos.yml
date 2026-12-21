@@ -34,7 +34,7 @@ jobs:
       run: |
         mkdir build
         # Note: not building dedicated server because it's not supported on Macs
-        cmake -DOPENAL_LIBRARY="/opt/homebrew/opt/openal-soft/lib/libopenal.dylib" -DOPENAL_INCLUDE_DIR="/opt/homebrew/opt/openal-soft/include" -S neo/ -B build
+        cmake -DOPENAL_LIBRARY="/opt/homebrew/opt/openal-soft/lib/libopenal.dylib" -DOPENAL_INCLUDE_DIR="/opt/homebrew/opt/openal-soft/include" -DQUAKERAY=OFF -S neo/ -B build
         cmake --build build
     - name: Create testbuild package
       run: |
@@ -45,7 +45,7 @@ jobs:
         mkdir publish/$PKGDIR/d3xp
         # Copy release assets
         cd build
-        cp -r dhewm3.app ../publish/$PKGDIR/
+        cp -r d3qray.app ../publish/$PKGDIR/
         cp base.dylib d3xp.dylib ../publish/$PKGDIR/
         cd ..
         # Copy misc assets
