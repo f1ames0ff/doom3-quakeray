@@ -38,8 +38,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
+#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDynamics.h"
+#endif
 
 //====================================================================
 
