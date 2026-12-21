@@ -381,11 +381,12 @@ void ApplySurfaceKeywordClassification(D3MaterialDef &def)
     {
         def.isDecal = true;
     }
-    if (lowerName.rfind("textures/skies/", 0) == 0 || !def.skyCubeMap.empty())
+    if (lowerName.rfind("textures/skies/", 0) == 0 || lowerName == "textures/smf/portal_sky" ||
+        lowerName == "textures/editor/portal_sky" || !def.skyCubeMap.empty() || def.isSky)
     {
         def.isSky = true;
     }
-    if (lowerName.rfind("fogs/", 0) == 0)
+    if (lowerName.rfind("fogs/", 0) == 0 && !def.isBlendLight)
     {
         def.isFogLight = true;
     }
@@ -560,6 +561,7 @@ void ParseStageBlock(TokenCursor &cur, D3MaterialDef &def)
                     def.isSky = true;
                 }
             }
+            cur.SkipLine(tok.line);
         }
         else if (key == "alphatest")
         {
@@ -791,6 +793,18 @@ void ParseMaterialBody(TokenCursor &cur, D3MaterialDef &def)
         else if (key == "portalsky")
         {
             def.isSky = true;
+        }
+        else if (key == "sort")
+        {
+            if (!cur.AtEnd() && cur.Peek().line == tok.line)
+            {
+                const std::string sortArg = ToLowerAscii(cur.Consume().text);
+                if (sortArg == "portalsky")
+                {
+                    def.isSky = true;
+                }
+            }
+            cur.SkipLine(tok.line);
         }
         else if (key == "water")
         {
@@ -1158,7 +1172,7 @@ bool IsDoom3ToolNoDrawMaterialName(const std::string &normName)
     {
         return true;
     }
-    if (lower.rfind("textures/editor/", 0) == 0 ||
+    if ((lower.rfind("textures/editor/", 0) == 0 && lower != "textures/editor/portal_sky") ||
         lower.rfind("textures/gui/remap", 0) == 0 ||
         lower.rfind("guisurfs/guiremap", 0) == 0)
     {
@@ -1190,6 +1204,10 @@ bool D3MaterialDef::HasZeroRenderStages() const
 
 bool D3MaterialDef::IsHelperNoDraw() const
 {
+    if (isSky)
+    {
+        return false;
+    }
     return noDraw || HasZeroRenderStages() || IsDoom3ToolNoDrawMaterialName(name);
 }
 

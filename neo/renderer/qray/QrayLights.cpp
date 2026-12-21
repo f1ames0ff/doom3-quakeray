@@ -6,6 +6,8 @@
 #include "renderer/RenderWorld_local.h"
 #include "renderer/tr_local.h"
 #include "renderer/qray/D3DynamicWinding.h"
+#include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3Proc.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayScene.h"
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +32,11 @@ namespace
 {
 
 uint32_t g_lastUploadedLights = 0;
+uint32_t g_lastUploadedFogVolumes = 0;
+bool g_hasUploadedFogVolumes = false;
+bool g_hasUploadedParallelSun = false;
+float g_uploadedParallelToSun[3] = { 0.0f, 0.0f, 1.0f };
+float g_uploadedParallelRgb[3] = { 0.0f, 0.0f, 0.0f };
 D3FpvShadowIgnoreCandidate g_fpvShadowIgnore{};
 std::unordered_map<const idMaterial *, float> g_lightTransmittanceCache;
 
@@ -155,6 +163,119 @@ bool Normalize3(float v[3])
     return true;
 }
 
+void EvaluateDoom3FogParams(const idMaterial *shader, const float *regs,
+                            const renderLight_t &parms, float outRgb[3], float &outFogDistUnits,
+                            uint32_t &outSoftface)
+{
+    outRgb[0] = outRgb[1] = outRgb[2] = 1.0f;
+    outFogDistUnits = DEFAULT_FOG_DISTANCE;
+    outSoftface = 0u;
+    if (shader && shader->GetNumStages() > 0)
+    {
+        const shaderStage_t *st = shader->GetStage(0);
+        if (st)
+        {
+            if (regs)
+            {
+                const float sr = regs[st->color.registers[0]];
+                const float sg = regs[st->color.registers[1]];
+                const float sb = regs[st->color.registers[2]];
+                const float sa = regs[st->color.registers[3]];
+                if (std::isfinite(sr) && std::isfinite(sg) && std::isfinite(sb))
+                {
+                    outRgb[0] = std::max(0.0f, sr);
+                    outRgb[1] = std::max(0.0f, sg);
+                    outRgb[2] = std::max(0.0f, sb);
+                }
+                if (std::isfinite(sa) && sa > 1.0f)
+                {
+                    outFogDistUnits = sa;
+                }
+            }
+            else
+            {
+                outRgb[0] = std::max(0.0f, parms.shaderParms[SHADERPARM_RED]);
+                outRgb[1] = std::max(0.0f, parms.shaderParms[SHADERPARM_GREEN]);
+                outRgb[2] = std::max(0.0f, parms.shaderParms[SHADERPARM_BLUE]);
+                const float sa = parms.shaderParms[SHADERPARM_TIMESCALE];
+                if (std::isfinite(sa) && sa > 1.0f)
+                {
+                    outFogDistUnits = sa;
+                }
+            }
+        }
+    }
+    for (int c = 0; c < 3; ++c)
+    {
+        outRgb[c] = std::clamp(std::isfinite(outRgb[c]) ? outRgb[c] : 0.0f, 0.0f, 1.0f);
+    }
+    const std::string normName =
+        NormalizeD3MaterialName(shader ? shader->GetName() : "");
+    if (normName.find("pitfog") != std::string::npos)
+    {
+        outSoftface = 6u;
+    }
+}
+
+bool ComputeDoom3FogBounds(const idRenderLightLocal *lightDef, float outMins[3], float outMaxs[3])
+{
+    if (!lightDef)
+    {
+        return false;
+    }
+    if (lightDef->frustumTris)
+    {
+        const idBounds &b = lightDef->frustumTris->bounds;
+        bool ok = true;
+        for (int a = 0; a < 3; ++a)
+        {
+            if (!std::isfinite(b[0][a]) || !std::isfinite(b[1][a]) || b[0][a] > b[1][a] ||
+                std::fabs(b[0][a]) > 1e15f || std::fabs(b[1][a]) > 1e15f)
+            {
+                ok = false;
+                break;
+            }
+        }
+        if (ok)
+        {
+            for (int a = 0; a < 3; ++a)
+            {
+                outMins[a] = b[0][a];
+                outMaxs[a] = b[1][a];
+            }
+            return true;
+        }
+    }
+    const renderLight_t &parms = lightDef->parms;
+    const float rx = std::fabs(parms.lightRadius.x);
+    const float ry = std::fabs(parms.lightRadius.y);
+    const float rz = std::fabs(parms.lightRadius.z);
+    const idVec3 center = parms.origin + parms.axis * parms.lightCenter;
+    for (int a = 0; a < 3; ++a)
+    {
+        outMins[a] = 1e30f;
+        outMaxs[a] = -1e30f;
+    }
+    for (int sx = -1; sx <= 1; sx += 2)
+    {
+        for (int sy = -1; sy <= 1; sy += 2)
+        {
+            for (int sz = -1; sz <= 1; sz += 2)
+            {
+                const idVec3 local(static_cast<float>(sx) * rx, static_cast<float>(sy) * ry,
+                                   static_cast<float>(sz) * rz);
+                const idVec3 wp = center + parms.axis * local;
+                for (int a = 0; a < 3; ++a)
+                {
+                    outMins[a] = std::min(outMins[a], wp[a]);
+                    outMaxs[a] = std::max(outMaxs[a], wp[a]);
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool LightTouchesConnectedArea(const viewDef_t *vd, const idRenderLightLocal *ld)
 {
     if (!vd || !vd->connectedAreas || !vd->renderWorld || vd->areaNum < 0 || !ld ||
@@ -184,6 +305,7 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
 {
     g_lastUploadedLights = 0;
     g_fpvShadowIgnore = {};
+    g_hasUploadedParallelSun = false;
     QrInstance inst = QrayBackend_GetInstance();
     if (!inst || !vd || !vd->renderWorld)
     {
@@ -191,21 +313,20 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
     }
 
     const float lightScale = std::max(0.0f, r_qrayLightScale.GetFloat());
-    if (lightScale <= 0.0f)
-    {
-        qrSetLightGridReachOverrides(inst, nullptr, nullptr, 0);
-        return;
-    }
 
     static std::unordered_map<const idRenderLightLocal *, const viewLight_t *> visibleLightMap;
     static std::vector<const idRenderLightLocal *> collectedLights;
     static std::vector<uint64_t> reachIds;
     static std::vector<float> reachMeters;
+    static std::vector<D3FogLightInput> fogInputs;
+    static std::vector<QrFogVolume> fogVolumes;
 
     visibleLightMap.clear();
     collectedLights.clear();
     reachIds.clear();
     reachMeters.clear();
+    fogInputs.clear();
+    fogVolumes.clear();
 
     // 1. Build a lookup of pre-evaluated viewLights for visible shaderRegisters reuse.
     for (const viewLight_t *vLight = vd->viewLights; vLight; vLight = vLight->next)
@@ -242,6 +363,7 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
     const bool suppressStaticMapLights =
         (mapLightMode == 0) || (mapLightMode < 0 && QrayScene_HasAuthoredStandardLights());
     const bool suppressParallelForAuthoredSky = QrayScene_HasActiveSun();
+    const bool skipFogLights = (r_skipFogLights.GetBool());
 
     bool hasParallel = false;
     float bestParallelScore = -1.0f;
@@ -255,8 +377,7 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         const viewLight_t *vLight = (visIt != visibleLightMap.end()) ? visIt->second : nullptr;
 
         const idMaterial *lightShader = vLight ? vLight->lightShader : lightDef->lightShader;
-        if (!lightShader || lightShader->IsFogLight() || lightShader->IsBlendLight() ||
-            lightShader->Spectrum() != 0)
+        if (!lightShader)
         {
             continue;
         }
@@ -266,6 +387,48 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         if (viewId != 0 &&
             ((parms.suppressLightInViewID != 0 && parms.suppressLightInViewID == viewId) ||
              (parms.allowLightInViewID != 0 && parms.allowLightInViewID != viewId)))
+        {
+            continue;
+        }
+
+        if (lightShader->IsFogLight())
+        {
+            if (!skipFogLights && lightShader->Spectrum() == 0)
+            {
+                const float *fogRegs = vLight ? vLight->shaderRegisters : lightShader->ConstantRegisters();
+                if (!fogRegs)
+                {
+                    const int numRegs = lightShader->GetNumRegisters();
+                    if (numRegs > 0)
+                    {
+                        float *evalRegs = stackRegs;
+                        if (numRegs > static_cast<int>(sizeof(stackRegs) / sizeof(stackRegs[0])))
+                        {
+                            heapRegs.resize(static_cast<size_t>(numRegs));
+                            evalRegs = heapRegs.data();
+                        }
+                        lightShader->EvaluateRegisters(evalRegs, parms.shaderParms, vd,
+                                                       parms.referenceSound);
+                        fogRegs = evalRegs;
+                    }
+                }
+                D3FogLightInput input{};
+                EvaluateDoom3FogParams(lightShader, fogRegs, parms, input.colorRgb,
+                                       input.fogDistanceUnits, input.softface);
+                if (ComputeDoom3FogBounds(lightDef, input.minsUnits, input.maxsUnits))
+                {
+                    input.sortKey = (lightDef->index >= 0)
+                        ? static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index))
+                        : (0x8000000000000000ull |
+                           (reinterpret_cast<uintptr_t>(lightDef) & 0x00FFFFFFFFFFFFFFull));
+                    input.valid = true;
+                    fogInputs.push_back(input);
+                }
+            }
+            continue;
+        }
+
+        if (lightScale <= 0.0f || lightShader->IsBlendLight() || lightShader->Spectrum() != 0)
         {
             continue;
         }
@@ -447,11 +610,47 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         }
     }
 
+    // Upload local metric fog volumes derived from active Doom 3 fogLight entities
+    // (<= QR_MAX_FOG_VOLUMES nearest to the viewer; cleared when skipped or absent).
+    {
+        const float viewerUnits[3] = {
+            vd->renderView.vieworg.x,
+            vd->renderView.vieworg.y,
+            vd->renderView.vieworg.z,
+        };
+        SelectTopD3FogVolumes(fogInputs, viewerUnits, fogVolumes, QR_MAX_FOG_VOLUMES);
+        const uint32_t fogCount = static_cast<uint32_t>(fogVolumes.size());
+        if (fogCount > 0u || g_hasUploadedFogVolumes)
+        {
+            const QrResult fogRes = (fogCount > 0u)
+                ? qrSetFogVolumes(inst, fogCount, fogVolumes.data())
+                : qrSetFogVolumes(inst, 0u, nullptr);
+            if (fogRes == QR_SUCCESS)
+            {
+                g_lastUploadedFogVolumes = fogCount;
+                g_hasUploadedFogVolumes = (fogCount > 0u);
+            }
+        }
+    }
+
+    if (lightScale <= 0.0f)
+    {
+        qrSetLightGridReachOverrides(inst, nullptr, nullptr, 0);
+        return;
+    }
+
     if (hasParallel)
     {
         if (qrUploadDirectionalLight(inst, &bestParallelInfo) == QR_SUCCESS)
         {
             ++g_lastUploadedLights;
+            g_hasUploadedParallelSun = true;
+            g_uploadedParallelToSun[0] = -bestParallelInfo.direction.data[0];
+            g_uploadedParallelToSun[1] = -bestParallelInfo.direction.data[1];
+            g_uploadedParallelToSun[2] = -bestParallelInfo.direction.data[2];
+            g_uploadedParallelRgb[0] = bestParallelInfo.color.data[0];
+            g_uploadedParallelRgb[1] = bestParallelInfo.color.data[1];
+            g_uploadedParallelRgb[2] = bestParallelInfo.color.data[2];
         }
     }
 
@@ -460,9 +659,49 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
                                  static_cast<uint32_t>(reachIds.size()));
 }
 
+void QrayLights_Reset(void)
+{
+    g_lastUploadedLights = 0;
+    g_lastUploadedFogVolumes = 0;
+    g_hasUploadedFogVolumes = false;
+    g_hasUploadedParallelSun = false;
+    g_uploadedParallelToSun[0] = 0.0f;
+    g_uploadedParallelToSun[1] = 0.0f;
+    g_uploadedParallelToSun[2] = 1.0f;
+    g_uploadedParallelRgb[0] = g_uploadedParallelRgb[1] = g_uploadedParallelRgb[2] = 0.0f;
+    g_fpvShadowIgnore = {};
+}
+
 uint32_t QrayLights_GetLastUploadedLights(void)
 {
     return g_lastUploadedLights;
+}
+
+uint32_t QrayLights_GetLastUploadedFogVolumes(void)
+{
+    return g_lastUploadedFogVolumes;
+}
+
+bool QrayLights_GetUploadedParallelSun(float outToSun[3], float outRgb[3])
+{
+    if (!g_hasUploadedParallelSun)
+    {
+        return false;
+    }
+    if (outToSun)
+    {
+        std::memcpy(outToSun, g_uploadedParallelToSun, sizeof(g_uploadedParallelToSun));
+    }
+    if (outRgb)
+    {
+        std::memcpy(outRgb, g_uploadedParallelRgb, sizeof(g_uploadedParallelRgb));
+    }
+    return true;
+}
+
+bool QrayLights_HasUploadedParallelSun(void)
+{
+    return g_hasUploadedParallelSun;
 }
 
 bool QrayLights_GetIgnoreFpvShadowLightId(uint64_t *outLightUniqueId)

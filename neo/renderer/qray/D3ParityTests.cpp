@@ -12,6 +12,8 @@
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
 #include "EditorSettings.h"
+#include "EditorSpatial.h"
+#include "QrayBackend.h"
 #include "Scene.h"
 
 #include <qray/audio_acoustics.h>
@@ -6075,6 +6077,847 @@ void RunSingleSlotWorkerTests()
            "worker Stop()/Start()/Stop() restart cycle completes cleanly");
 }
 
+void ComputeExpectedQuakeRaySkyDir(int slot, uint32_t size, uint32_t x, uint32_t y, float outDir[3])
+{
+    static constexpr int kAxisForSlot[6] = { 0, 2, 1, 3, 4, 5 };
+    static constexpr int kStToVec[6][3] = {
+        { 3, -1, 2 },  { -3, 1, 2 },  { 1, 3, 2 },
+        { -1, -3, 2 }, { -2, -1, 3 }, { 2, -1, -3 },
+    };
+    const int axis = kAxisForSlot[slot];
+    const float n = static_cast<float>(size);
+    const float s = (2.0f * (static_cast<float>(x) + 0.5f) / n) - 1.0f;
+    const float t = 1.0f - (2.0f * (static_cast<float>(y) + 0.5f) / n);
+    const float b[3] = { s, t, 1.0f };
+    for (int j = 0; j < 3; ++j)
+    {
+        const int k = kStToVec[axis][j];
+        const int axisIdx = std::clamp((k < 0 ? -k : k) - 1, 0, 2);
+        outDir[j] = (k < 0) ? -b[axisIdx] : b[axisIdx];
+    }
+    const float len = std::sqrt(outDir[0] * outDir[0] + outDir[1] * outDir[1] + outDir[2] * outDir[2]);
+    outDir[0] /= len;
+    outDir[1] /= len;
+    outDir[2] /= len;
+}
+
+void ComputeExpectedVulkanCubeDir(int vkFace, uint32_t size, uint32_t x, uint32_t y, float outDir[3])
+{
+    const float n = static_cast<float>(size);
+    const float s = (2.0f * (static_cast<float>(x) + 0.5f) / n) - 1.0f;
+    const float t = (2.0f * (static_cast<float>(y) + 0.5f) / n) - 1.0f;
+    float dir[3] = { 0.0f, 0.0f, 0.0f };
+    switch (vkFace)
+    {
+    case 0: dir[0] = 1.0f;  dir[1] = -t;    dir[2] = -s;    break; // +X
+    case 1: dir[0] = -1.0f; dir[1] = -t;    dir[2] = s;     break; // -X
+    case 2: dir[0] = s;     dir[1] = 1.0f;  dir[2] = t;     break; // +Y
+    case 3: dir[0] = s;     dir[1] = -1.0f; dir[2] = -t;    break; // -Y
+    case 4: dir[0] = s;     dir[1] = -t;    dir[2] = 1.0f;  break; // +Z
+    case 5: dir[0] = -s;    dir[1] = -t;    dir[2] = -1.0f; break; // -Z
+    default: break;
+    }
+    const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    outDir[0] = dir[0] / len;
+    outDir[1] = dir[1] / len;
+    outDir[2] = dir[2] / len;
+}
+
+void RunSkyAtmosphereAndFogAuditTests()
+{
+    std::cout << "\n=== Sky, Atmosphere, God Rays & Fog Audit Tests (SKY-01..SKY-08) ===\n";
+
+    // --- SKY-01: Material classification (portalSky / nodraw sky / fogLight vs blendLight) ---
+    {
+        D3MaterialLibrary synMat;
+        const std::string mtrText = R"(
+textures/smf/portal_sky
+{
+    forceOpaque
+    noShadows
+    {
+        map _currentRender
+        clamp
+        screen
+    }
+}
+textures/skies/test_sort_portal
+{
+    sort portalSky
+    noShadows
+    {
+        map _currentRender
+        screen
+    }
+}
+textures/skies/test_nodraw_sky
+{
+    nodraw
+    portalSky
+    noShadows
+}
+textures/editor/portal_sky
+{
+    forceOpaque
+    noShadows
+    {
+        map _currentRender
+        screen
+    }
+}
+fogs/basicFog
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/pitFog_to_black
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/pitFog
+{
+    blendLight
+    noShadows
+    {
+        blend blend
+        map shapes/alphaSquare.tga
+        colored
+    }
+}
+fogs/glare
+{
+    blendLight
+    noShadows
+    {
+        blend add
+        map lights/squarelight1
+        colored
+    }
+}
+textures/skies/test_wobble
+{
+    noFragment
+    noShadows
+    forceOpaque
+    {
+        blend add
+        cameraCubeMap env/cloudy
+        texgen skybox
+        texgen wobblesky 0.75 0.25 0.1
+    }
+}
+)";
+        Expect(synMat.ParseMtrBuffer(mtrText.data(), mtrText.size()),
+               "SKY-01 parse synthetic sky/portalSky/fog materials");
+        const D3MaterialDef *psky = synMat.Find("textures/smf/portal_sky");
+        const D3MaterialDef *sortPsky = synMat.Find("textures/skies/test_sort_portal");
+        const D3MaterialDef *nodrawSky = synMat.Find("textures/skies/test_nodraw_sky");
+        const D3MaterialDef *edPsky = synMat.Find("textures/editor/portal_sky");
+        const D3MaterialDef *basicFog = synMat.Find("fogs/basicFog");
+        const D3MaterialDef *pitToBlack = synMat.Find("fogs/pitFog_to_black");
+        const D3MaterialDef *pitBlend = synMat.Find("fogs/pitFog");
+        const D3MaterialDef *glareBlend = synMat.Find("fogs/glare");
+        const D3MaterialDef *wobbleSky = synMat.Find("textures/skies/test_wobble");
+
+        Expect(psky && psky->isSky && !psky->IsHelperNoDraw(),
+               "SKY-01 textures/smf/portal_sky classified isSky && !IsHelperNoDraw");
+        Expect(sortPsky && sortPsky->isSky && !sortPsky->IsHelperNoDraw(),
+               "SKY-01 sort portalSky directive parsed as isSky && !IsHelperNoDraw");
+        Expect(nodrawSky && nodrawSky->isSky && !nodrawSky->IsHelperNoDraw(),
+               "SKY-01 SURF_NODRAW|SURF_SKY (nodraw + portalSky) stays drawable sky, not tool noDraw");
+        Expect(edPsky && edPsky->isSky && !edPsky->IsHelperNoDraw(),
+               "SKY-01 textures/editor/portal_sky is not filtered as tool noDraw");
+        Expect(basicFog && basicFog->isFogLight && !basicFog->isBlendLight,
+               "SKY-07 fogs/basicFog classified isFogLight && !isBlendLight");
+        Expect(pitToBlack && pitToBlack->isFogLight && !pitToBlack->isBlendLight,
+               "SKY-07 fogs/pitFog_to_black classified isFogLight && !isBlendLight");
+        Expect(pitBlend && pitBlend->isBlendLight && !pitBlend->isFogLight,
+               "SKY-07 fogs/pitFog blendLight NOT misclassified as fogLight");
+        Expect(glareBlend && glareBlend->isBlendLight && !glareBlend->isFogLight,
+               "SKY-07 fogs/glare blendLight NOT misclassified as fogLight");
+        Expect(wobbleSky && wobbleSky->isSky && wobbleSky->skyCubeMap == "env/cloudy",
+               "SKY-01 texgen skybox+wobblesky parsed with skyCubeMap even after wobblesky params");
+    }
+
+    // --- SKY-01: d3xp portalSky primary-view selection ---
+    {
+        // Sequence: [0:RC_NOP, 1:portalView(DRAW_VIEW), 2:RC_COPY_RENDER, 3:playerView(DRAW_VIEW),
+        //            4:hud2D(DRAW_VIEW, not primary3D), 5:RC_SWAP_BUFFERS]
+        const uint32_t ids[] = { 0u, 1u, 3u, 1u, 1u, 4u };
+        const uint8_t elig[] = { 0u, 1u, 0u, 1u, 0u, 0u };
+        const int picked = QrayBackend_SelectPrimaryWorldViewIndex(ids, elig, 6);
+        Expect(picked == 3,
+               "SKY-01 d3xp portalSky sequence selects last primary 3D RC_DRAW_VIEW (skips portalView & 2D HUD)");
+
+        const uint32_t onlyHud[] = { 1u, 4u };
+        const uint8_t noElig[] = { 0u, 0u };
+        Expect(QrayBackend_SelectPrimaryWorldViewIndex(onlyHud, noElig, 2) == -1,
+               "SKY-01 sequence with no eligible primary 3D view returns -1");
+    }
+
+    // --- SKY-01: baked static sky surface marks cluster skyVis ---
+    {
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() / "qray_sky_fog_audit_tmp";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+
+        const std::vector<uint8_t> whiteTga = BuildSyntheticSolidTga2x2(200u, 200u, 200u);
+        WriteFileBytes(tmpDir / "textures/test/white.tga", whiteTga.data(), whiteTga.size());
+        const std::string mtrText = R"(
+textures/test/floor
+{
+    diffusemap textures/test/white.tga
+}
+textures/skies/test_sky
+{
+    noFragment
+    noShadows
+    forceOpaque
+    {
+        blend add
+        cameraCubeMap env/cloudy
+        texgen skybox
+    }
+}
+fogs/basicFog
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/pitFog_to_black
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/glare
+{
+    blendLight
+    noShadows
+    {
+        blend add
+        map lights/squarelight1
+        colored
+    }
+}
+)";
+        WriteFileBytes(tmpDir / "materials/audit.mtr", mtrText.data(), mtrText.size());
+
+        const std::string procText = R"(mapProcFile003
+
+model { "_area0" 1
+  { "textures/test/floor" 3 3
+    ( 0 0 0 0 0 0 0 1 ) ( 0 64 0 0 1 0 0 1 ) ( 64 0 0 1 0 0 0 1 )
+    0 1 2
+  }
+}
+
+model { "sky_baked_sub" 1
+  { "textures/skies/test_sky" 3 3
+    ( 0 0 128 0 0 0 0 1 ) ( 0 64 128 0 1 0 0 1 ) ( 64 0 128 1 0 0 0 1 )
+    0 1 2
+  }
+}
+
+interAreaPortals { 1 0 }
+nodes { 1
+  ( 0 0 1 0 ) -1 0
+}
+)";
+        const std::string mapText = R"(
+{
+"classname" "worldspawn"
+}
+{
+"classname" "info_player_start"
+"origin" "16 16 0"
+}
+{
+"classname" "func_static"
+"name" "baked_sky_fs"
+"model" "sky_baked_sub"
+"origin" "32 32 128"
+}
+{
+"classname" "light"
+"name" "fog_basic"
+"origin" "0 0 0"
+"light_radius" "400 200 80"
+"_color" "0.5 0.25 0.1"
+"texture" "fogs/basicFog"
+}
+{
+"classname" "light"
+"name" "fog_pit_black"
+"origin" "800 0 0"
+"light_radius" "200 200 100"
+"shaderParm3" "6000"
+"_color" "0 0 0"
+"texture" "fogs/pitFog_to_black"
+}
+{
+"classname" "light"
+"name" "fog_glare"
+"origin" "1200 0 0"
+"light_radius" "200 200 100"
+"_color" "0.8 0.8 0.8"
+"texture" "fogs/glare"
+}
+{
+"classname" "light"
+"name" "fog_off"
+"origin" "1600 0 0"
+"start_off" "1"
+"light_radius" "200 200 100"
+"_color" "0.8 0.8 0.8"
+"texture" "fogs/basicFog"
+}
+)";
+        WriteFileBytes(tmpDir / "maps/test_sky_fog.proc", procText.data(), procText.size());
+        WriteFileBytes(tmpDir / "maps/test_sky_fog.map", mapText.data(), mapText.size());
+
+        EditorAssetSource synAssets;
+        synAssets.AddDirectory(tmpDir.string());
+        std::vector<uint8_t> procBytes(procText.begin(), procText.end());
+
+        EditorScene scene;
+        std::string err;
+        EditorSceneLoadOptions loadOpts;
+        loadOpts.assets = &synAssets;
+        loadOpts.includeInlineSubmodels = false;
+        loadOpts.parseBspLights = false;
+        Expect(LoadD3ProcSceneMemory(procBytes, "maps/test_sky_fog.proc", scene, err, loadOpts),
+               "SKY-01/SKY-07 load synthetic map with sky submodel and fog lights");
+        bool hasSkySurface = false;
+        for (const EditorSurface &surf : scene.surfaces)
+        {
+            if (surf.textureName == "textures/skies/test_sky" && surf.kind == EditorSurfaceKind::Sky)
+            {
+                hasSkySurface = true;
+            }
+        }
+        bool anySkyVis = false;
+        for (uint8_t vis : scene.worldClusters.skyVis)
+        {
+            if (vis != 0u)
+            {
+                anySkyVis = true;
+                break;
+            }
+        }
+        Expect(hasSkySurface && anySkyVis,
+               "SKY-01 baked sky submodel is EditorSurfaceKind::Sky and sets worldClusters.skyVis");
+
+        // SKY-07: Extract fog volumes from synthetic map
+        std::vector<QrFogVolume> synFogVols;
+        const float viewerUnits[3] = { 0.0f, 0.0f, 0.0f };
+        Expect(ExtractD3ProcFogVolumesMemory(procBytes, "maps/test_sky_fog.proc", loadOpts,
+                                             viewerUnits, synFogVols) &&
+                   synFogVols.size() == 2u,
+               "SKY-07 synthetic ExtractD3ProcFogVolumesMemory keeps basicFog + pitFog_to_black, filters glare + start_off");
+
+        // SKY-05: ComputeD3SkyboxBrightPoint on synthetic cubemap
+        {
+            EditorScene brightScene;
+            brightScene.generatedSkyboxSize = 4u;
+            for (int slot = 0; slot < 6; ++slot)
+            {
+                brightScene.generatedSkyboxFaces[slot].assign(4u * 4u * 4u, 0u);
+                for (size_t i = 0; i < 16u; ++i)
+                {
+                    uint8_t *px = &brightScene.generatedSkyboxFaces[slot][i * 4u];
+                    px[0] = 20u; px[1] = 20u; px[2] = 20u; px[3] = 255u;
+                }
+            }
+            // Put bright white pixel on +Z top face (slot 4) at (x=1, y=1).
+            uint8_t *topPx = &brightScene.generatedSkyboxFaces[4][(1u * 4u + 1u) * 4u];
+            topPx[0] = 255u; topPx[1] = 255u; topPx[2] = 255u;
+            float bpDir[3] = {};
+            float bpRgb[3] = {};
+            const bool okBright = ComputeD3SkyboxBrightPoint(brightScene, 0.75f, bpDir, bpRgb);
+            Expect(okBright && bpDir[2] > 0.5f && bpRgb[0] > 0.9f && bpRgb[1] > 0.9f,
+                   "SKY-05 ComputeD3SkyboxBrightPoint finds bright upper-hemisphere sky texel");
+            float darkDir[3] = {};
+            float darkRgb[3] = {};
+            Expect(!ComputeD3SkyboxBrightPoint(brightScene, 1.1f, darkDir, darkRgb),
+                   "SKY-05 ComputeD3SkyboxBrightPoint threshold clamped to 1.0 returns false when no texel > 1.0");
+        }
+    }
+
+    // --- SKY-02: Native Vulkan cubemap face orientation equivalence ---
+    {
+        EditorScene cubeScene;
+        const uint32_t size = 4u;
+        cubeScene.generatedSkyboxSize = size;
+        for (int slot = 0; slot < 6; ++slot)
+        {
+            cubeScene.generatedSkyboxFaces[slot].resize(size * size * 4u);
+            for (uint32_t sy = 0; sy < size; ++sy)
+            {
+                for (uint32_t sx = 0; sx < size; ++sx)
+                {
+                    const size_t ofs = (sy * size + sx) * 4u;
+                    const uint8_t code = static_cast<uint8_t>(slot * 16 + sx * 4 + sy + 1);
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 0u] = code;
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 1u] = static_cast<uint8_t>(sx * 40u + 10u);
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 2u] = static_cast<uint8_t>(sy * 40u + 10u);
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 3u] = 0u;
+                }
+            }
+        }
+        std::array<std::vector<uint8_t>, 6> vkFaces;
+        uint32_t sideSize = 0u;
+        Expect(BuildD3VulkanCubemapFaces(cubeScene, vkFaces, sideSize) && sideSize == size,
+               "SKY-02 BuildD3VulkanCubemapFaces produces 6 faces with source side size");
+        bool allMatch = true;
+        bool alphaOpaque = true;
+        for (int vkFace = 0; vkFace < 6; ++vkFace)
+        {
+            for (uint32_t y = 0; y < size; ++y)
+            {
+                for (uint32_t x = 0; x < size; ++x)
+                {
+                    const size_t ofs = (y * size + x) * 4u;
+                    const uint8_t code = vkFaces[vkFace][ofs + 0u];
+                    if (vkFaces[vkFace][ofs + 3u] != 255u)
+                    {
+                        alphaOpaque = false;
+                    }
+                    const int val = static_cast<int>(code) - 1;
+                    if (val < 0)
+                    {
+                        allMatch = false;
+                        continue;
+                    }
+                    const int slot = val / 16;
+                    const int sx = (val % 16) / 4;
+                    const int sy = val % 4;
+                    float dirVk[3] = {};
+                    float dirSky[3] = {};
+                    ComputeExpectedVulkanCubeDir(vkFace, size, x, y, dirVk);
+                    ComputeExpectedQuakeRaySkyDir(slot, size, static_cast<uint32_t>(sx),
+                                                  static_cast<uint32_t>(sy), dirSky);
+                    const float dot = dirVk[0] * dirSky[0] + dirVk[1] * dirSky[1] + dirVk[2] * dirSky[2];
+                    if (dot < 0.9999f)
+                    {
+                        allMatch = false;
+                    }
+                }
+            }
+        }
+        Expect(allMatch && alphaOpaque,
+               "SKY-02 BuildD3VulkanCubemapFaces matches ComputeSkyBoxVertex directions on all 6 faces & pixels");
+
+        // Zero/missing faces fail cleanly
+        EditorScene emptyScene;
+        std::array<std::vector<uint8_t>, 6> emptyFaces;
+        uint32_t emptySide = 0u;
+        Expect(!BuildD3VulkanCubemapFaces(emptyScene, emptyFaces, emptySide),
+               "SKY-02 BuildD3VulkanCubemapFaces returns false when no skybox is loaded");
+    }
+
+    // --- SKY-03 & SKY-04: Procedural Phase 1/2 & registry bounds ---
+    {
+        EditorRenderSettings s{};
+        s.skyType = QR_SKY_TYPE_PROCEDURAL;
+        s.skyBrightness = 1.0f;
+        s.godRays = true;
+        s.godRaysQuality = 4;
+        s.clouds = true;
+        s.cloudsCoverage = 0.4f;
+        s.cloudsDensity = 2.5f;
+        s.cloudsSpeed = 0.3f;
+        s.cloudsHeight = 140000.0f;
+        s.cloudsThickness = 90000.0f;
+        s.cloudsAlpha = 0.8f;
+        s.cloudsQuality = 3;
+        s.cloudsScale = 1.2f;
+        s.cloudsDetail = 0.5f;
+        s.cloudsType = 0.6f;
+        s.cloudsSilverLining = 1.4f;
+        s.cloudsSoftness = 0.4f;
+        s.cirrusEnabled = true;
+        s.cirrusCoverage = 0.35f;
+        s.cirrusHeight = 8000.0f;
+        s.cosmicPreset = 2;
+        s.planetEnabled = true;
+        s.planetType = 0; // rocky
+        s.planetRings = true;
+        s.planetSize = 1.2f;
+        s.atmosphereDensity = 1.0f;
+        s.atmosphereMie = 0.6f;
+        s.atmosphereOzone = 1.2f;
+        s.starsEnabled = true;
+        s.starDensity = 1.5f;
+        s.starIntensity = 2.0f;
+        s.timeOfDayEnable = true;
+        s.timeOfDay = 15.0f;
+
+        const float sunDir[3] = { 0.2f, 0.3f, 0.9f };
+        const float moonDir[3] = { -0.2f, -0.3f, -0.9f };
+        const float viewer[3] = { 40.0f, 80.0f, 120.0f };
+        EditorFrameParams fp{};
+        BuildEditorFrameParams(s, sunDir, moonDir, 0.5f, 10.0f, viewer, nullptr, fp);
+
+        Expect(fp.sky.skyType == QR_SKY_TYPE_PROCEDURAL &&
+                   fp.sky.proceduralAtmosphereConfigured != 0 &&
+                   fp.sky.proceduralCloudsShapeConfigured != 0 &&
+                   fp.sky.proceduralSunEnabled != 0,
+               "SKY-03/04 BuildEditorFrameParams enables proceduralAtmosphere, proceduralSun and clouds shape");
+        Expect(fp.sky.godRaysQuality == 4u,
+               "SKY-05 BuildEditorFrameParams forwards godRaysQuality=4 (not clamped to 2)");
+        const float *cloud = &fp.sky.skyCubemapRotationTransform.matrix[0][0];
+        Expect(std::fabs(cloud[3] - 0.4f) < 1e-4f && std::fabs(cloud[4] - 2.5f) < 1e-4f &&
+                   std::fabs(cloud[6] - 1.0f) < 1e-4f && std::fabs(cloud[7] - 140000.0f) < 1e-2f &&
+                   std::fabs(cloud[8] - 90000.0f) < 1e-2f,
+               "SKY-02 cloud block packed in skyCubemapRotationTransform (color/cov/dens/speed/en/h/thk)");
+        Expect(std::fabs(EditorMetersLength(cloud[7]) - 3500.0f) < 1e-2f &&
+                   std::fabs(EditorMetersLength(cloud[8]) - 2250.0f) < 1e-2f &&
+                   std::fabs(EditorMetersLength(viewer[2]) - 3.0f) < 1e-4f,
+               "SKY-02 cloud height/thickness (140000/90000 u) and viewerPos convert to 3500/2250 m & 3 m");
+        QrFloat3D viewerMeters = fp.sky.skyViewerPosition;
+        EditorMetersPoint(viewerMeters);
+        Expect(std::fabs(viewerMeters.data[0] - 1.0f) < 1e-4f &&
+                   std::fabs(viewerMeters.data[1] - 2.0f) < 1e-4f &&
+                   std::fabs(viewerMeters.data[2] - 3.0f) < 1e-4f,
+               "SKY-02 EditorMetersPoint converts skyViewerPosition QUnits to meters");
+
+        const QrSkyPlanet &p0 = fp.sky.proceduralPlanets[0];
+        const float dirLen = std::sqrt(p0.direction.data[0] * p0.direction.data[0] +
+                                       p0.direction.data[1] * p0.direction.data[1] +
+                                       p0.direction.data[2] * p0.direction.data[2]);
+        const float ringLen = std::sqrt(p0.ringNormal.data[0] * p0.ringNormal.data[0] +
+                                        p0.ringNormal.data[1] * p0.ringNormal.data[1] +
+                                        p0.ringNormal.data[2] * p0.ringNormal.data[2]);
+        Expect(p0.enabled != 0 && std::fabs(dirLen - 1.0f) < 1e-3f &&
+                   std::fabs(ringLen - 1.0f) < 1e-3f && p0.angularRadius > 0.0f &&
+                   p0.angularRadius <= 0.5f && p0.ringsEnabled != 0 &&
+                   p0.ringInnerRadius < p0.ringOuterRadius &&
+                   p0.surfaceType == QR_SKY_PLANET_SURFACE_ROCKY,
+               "SKY-04 planet unit direction/ringNormal, clamped angularRadius, rings and rocky surfaceType=0");
+
+        // Registry bounds & labels
+        const QrayParamDesc *dCq = FindQrayParamByName("qray_sky_clouds_quality");
+        const QrayParamDesc *dCd = FindQrayParamByName("qray_sky_clouds_density");
+        const QrayParamDesc *dCs = FindQrayParamByName("qray_sky_clouds_scale");
+        const QrayParamDesc *dCdet = FindQrayParamByName("qray_sky_clouds_detail");
+        const QrayParamDesc *dCtype = FindQrayParamByName("qray_sky_clouds_type");
+        const QrayParamDesc *dCsl = FindQrayParamByName("qray_sky_clouds_silver_lining");
+        const QrayParamDesc *dCsoft = FindQrayParamByName("qray_sky_clouds_softness");
+        const QrayParamDesc *dPt = FindQrayParamByName("qray_sky_planet_type");
+        const QrayParamDesc *dGq = FindQrayParamByName("qray_sky_godrays_quality");
+        Expect(dCq && dCq->maxVal == 3.0f && dCd && dCd->maxVal == 10.0f &&
+                   dCs && dCs->minVal == 0.25f && dCs->maxVal == 4.0f &&
+                   dCdet && dCdet->minVal == 0.0f && dCdet->maxVal == 1.0f &&
+                   dCtype && dCtype->minVal == 0.0f && dCtype->maxVal == 1.0f &&
+                   dCsl && dCsl->minVal == 0.0f && dCsl->maxVal == 2.0f &&
+                   dCsoft && dCsoft->minVal == 0.0f && dCsoft->maxVal == 1.0f &&
+                   dPt && dPt->enumLabels && std::string(dPt->enumLabels) == "0=rocky,1=gas,2=volcanic" &&
+                   dGq && dGq->maxVal == 4.0f && dGq->editorKey &&
+                   std::string(dGq->editorKey) == "rt_sky_godrays_quality",
+               "SKY-03/04/05 registry ranges/labels match spec (cloudsQuality 0..3, density 0..10, godraysQuality 0..4, planetType 0=rocky)");
+
+        // Parse clamping check
+        QrayRuntimeBridgeState st{};
+        Expect(dCq && dCq->parseAndApply("4", st) && st.settings.cloudsQuality == 3 &&
+                   dGq && dGq->parseAndApply("4", st) && st.settings.godRaysQuality == 4,
+               "SKY-03/05 parse clamps cloudsQuality 4->3 and keeps godRaysQuality 4");
+    }
+
+    // --- SKY-05 / SKY-06 / SKY-08: config.cfg round-trip via ApplyD3ParamRegistryConfigText ---
+    {
+        EditorRenderSettings src{};
+        EditorSunState srcSun{};
+        src.godRaysQuality = 4;
+        src.godRaysSkyThreshold = 0.65f;
+        src.lightShafts = true;
+        src.lightShaftsIntensity = 2.0f;
+        src.lightShaftsResolution = 2;
+        src.lightShaftsDensity = 0.005f;
+        src.lightShaftsAlbedo = 0.85f;
+        src.lightShaftsLocalFogScale = 2.5f;
+        src.lightShaftsEmissive[0] = 0.25f;
+        src.lightShaftsEmissive[1] = 0.5f;
+        src.lightShaftsEmissive[2] = 0.75f;
+        src.lightShaftsTemporal = true;
+        src.lightShaftsSun = true;
+        src.lightShaftsDebug = 2;
+        src.lightShaftsRayBudget = 262144;
+        src.fogEnabled = true;
+        src.fogColor[0] = 0.8f; src.fogColor[1] = 0.4f; src.fogColor[2] = 0.2f;
+        src.fogDensity = 0.08f;
+        src.fogSkyBlend = 0.6f;
+        src.volumeFar = 1000.0f;
+
+        const std::string cfg = SerializeEditorSettingsToConfigText(src, srcSun);
+        EditorRenderSettings dst{};
+        EditorSunState dstSun{};
+        ApplyEditorConfigText(cfg, dst, dstSun);
+        const int regApplied = ApplyD3ParamRegistryConfigText(cfg, dst, dstSun);
+        Expect(regApplied > 0 && dst.godRaysQuality == 4 &&
+                   std::fabs(dst.godRaysSkyThreshold - 0.65f) < 1e-3f &&
+                   dst.lightShafts && std::fabs(dst.lightShaftsDensity - 0.005f) < 1e-4f &&
+                   std::fabs(dst.lightShaftsAlbedo - 0.85f) < 1e-4f &&
+                   std::fabs(dst.lightShaftsLocalFogScale - 2.5f) < 1e-3f &&
+                   std::fabs(dst.lightShaftsEmissive[2] - 0.75f) < 1e-3f &&
+                   dst.lightShaftsTemporal && dst.lightShaftsSun && dst.lightShaftsDebug == 2 &&
+                   dst.lightShaftsRayBudget == 262144,
+               "SKY-05 config.cfg round-trip restores godRaysQuality, sky threshold and all rt_light_shafts_*");
+        Expect(dst.fogEnabled && std::fabs(dst.fogColor[0] - 0.8f) < 1e-2f &&
+                   std::fabs(dst.fogDensity - 0.08f) < 1e-3f &&
+                   std::fabs(dst.fogSkyBlend - 0.6f) < 1e-3f,
+               "SKY-06 config.cfg round-trip restores rt_fog_* settings");
+        Expect(std::fabs(dst.volumeFar - 1000.0f) < 1e-2f &&
+                   std::fabs(EditorMetersLength(dst.volumeFar) - 25.0f) < 1e-3f,
+               "SKY-08 volumetricFar round-trips and converts QUnits->meters (1000u = 25m)");
+
+        // Level fog density conversion 1/u -> 1/m and zero density behavior
+        EditorRenderSettings fs{};
+        fs.fogEnabled = true;
+        fs.fogDensity = 0.08f;
+        fs.fogColor[0] = 0.5f;
+        EditorFrameParams ffp{};
+        const float sdir[3] = { 0, 0, 1 };
+        const float mdir[3] = { 0, 0, -1 };
+        const float fogViewer[3] = { 40.0f, 80.0f, 120.0f };
+        BuildEditorFrameParams(fs, sdir, mdir, 0.0f, 0.0f, fogViewer, nullptr, ffp);
+        const float expectedPerMeter = EditorMetersPerUnitRate(ffp.fog.density);
+        Expect(std::fabs(ffp.fog.density - (0.08f / 64.0f)) < 1e-5f &&
+                   std::fabs(expectedPerMeter - (ffp.fog.density * 40.0f)) < 1e-5f,
+               "SKY-06 BuildEditorFrameParams emits density/64 and EditorMetersPerUnitRate scales by 40 u/m");
+        fs.fogEnabled = false;
+        BuildEditorFrameParams(fs, sdir, mdir, 0.0f, 0.0f, fogViewer, nullptr, ffp);
+        Expect(ffp.fog.density == 0.0f,
+               "SKY-06 disabled fog emits density=0 (caller passes nullptr)");
+
+        // sRGB -> linear helper
+        Expect(std::fabs(D3SrgbToLinear(0.0f)) < 1e-6f &&
+                   std::fabs(D3SrgbToLinear(1.0f) - 1.0f) < 1e-5f &&
+                   std::fabs(D3SrgbToLinear(0.5f) - 0.21404f) < 1e-3f,
+               "SKY-06/07 D3SrgbToLinear matches IEC 61966-2-1 sRGB EOTF");
+    }
+
+    // --- SKY-07: Metric fog volume conversion, selection cap, and real base/d3xp extraction ---
+    {
+        D3FogLightInput in{};
+        in.valid = true;
+        in.minsUnits[0] = 0.0f; in.minsUnits[1] = 0.0f; in.minsUnits[2] = 0.0f;
+        in.maxsUnits[0] = 400.0f; in.maxsUnits[1] = 200.0f; in.maxsUnits[2] = 80.0f;
+        in.colorRgb[0] = 0.5f; in.colorRgb[1] = 0.0f; in.colorRgb[2] = 0.0f;
+        in.fogDistanceUnits = 500.0f;
+        in.softface = 0u;
+        QrFogVolume v{};
+        Expect(BuildD3MetricFogVolume(in, v) &&
+                   std::fabs(v.pointA.data[0]) < 1e-5f && std::fabs(v.pointA.data[2]) < 1e-5f &&
+                   std::fabs(v.pointB.data[0] - 10.0f) < 1e-4f &&
+                   std::fabs(v.pointB.data[1] - 5.0f) < 1e-4f &&
+                   std::fabs(v.pointB.data[2] - 2.0f) < 1e-4f &&
+                   std::fabs(v.color.data[0] - D3SrgbToLinear(0.5f)) < 1e-4f &&
+                   std::fabs(v.halfExtinctionDistance - 1.8705f) < 0.01f &&
+                   v.softface == 0u,
+               "SKY-07 BuildD3MetricFogVolume converts box (u->m), color (sRGB->linear) and 500u half-extinction (~1.87m)");
+
+        in.fogDistanceUnits = 6000.0f;
+        QrFogVolume vLong{};
+        Expect(BuildD3MetricFogVolume(in, vLong) &&
+                   std::fabs(vLong.halfExtinctionDistance - 22.446f) < 0.05f,
+               "SKY-07 BuildD3MetricFogVolume converts shaderParm3=6000u to ~22.45m half-extinction");
+
+        // Top-8 nearest selection
+        std::vector<D3FogLightInput> many;
+        for (int i = 0; i < 12; ++i)
+        {
+            D3FogLightInput f{};
+            f.valid = true;
+            f.minsUnits[0] = static_cast<float>(i * 400);
+            f.maxsUnits[0] = f.minsUnits[0] + 100.0f;
+            f.minsUnits[1] = 0.0f; f.maxsUnits[1] = 100.0f;
+            f.minsUnits[2] = 0.0f; f.maxsUnits[2] = 100.0f;
+            f.colorRgb[0] = 1.0f; f.colorRgb[1] = 1.0f; f.colorRgb[2] = 1.0f;
+            f.sortKey = static_cast<uint64_t>(i);
+            many.push_back(f);
+        }
+        const float camUnits[3] = { 3000.0f, 50.0f, 50.0f };
+        std::vector<QrFogVolume> top8;
+        SelectTopD3FogVolumes(many, camUnits, top8, QR_MAX_FOG_VOLUMES);
+        Expect(top8.size() == QR_MAX_FOG_VOLUMES &&
+                   std::fabs(top8[0].pointA.data[0] - (7.0f * 400.0f / 40.0f)) < 1e-4f,
+               "SKY-07 SelectTopD3FogVolumes caps at QR_MAX_FOG_VOLUMES=8 and picks nearest volumes");
+
+        // Real Doom 3 base & d3xp assets
+        const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
+        if (std::filesystem::exists(d3Base / "pak000.pk4"))
+        {
+            EditorAssetSource baseAssets;
+            MountEditorGameDirectory(baseAssets, d3Base.string());
+            const auto baseMats = GetCachedD3MaterialLibrary(&baseAssets);
+            Expect(baseMats != nullptr,
+                   "SKY-07 load real Doom 3 base material library");
+            if (baseMats)
+            {
+                const D3MaterialDef *glare = baseMats->Find("fogs/glare");
+                const D3MaterialDef *pitBlend = baseMats->Find("fogs/pitfog");
+                const D3MaterialDef *basic = baseMats->Find("fogs/basicfog");
+                const D3MaterialDef *pitBlack = baseMats->Find("fogs/pitfog_to_black");
+                const D3MaterialDef *delta = baseMats->Find("fogs/delta1_fog");
+                Expect(glare && glare->isBlendLight && !glare->isFogLight &&
+                           pitBlend && pitBlend->isBlendLight && !pitBlend->isFogLight &&
+                           basic && basic->isFogLight && !basic->isBlendLight &&
+                           pitBlack && pitBlack->isFogLight && !pitBlack->isBlendLight &&
+                           delta && delta->isFogLight && !delta->isBlendLight,
+                       "SKY-07 real Doom 3 base fogs/* classification (basicFog/pitFog_to_black/delta1_fog vs glare/pitFog)");
+            }
+
+            for (const char *mapRel : { "maps/game/mars_city1.proc", "maps/game/enpro.proc",
+                                        "maps/game/hell1.proc" })
+            {
+                std::vector<uint8_t> procBytes;
+                if (!baseAssets.ReadFile(mapRel, procBytes) || procBytes.empty())
+                {
+                    Expect(false, std::string("SKY-07 read real base ") + mapRel);
+                    continue;
+                }
+                EditorSceneLoadOptions opts;
+                opts.assets = &baseAssets;
+                opts.includeInlineSubmodels = false;
+                opts.parseBspLights = false;
+                std::vector<QrFogVolume> vols;
+                const float vp[3] = { 0.0f, 0.0f, 0.0f };
+                const bool ok = ExtractD3ProcFogVolumesMemory(procBytes, mapRel, opts, vp, vols);
+                bool allValid = !vols.empty();
+                for (const QrFogVolume &fv : vols)
+                {
+                    if (!(fv.halfExtinctionDistance > 0.05f && std::isfinite(fv.halfExtinctionDistance) &&
+                          fv.pointA.data[0] < fv.pointB.data[0] &&
+                          fv.pointA.data[1] < fv.pointB.data[1] &&
+                          fv.pointA.data[2] < fv.pointB.data[2]))
+                    {
+                        allValid = false;
+                    }
+                }
+                Expect(ok && allValid,
+                       std::string("SKY-07 real base ") + mapRel + " yields valid metric QrFogVolume list");
+
+                if (std::string(mapRel) == "maps/game/mars_city1.proc")
+                {
+                    EditorScene scene;
+                    std::string err;
+                    Expect(LoadD3ProcSceneMemory(procBytes, mapRel, scene, err, opts) &&
+                               scene.generatedSkyboxSize > 0u,
+                           "SKY-02 real base mars_city1 loads generatedSkyboxFaces");
+                    std::array<std::vector<uint8_t>, 6> vkFaces;
+                    uint32_t vkSide = 0u;
+                    Expect(BuildD3VulkanCubemapFaces(scene, vkFaces, vkSide) &&
+                               vkSide == scene.generatedSkyboxSize && vkFaces[0].size() ==
+                                   static_cast<size_t>(vkSide) * vkSide * 4u,
+                           "SKY-02 real base mars_city1 builds 6 Vulkan cubemap faces");
+                    float bpDir[3] = {};
+                    float bpRgb[3] = {};
+                    Expect(ComputeD3SkyboxBrightPoint(scene, 0.2f, bpDir, bpRgb),
+                           "SKY-05 real base mars_city1 finds raster-sky bright point");
+                }
+            }
+
+            const std::filesystem::path d3Xp = "/home/user/Games/Doom 3/d3xp";
+            if (std::filesystem::exists(d3Xp / "pak000.pk4"))
+            {
+                EditorAssetSource xpAssets;
+                MountEditorGameDirectory(xpAssets, d3Base.string());
+                MountEditorGameDirectory(xpAssets, d3Xp.string());
+                const auto xpMats = GetCachedD3MaterialLibrary(&xpAssets);
+                Expect(xpMats != nullptr,
+                       "SKY-01/SKY-07 load real d3xp material library");
+                if (xpMats)
+                {
+                    const D3MaterialDef *psky = xpMats->Find("textures/smf/portal_sky");
+                    const D3MaterialDef *qfog = xpMats->Find("fogs/quickfog11");
+                    Expect(psky && psky->isSky && !psky->IsHelperNoDraw(),
+                           "SKY-01 real d3xp textures/smf/portal_sky classified isSky via sort portalSky");
+                    Expect(qfog && qfog->isFogLight && !qfog->isBlendLight,
+                           "SKY-07 real d3xp fogs/quickfog11 classified isFogLight");
+                }
+
+                for (const char *mapRel : { "maps/game/phobos1.proc", "maps/game/hell.proc" })
+                {
+                    std::vector<uint8_t> procBytes;
+                    if (!xpAssets.ReadFile(mapRel, procBytes) || procBytes.empty())
+                    {
+                        Expect(false, std::string("SKY-01 read real d3xp ") + mapRel);
+                        continue;
+                    }
+                    EditorSceneLoadOptions opts;
+                    opts.assets = &xpAssets;
+                    opts.includeInlineSubmodels = false;
+                    opts.parseBspLights = false;
+
+                    EditorScene scene;
+                    std::string err;
+                    const bool loaded = LoadD3ProcSceneMemory(procBytes, mapRel, scene, err, opts);
+                    bool hasPortalSkySurface = false;
+                    for (const EditorSurface &surf : scene.surfaces)
+                    {
+                        if (surf.textureName == "textures/smf/portal_sky" &&
+                            surf.kind == EditorSurfaceKind::Sky)
+                        {
+                            hasPortalSkySurface = true;
+                            break;
+                        }
+                    }
+                    bool anySkyVis = false;
+                    for (uint8_t vis : scene.worldClusters.skyVis)
+                    {
+                        if (vis != 0u)
+                        {
+                            anySkyVis = true;
+                            break;
+                        }
+                    }
+                    Expect(loaded && hasPortalSkySurface && anySkyVis,
+                           std::string("SKY-01 real d3xp ") + mapRel +
+                               " tags textures/smf/portal_sky as SKY and sets skyVis");
+
+                    std::vector<QrFogVolume> vols;
+                    const float vp[3] = { 0.0f, 0.0f, 0.0f };
+                    const bool okFog = ExtractD3ProcFogVolumesMemory(procBytes, mapRel, opts, vp, vols);
+                    Expect(okFog && !vols.empty() && vols.size() <= QR_MAX_FOG_VOLUMES &&
+                               vols[0].halfExtinctionDistance > 0.05f,
+                           std::string("SKY-07 real d3xp ") + mapRel +
+                               " yields metric QrFogVolume list");
+                }
+            }
+        }
+    }
+
+    // --- SKY-08: Legacy volume descriptions mark coreQ2RTX bypass ---
+    {
+        const QrayParamDesc *dType = FindQrayParamByName("qray_volume_type");
+        const QrayParamDesc *dFar = FindQrayParamByName("qray_volume_far");
+        Expect(dType && dType->description &&
+                   std::string(dType->description).find("coreQ2RTX") != std::string::npos &&
+                   dFar && dFar->description &&
+                   std::string(dFar->description).find("ResolveVolumetricCameraFar") != std::string::npos,
+               "SKY-08 volume CVar descriptions document coreQ2RTX=1u bypass and active volumetricFar");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -6098,6 +6941,7 @@ int main(int argc, char **argv)
     RunSurfaceOverrideCoordinateRemapTests();
     RunDynamicUidAndFireflyPolicyTests();
     RunQrayParamRegistryCompletenessTests();
+    RunSkyAtmosphereAndFogAuditTests();
     RunRigidInstancingHelperTests();
     RunEyeballAndDecalSpectrumBugTests();
     RunSingleSlotWorkerTests();

@@ -1,6 +1,7 @@
 #ifndef __QRAY_SCENE_H__
 #define __QRAY_SCENE_H__
 
+#include <cstdint>
 #include <string>
 
 class idCVar;
@@ -8,6 +9,7 @@ class idRenderWorldLocal;
 class EditorSceneRuntime;
 class EditorAssetSource;
 class EditorMaterialsDocument;
+typedef struct QrInstance_T *QrInstance;
 
 extern idCVar r_qrayUpscaler;
 extern idCVar r_qrayExposureBias;
@@ -45,6 +47,12 @@ bool QrayScene_ResolveDynamicSurfaceOverride(const std::string &normName,
                                             bool &outDtalEnabled);
 void QrayScene_RebuildDtalAndLights(bool rebuildStaticGeometry = false);
 void QrayScene_ReloadConfigAndSkyFromDisk(void);
+bool QrayScene_CreateSkyCubemap(QrInstance inst);
+void QrayScene_DestroySkyCubemap(QrInstance inst);
+bool QrayScene_HasSkyCubemap(void);
+uint32_t QrayScene_GetSkyCubemap(void);
+uint32_t QrayScene_GetSkyCubemapSize(void);
+bool QrayScene_GetSkyBrightPoint(float lumaThreshold, float outDir[3], float outLinearRgb[3]);
 size_t QrayScene_GetBakedStaticEntityCount(void);
 void QrayScene_SetMinLuminanceLiveOverride(bool active);
 const char *QrayScene_GetLoadedProcPath(void);

@@ -66,7 +66,8 @@ void ArgCompletion_Tonemap(const idCmdArgs &args, void (*callback)(const char *s
 
 void ArgCompletion_SkyType(const idCmdArgs &args, void (*callback)(const char *s))
 {
-    static constexpr const char *kTypes[] = { "color", "cubemap", "procedural", "0", "1", "2" };
+    static constexpr const char *kTypes[] = { "color", "cubemap", "rasterized", "procedural",
+                                              "0", "1", "2", "3" };
     for (const char *t : kTypes)
     {
         callback(va("%s %s", args.Argv(0), t));

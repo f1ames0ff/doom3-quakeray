@@ -1,6 +1,7 @@
 #ifndef __QRAY_BACKEND_H__
 #define __QRAY_BACKEND_H__
 
+#include <stddef.h>
 #include <stdint.h>
 
 class idCVar;
@@ -9,6 +10,33 @@ struct SDL_Window;
 struct ImDrawData;
 struct renderView_s;
 typedef struct QrInstance_T *QrInstance;
+
+constexpr uint32_t QrayBackend_kDrawViewCommandId = 1u;
+constexpr uint32_t QrayBackend_kCopyRenderCommandId = 3u;
+constexpr uint32_t QrayBackend_kSwapBuffersCommandId = 4u;
+
+// Picks the last eligible primary 3D RC_DRAW_VIEW in a command segment (before
+// RC_SWAP_BUFFERS), or -1. d3xp portalSky maps emit an auxiliary portalView followed by
+// RC_COPY_RENDER and the primary player view; selecting only the last primary 3D view
+// prevents duplicate per-frame uploads.
+inline int QrayBackend_SelectPrimaryWorldViewIndex(const uint32_t *commandIds,
+                                                   const uint8_t *eligiblePrimary3D,
+                                                   size_t commandCount)
+{
+    if (!commandIds || !eligiblePrimary3D)
+    {
+        return -1;
+    }
+    for (size_t i = commandCount; i > 0; --i)
+    {
+        const size_t idx = i - 1u;
+        if (commandIds[idx] == QrayBackend_kDrawViewCommandId && eligiblePrimary3D[idx])
+        {
+            return static_cast<int>(idx);
+        }
+    }
+    return -1;
+}
 
 extern idCVar r_backend;
 
