@@ -1229,11 +1229,17 @@ void idAI::Think( void ) {
 	UpdateAnimation();
 	if ( health > 0 && !AI_DEAD && !fl.hidden && af.IsLoaded() ) {
 		af.UpdateQrayLivingPose();
+	} else if ( AI_DEAD && af.IsQrayActive() ) {
+		// Keep Jolt dead-corpses active so attached heads track the ragdoll after scripts stop.
+		UpdateAnimationControllers();
 	}
 	UpdateParticles();
 	Present();
 	UpdateDamageEffects();
 	LinkCombat();
+	if ( AI_DEAD && af.IsQrayActive() ) {
+		BecomeActive( TH_UPDATEVISUALS );
+	}
 
 #ifdef _D3XP
 	if(ai_showHealth.GetBool()) {

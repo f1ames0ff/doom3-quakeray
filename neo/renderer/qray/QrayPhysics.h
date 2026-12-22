@@ -45,6 +45,7 @@ struct QrayRagdollSurface {
 
 bool     QrayPhysics_IsEntityRagdoll(int entityNum);
 bool     QrayPhysics_GetEntityRagdollOrigin(int entityNum, float outOriginQu[3]);
+bool     QrayPhysics_IsPointInLiquid(const float posQu[3]);
 uint32_t QrayPhysics_GetRagdollSurfaceCount(int entityNum);
 bool     QrayPhysics_GetRagdollSurface(int entityNum, uint32_t surfaceIndex, QrayRagdollSurface *out);
 

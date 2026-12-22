@@ -132,10 +132,12 @@ struct DynResolvedMatKey
 {
     const idMaterial *mat = nullptr;
     bool suppressColoredEmission = false;
+    bool wetMeatCap = false;
 
     bool operator==(const DynResolvedMatKey &other) const
     {
-        return mat == other.mat && suppressColoredEmission == other.suppressColoredEmission;
+        return mat == other.mat && suppressColoredEmission == other.suppressColoredEmission &&
+               wetMeatCap == other.wetMeatCap;
     }
 };
 
@@ -143,7 +145,8 @@ struct DynResolvedMatKeyHash
 {
     size_t operator()(const DynResolvedMatKey &k) const noexcept
     {
-        return std::hash<const void *>{}(k.mat) ^ (k.suppressColoredEmission ? 0x9e3779b9u : 0u);
+        return std::hash<const void *>{}(k.mat) ^ (k.suppressColoredEmission ? 0x9e3779b9u : 0u) ^
+               (k.wetMeatCap ? 0x85ebca6bu : 0u);
     }
 };
 
@@ -372,7 +375,8 @@ void BakeGlassNormalAlpha(std::vector<uint8_t> &normRgba, bool &hasNorm, size_t 
 }
 
 QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
-                                    const D3MaterialDef &def, float glassTransparency)
+                                    const D3MaterialDef &def, float glassTransparency,
+                                    bool wetMeatCap = false)
 {
     if (!inst)
     {
@@ -427,6 +431,24 @@ QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
             tex.roughnessMask.clear();
         }
     }
+    if (wetMeatCap)
+    {
+        if (tex.roughnessMask.size() == pixelCount)
+        {
+            for (uint8_t &r : tex.roughnessMask)
+            {
+                const float raw = static_cast<float>(r) / 255.0f;
+                const float wet = QrayDynamics_MakeWetMeatCapRoughness(raw);
+                r = static_cast<uint8_t>(std::clamp(std::lround(wet * 255.0f), 0l, 255l));
+            }
+        }
+        else
+        {
+            const uint8_t wetByte =
+                static_cast<uint8_t>(std::clamp(std::lround(0.16f * 255.0f), 0l, 255l));
+            tex.roughnessMask.assign(pixelCount, wetByte);
+        }
+    }
     tex.metallicMask.clear();
 
     if (def.isGlass || glassTransparency >= 0.0f)
@@ -437,11 +459,13 @@ QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
     }
 
     const bool isMirrorOnly = (def.isMirror && !def.isGlass && !def.isWater);
-    const bool needsRme = !tex.roughnessMask.empty() || !tex.fullbright.empty() || isMirrorOnly;
+    const bool needsRme =
+        wetMeatCap || !tex.roughnessMask.empty() || !tex.fullbright.empty() || isMirrorOnly;
     std::vector<uint8_t> rme;
     if (needsRme)
     {
-        const uint8_t defaultRough = static_cast<uint8_t>(0.7f * 255.0f);
+        const uint8_t defaultRough =
+            static_cast<uint8_t>(std::clamp(std::lround((wetMeatCap ? 0.16f : 0.7f) * 255.0f), 0l, 255l));
         rme.resize(pixelCount * 4u);
         for (size_t i = 0; i < pixelCount; ++i)
         {
@@ -631,7 +655,7 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
     QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
     const D3MaterialDef *def, const idMaterial *mat, const std::string &normName,
     bool suppressColoredEmission, const float *shaderRegisters, QrMaterial fallbackMat,
-    bool &outCacheable)
+    bool &outCacheable, bool wetMeatCap)
 {
     outCacheable = true;
     ResolvedDynamicMaterial out{};
@@ -639,7 +663,7 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
 
     if (!normName.empty())
     {
-        if (!suppressColoredEmission)
+        if (!suppressColoredEmission && !wetMeatCap)
         {
             const int32_t tableIdx = runtime.materials.IndexOf(normName);
             if (tableIdx >= 0)
@@ -707,7 +731,11 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
             }
         }
 
-        const std::string cacheKey = suppressColoredEmission ? (normName + "#off") : normName;
+        std::string cacheKey = suppressColoredEmission ? (normName + "#off") : normName;
+        if (wetMeatCap)
+        {
+            cacheKey += "#wetmeat";
+        }
         if (const auto it = g_dynPbrCache.find(cacheKey);
             it != g_dynPbrCache.end() && it->second != QR_NO_MATERIAL)
         {
@@ -747,11 +775,12 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
                 D3MaterialDef offDef = *effectiveDef;
                 offDef.emissiveMap.clear();
                 offDef.emissiveScale = 0.0f;
-                pbrMat = CreateDynamicPbrMaterial(inst, assets, offDef, glassTransparency);
+                pbrMat = CreateDynamicPbrMaterial(inst, assets, offDef, glassTransparency, wetMeatCap);
             }
             else
             {
-                pbrMat = CreateDynamicPbrMaterial(inst, assets, *effectiveDef, glassTransparency);
+                pbrMat = CreateDynamicPbrMaterial(inst, assets, *effectiveDef, glassTransparency,
+                                                  wetMeatCap);
             }
             if (pbrMat != QR_NO_MATERIAL)
             {
@@ -867,7 +896,8 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurface(QrInstance inst,
                                                          const std::string &normName,
                                                          const idRenderEntityLocal *entDef,
                                                          const float *shaderRegisters,
-                                                         QrMaterial fallbackMat)
+                                                         QrMaterial fallbackMat,
+                                                         bool wetMeatCap = false)
 {
     if (g_dynPbrInstance != inst)
     {
@@ -878,7 +908,7 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurface(QrInstance inst,
     }
 
     const bool suppressColoredEmission = ShouldSuppressColoredEmission(def, entDef);
-    const DynResolvedMatKey cacheKey{ mat, suppressColoredEmission };
+    const DynResolvedMatKey cacheKey{ mat, suppressColoredEmission, wetMeatCap };
     if (const auto it = g_dynResolvedMatCache.find(cacheKey);
         it != g_dynResolvedMatCache.end())
     {
@@ -888,7 +918,7 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurface(QrInstance inst,
     bool cacheable = false;
     ResolvedDynamicMaterial out = ResolveMaterialForDynamicSurfaceUncached(
         inst, runtime, assets, def, mat, normName, suppressColoredEmission, shaderRegisters,
-        fallbackMat, cacheable);
+        fallbackMat, cacheable, wetMeatCap);
     if (cacheable)
     {
         g_dynResolvedMatCache.emplace(cacheKey, out);
@@ -1343,7 +1373,8 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
                                const idRenderEntityLocal *entDef, const viewDef_t *vd,
                                const float *shaderRegisters, uint32_t batchIdx,
                                bool isRigidStaticGeo, uint64_t explicitUid,
-                               QrMaterial fallbackMat, bool exactNormals = false)
+                               QrMaterial fallbackMat, bool exactNormals = false,
+                               bool wetMeatCap = false)
 {
     if (!mat || !geo || !geo->verts || !geo->indexes || geo->numVerts <= 0 || geo->numIndexes < 3 ||
         !mat->IsDrawn() || mat->IsFogLight() || mat->IsBlendLight() || mat->HasGui() ||
@@ -1624,7 +1655,7 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     else
     {
         resolved = ResolveMaterialForDynamicSurface(inst, runtime, assets, d3Def, mat, normName,
-                                                    entDef, shaderRegisters, fallbackMat);
+                                                    entDef, shaderRegisters, fallbackMat, wetMeatCap);
         if (resolved.hasEditorParams && !resolved.editorParams.enabled)
         {
             return false;
@@ -1656,7 +1687,7 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.texCoordScale[0] = 1.0f;
     upload.texCoordScale[1] = 1.0f;
-    upload.defaultRoughness = isEyeball ? 0.08f : 0.7f;
+    upload.defaultRoughness = wetMeatCap ? 0.16f : (isEyeball ? 0.08f : 0.7f);
     upload.defaultMetallicity = 0.0f;
     upload.geomMaterial.layerMaterials[0] = resolved.material;
 
@@ -1683,6 +1714,10 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     if (!isEyeball)
     {
         ApplyDynamicUploadMaterialParams(resolved, passThrough, upload);
+        if (wetMeatCap)
+        {
+            upload.defaultRoughness = 0.16f;
+        }
     }
 
     const bool suppressColoredEmis = ShouldSuppressColoredEmission(d3Def, entDef);
@@ -2014,7 +2049,7 @@ bool UploadQrayRagdollEntity(
         const float *shaderRegisters = EvaluateDynamicSurfaceRegisters(remappedMat, entDef, vd, regsScratch);
         if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, remappedMat, &tri, identity,
                                       entDef, vd, shaderRegisters, s + 0x100u, false,
-                                      0ull, fallbackMat, surf.meatCap))
+                                      0ull, fallbackMat, surf.meatCap, surf.meatCap))
         {
             ++g_lastUploadedSurfaces;
         }
@@ -2133,7 +2168,7 @@ void UploadQrayPhysicsChunks(
 
             const ResolvedDynamicMaterial resolved = ResolveMaterialForDynamicSurface(
                 inst, runtime, assets, matMeta.d3Def, remappedMat, matMeta.normName, ownerDef,
-                shaderRegisters, fallbackMat);
+                shaderRegisters, fallbackMat, surf.meatCap);
             if (resolved.hasEditorParams && !resolved.editorParams.enabled)
             {
                 continue;
@@ -2211,7 +2246,7 @@ void UploadQrayPhysicsChunks(
             upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
             upload.texCoordScale[0] = 1.0f;
             upload.texCoordScale[1] = 1.0f;
-            upload.defaultRoughness = surf.meatCap ? 0.35f : 0.7f;
+            upload.defaultRoughness = surf.meatCap ? 0.16f : 0.7f;
             upload.defaultMetallicity = 0.0f;
             upload.geomMaterial.layerMaterials[0] = resolved.material;
             // MeshCut emits CCW triangles and local vertices centered around chunk COM.
@@ -2226,6 +2261,10 @@ void UploadQrayPhysicsChunks(
             upload.clusterOverride = chunk.cluster;
 
             ApplyDynamicUploadMaterialParams(resolved, passThrough, upload);
+            if (surf.meatCap)
+            {
+                upload.defaultRoughness = 0.16f;
+            }
             FinalizeDynamicSurfaceEmissionAndFlags(runtime, matMeta.d3Def, ownerDef, entIdx, false,
                                                    false, false, false, false, resolved, upload);
             if (upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT)

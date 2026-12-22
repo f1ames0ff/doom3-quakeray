@@ -888,6 +888,18 @@ void idAFEntity_Base::FreeModelDef( void ) {
 }
 
 /*
+================
+idAFEntity_Base::AddDamageEffect
+================
+*/
+void idAFEntity_Base::AddDamageEffect( const trace_t &collision, const idVec3 &velocity, const char *damageDefName ) {
+	if ( af.IsQrayActive() ) {
+		return;
+	}
+	idAnimatedEntity::AddDamageEffect( collision, velocity, damageDefName );
+}
+
+/*
 ===============
 idAFEntity_Base::ShowEditingDialog
 ===============
@@ -1075,29 +1087,7 @@ idAFEntity_Gibbable::Present
 ================
 */
 void idAFEntity_Gibbable::Present( void ) {
-	renderEntity_t skeleton;
-
-	if ( !gameLocal.isNewFrame ) {
-		return;
-	}
-
-	// don't present to the renderer if the entity hasn't changed
-	if ( !( thinkFlags & TH_UPDATEVISUALS ) ) {
-		return;
-	}
-
-	// update skeleton model
-	if ( gibbed && !IsHidden() && skeletonModel != NULL ) {
-		skeleton = renderEntity;
-		skeleton.hModel = skeletonModel;
-		// add to refresh list
-		if ( skeletonModelDefHandle == -1 ) {
-			skeletonModelDefHandle = gameRenderWorld->AddEntityDef( &skeleton );
-		} else {
-			gameRenderWorld->UpdateEntityDef( skeletonModelDefHandle, &skeleton );
-		}
-	}
-
+	// Doom 3 legacy skeleton gib model is disabled; QuakeRay Jolt renders ragdolls and chunks.
 	idEntity::Present();
 }
 
@@ -1196,9 +1186,6 @@ void idAFEntity_Gibbable::Damage( idEntity *inflictor, idEntity *attacker, const
 		gameLocal.DPrintf( "QuakeRay: StartQrayRagdoll failed for corpse '%s' (%s)\n", name.c_str(), renderEntity.hModel->Name() );
 	}
 	idAFEntity_Base::Damage( inflictor, attacker, dir, damageDefName, damageScale, location );
-	if ( health < -20 && spawnArgs.GetBool( "gib" ) ) {
-		Gib( dir, damageDefName );
-	}
 }
 
 /*
@@ -1207,49 +1194,10 @@ idAFEntity_Gibbable::SpawnGibs
 =====================
 */
 void idAFEntity_Gibbable::SpawnGibs( const idVec3 &dir, const char *damageDefName ) {
-	if ( af.IsQrayActive() ) {
-		// Dismemberment and chunk simulation are handled inside QuakeRaySDK/Jolt.
-		return;
-	}
-	int i;
-	bool gibNonSolid;
-	idVec3 entityCenter, velocity;
-	idList<idEntity *> list;
-
-	assert( !gameLocal.isClient );
-
-	const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName );
-	if ( !damageDef ) {
-		gameLocal.Error( "Unknown damageDef '%s'", damageDefName );
-	}
-
-	// spawn gib articulated figures
-	idAFEntity_Base::DropAFs( this, "gib", &list );
-
-	// spawn gib items
-	idMoveableItem::DropItems( this, "gib", &list );
-
-	// blow out the gibs in the given direction away from the center of the entity
-	entityCenter = GetPhysics()->GetAbsBounds().GetCenter();
-	gibNonSolid = damageDef->GetBool( "gibNonSolid" );
-	for ( i = 0; i < list.Num(); i++ ) {
-		if ( gibNonSolid ) {
-			list[i]->GetPhysics()->SetContents( 0 );
-			list[i]->GetPhysics()->SetClipMask( 0 );
-			list[i]->GetPhysics()->UnlinkClip();
-			list[i]->GetPhysics()->PutToRest();
-		} else {
-			list[i]->GetPhysics()->SetContents( CONTENTS_CORPSE );
-			list[i]->GetPhysics()->SetClipMask( CONTENTS_SOLID );
-			velocity = list[i]->GetPhysics()->GetAbsBounds().GetCenter() - entityCenter;
-			velocity.NormalizeFast();
-			velocity += ( i & 1 ) ? dir : -dir;
-			list[i]->GetPhysics()->SetLinearVelocity( velocity * 75.0f );
-		}
-		list[i]->GetRenderEntity()->noShadow = true;
-		list[i]->GetRenderEntity()->shaderParms[ SHADERPARM_TIME_OF_DEATH ] = gameLocal.time * 0.001f;
-		list[i]->PostEventSec( &EV_Remove, 4.0f );
-	}
+	// Doom 3 legacy gib spawning and timed gib removal are disabled;
+	// QuakeRay Jolt owns dismemberment and gore chunks.
+	( void )dir;
+	( void )damageDefName;
 }
 
 /*
@@ -1258,14 +1206,9 @@ idAFEntity_Gibbable::Gib
 ============
 */
 void idAFEntity_Gibbable::Gib( const idVec3 &dir, const char *damageDefName ) {
-	// only gib once
-	if ( gibbed ) {
-		return;
-	}
-
-	// QuakeRay/Jolt owns dismemberment and corpse removal. Fully disable Doom 3's
-	// standard gib models, dropped gib items and timed body disappearance.
-	if ( af.IsQrayActive() ) {
+	// Doom 3 legacy gib models, skeleton spawn and timed corpse removal are disabled;
+	// route crush/gib events into Jolt without spawning stock gibs or removing the body.
+	if ( gibbed || af.IsQrayActive() ) {
 		return;
 	}
 	if ( af.IsLoaded() && qrayGamePhysics &&
@@ -1283,42 +1226,8 @@ void idAFEntity_Gibbable::Gib( const idVec3 &dir, const char *damageDefName ) {
 		if ( af.StartQrayRagdoll( 0 ) ) {
 			UnlinkCombat();
 			BecomeActive( TH_THINK );
-			return;
 		}
 	}
-
-	const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName );
-	if ( !damageDef ) {
-		gameLocal.Error( "Unknown damageDef '%s'", damageDefName );
-	}
-
-	if ( damageDef->GetBool( "gibNonSolid" ) ) {
-		GetAFPhysics()->SetContents( 0 );
-		GetAFPhysics()->SetClipMask( 0 );
-		GetAFPhysics()->UnlinkClip();
-		GetAFPhysics()->PutToRest();
-	} else {
-		GetAFPhysics()->SetContents( CONTENTS_CORPSE );
-		GetAFPhysics()->SetClipMask( CONTENTS_SOLID );
-	}
-
-	UnlinkCombat();
-
-	if ( g_bloodEffects.GetBool() ) {
-		if ( gameLocal.time > gameLocal.GetGibTime() ) {
-			gameLocal.SetGibTime( gameLocal.time + GIB_DELAY );
-			SpawnGibs( dir, damageDefName );
-			renderEntity.noShadow = true;
-			renderEntity.shaderParms[ SHADERPARM_TIME_OF_DEATH ] = gameLocal.time * 0.001f;
-			StartSound( "snd_gibbed", SND_CHANNEL_ANY, 0, false, NULL );
-			gibbed = true;
-		}
-	} else {
-		gibbed = true;
-	}
-
-
-	PostEventSec( &EV_Gibbed, 4.0f );
 }
 
 /*
@@ -1664,6 +1573,9 @@ idAFEntity_WithAttachedHead::ProjectOverlay
 ================
 */
 void idAFEntity_WithAttachedHead::ProjectOverlay( const idVec3 &origin, const idVec3 &dir, float size, const char *material ) {
+	if ( af.IsQrayActive() ) {
+		return;
+	}
 
 	idEntity::ProjectOverlay( origin, dir, size, material );
 
@@ -1673,19 +1585,29 @@ void idAFEntity_WithAttachedHead::ProjectOverlay( const idVec3 &origin, const id
 }
 
 /*
+================
+idAFEntity_WithAttachedHead::ClearQrayCorpseOverlays
+================
+*/
+void idAFEntity_WithAttachedHead::ClearQrayCorpseOverlays( void ) {
+	idAFEntity_Gibbable::ClearQrayCorpseOverlays();
+	if ( head.GetEntity() ) {
+		head.GetEntity()->ClearQrayCorpseOverlays();
+	}
+}
+
+/*
 ============
 idAFEntity_WithAttachedHead::Gib
 ============
 */
 void idAFEntity_WithAttachedHead::Gib( const idVec3 &dir, const char *damageDefName ) {
-	// only gib once
+	// Doom 3 legacy gibbing is disabled; QuakeRay Jolt owns the ragdoll/chunks.
 	if ( gibbed || af.IsQrayActive() ) {
 		return;
 	}
 	idAFEntity_Gibbable::Gib( dir, damageDefName );
 	if ( af.IsQrayFullDismembered() && head.GetEntity() ) {
-		head.GetEntity()->Hide();
-	} else if ( !af.IsQrayActive() && head.GetEntity() ) {
 		head.GetEntity()->Hide();
 	}
 }

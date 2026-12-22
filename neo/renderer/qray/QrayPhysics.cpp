@@ -179,12 +179,48 @@ struct ChunkTrailState
     float prevPosQu[3] = { 0.0f, 0.0f, 0.0f };
 };
 
+struct CapBleedState
+{
+    bool active = false;
+    float durationSec = 0.0f;
+    float elapsedSec = 0.0f;
+    float nextEmitSec = 0.0f;
+    float emitIntervalSec = 0.045f;
+    uint32_t rng = 1u;
+};
+
+struct RagdollBleedState
+{
+    bool valid = false;
+    bool wasSevered = false;
+    uint32_t lastSeverGen = 0u;
+    CapBleedState bleed{};
+};
+
+struct ChunkBleedSlotState
+{
+    bool seen = false;
+    uint32_t slotId = 0u;
+    const void *modelKey = nullptr;
+    CapBleedState bleed{};
+};
+
+struct FrozenChunkBleedState
+{
+    const void *modelKey = nullptr;
+    CapBleedState bleed{};
+};
+
 std::unordered_map<std::string, std::unique_ptr<RagdollRigAsset>> g_ragdollRigs;
 std::unordered_map<int, ActiveRagdoll> g_activeRagdolls;
 std::unordered_map<int, EntitySkinOverride> g_entitySkinOverrides;
 int g_nextEntitySkinToken = 1;
 std::vector<CollectedChunkView> g_chunkViews;
 std::array<ChunkTrailState, QR_MAX_ACTIVE_CHUNKS> g_chunkTrails{};
+std::unordered_map<int, RagdollBleedState> g_ragdollBleeds;
+std::array<ChunkBleedSlotState, QR_MAX_ACTIVE_CHUNKS> g_chunkBleeds{};
+std::unordered_map<uint32_t, FrozenChunkBleedState> g_frozenChunkBleeds;
+uint32_t g_bleedRngCounter = 0x9E3779B9u;
 std::vector<QrayLiquidIsland> g_staticLiquidIslands;
 std::vector<LiquidBox> g_gameLiquidBoxes;
 std::deque<PendingCrushEvent> g_pendingCrushedForGame;
@@ -217,6 +253,383 @@ void ResetLiquidQueryCache(void)
 void ResetChunkTrailStates(void)
 {
     g_chunkTrails.fill(ChunkTrailState{});
+}
+
+void ResetSeverBleedStates(void)
+{
+    g_ragdollBleeds.clear();
+    g_chunkBleeds.fill(ChunkBleedSlotState{});
+    g_frozenChunkBleeds.clear();
+}
+
+uint32_t NextBleedRand(uint32_t &state)
+{
+    if (state == 0u)
+    {
+        state = 0xA341316Cu;
+    }
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state;
+}
+
+float BleedRand01(uint32_t &state)
+{
+    return static_cast<float>(NextBleedRand(state) & 0xFFFFu) / 65535.0f;
+}
+
+void StartCapBleed(CapBleedState &bleed, uint32_t seed)
+{
+    bleed = CapBleedState{};
+    bleed.active = true;
+    bleed.rng = seed ? seed : 0x1234567u;
+    // Random 1-3 seconds of continuous blood pouring after a limb is severed.
+    bleed.durationSec = QrayGameplayFx_ScaleBleedDuration(BleedRand01(bleed.rng));
+    bleed.emitIntervalSec = 0.035f + BleedRand01(bleed.rng) * 0.025f;
+    bleed.elapsedSec = 0.0f;
+    bleed.nextEmitSec = 0.0f;
+}
+
+bool NormalizeBleedDir3(const float in[3], float out[3])
+{
+    const float lenSq = in[0] * in[0] + in[1] * in[1] + in[2] * in[2];
+    if (!std::isfinite(lenSq) || lenSq < 1e-8f)
+    {
+        out[0] = 0.0f;
+        out[1] = 0.0f;
+        out[2] = -1.0f;
+        return false;
+    }
+    const float inv = 1.0f / std::sqrt(lenSq);
+    out[0] = in[0] * inv;
+    out[1] = in[1] * inv;
+    out[2] = in[2] * inv;
+    return true;
+}
+
+bool ComputeRagdollCapCentroid(const float pelvisWorldQu[3], const qr_chunk_surf_render_t &cap,
+                               float outPosQu[3], float outNormalQu[3])
+{
+    if (!pelvisWorldQu || !cap.vertices || cap.num_vertices == 0u)
+    {
+        return false;
+    }
+    float localSum[3] = { 0.0f, 0.0f, 0.0f };
+    float normSum[3] = { 0.0f, 0.0f, 0.0f };
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < cap.num_vertices; ++i)
+    {
+        const QrVertex &v = cap.vertices[i];
+        if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
+            !std::isfinite(v.position[2]))
+        {
+            continue;
+        }
+        localSum[0] += v.position[0];
+        localSum[1] += v.position[1];
+        localSum[2] += v.position[2];
+        if (std::isfinite(v.normal[0]) && std::isfinite(v.normal[1]) && std::isfinite(v.normal[2]))
+        {
+            normSum[0] += v.normal[0];
+            normSum[1] += v.normal[1];
+            normSum[2] += v.normal[2];
+        }
+        ++count;
+    }
+    if (count == 0u)
+    {
+        return false;
+    }
+    const float inv = 1.0f / static_cast<float>(count);
+    const float localC[3] = { localSum[0] * inv, localSum[1] * inv, localSum[2] * inv };
+    outPosQu[0] = pelvisWorldQu[0] + localC[0];
+    outPosQu[1] = pelvisWorldQu[1] + localC[1];
+    outPosQu[2] = pelvisWorldQu[2] + localC[2];
+    float n[3] = { normSum[0], normSum[1], normSum[2] };
+    if (!NormalizeBleedDir3(n, n))
+    {
+        NormalizeBleedDir3(localC, n);
+    }
+    if (n[0] * localC[0] + n[1] * localC[1] + n[2] * localC[2] < 0.0f)
+    {
+        n[0] = -n[0];
+        n[1] = -n[1];
+        n[2] = -n[2];
+    }
+    outNormalQu[0] = n[0];
+    outNormalQu[1] = n[1];
+    outNormalQu[2] = n[2];
+    return true;
+}
+
+bool ComputeChunkCapCentroid(const qr_chunk_render_t &chunk, float outPosQu[3], float outNormalQu[3])
+{
+    if (!chunk.meat_cap.vertices || chunk.meat_cap.num_vertices == 0u)
+    {
+        return false;
+    }
+    float localSum[3] = { 0.0f, 0.0f, 0.0f };
+    float normSum[3] = { 0.0f, 0.0f, 0.0f };
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < chunk.meat_cap.num_vertices; ++i)
+    {
+        const QrVertex &v = chunk.meat_cap.vertices[i];
+        if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
+            !std::isfinite(v.position[2]))
+        {
+            continue;
+        }
+        localSum[0] += v.position[0];
+        localSum[1] += v.position[1];
+        localSum[2] += v.position[2];
+        if (std::isfinite(v.normal[0]) && std::isfinite(v.normal[1]) && std::isfinite(v.normal[2]))
+        {
+            normSum[0] += v.normal[0];
+            normSum[1] += v.normal[1];
+            normSum[2] += v.normal[2];
+        }
+        ++count;
+    }
+    if (count == 0u)
+    {
+        return false;
+    }
+    const float inv = 1.0f / static_cast<float>(count);
+    const float localC[3] = { localSum[0] * inv, localSum[1] * inv, localSum[2] * inv };
+    const float ln[3] = { normSum[0] * inv, normSum[1] * inv, normSum[2] * inv };
+    const QrTransform &xf = chunk.transform;
+    outPosQu[0] = xf.matrix[0][0] * localC[0] + xf.matrix[0][1] * localC[1] +
+                  xf.matrix[0][2] * localC[2] + chunk.curr_pos_qu[0];
+    outPosQu[1] = xf.matrix[1][0] * localC[0] + xf.matrix[1][1] * localC[1] +
+                  xf.matrix[1][2] * localC[2] + chunk.curr_pos_qu[1];
+    outPosQu[2] = xf.matrix[2][0] * localC[0] + xf.matrix[2][1] * localC[1] +
+                  xf.matrix[2][2] * localC[2] + chunk.curr_pos_qu[2];
+    float wn[3] = {
+        xf.matrix[0][0] * ln[0] + xf.matrix[0][1] * ln[1] + xf.matrix[0][2] * ln[2],
+        xf.matrix[1][0] * ln[0] + xf.matrix[1][1] * ln[1] + xf.matrix[1][2] * ln[2],
+        xf.matrix[2][0] * ln[0] + xf.matrix[2][1] * ln[1] + xf.matrix[2][2] * ln[2],
+    };
+    const float worldFromCom[3] = {
+        outPosQu[0] - chunk.curr_pos_qu[0],
+        outPosQu[1] - chunk.curr_pos_qu[1],
+        outPosQu[2] - chunk.curr_pos_qu[2],
+    };
+    if (!NormalizeBleedDir3(wn, wn))
+    {
+        NormalizeBleedDir3(worldFromCom, wn);
+    }
+    if (wn[0] * worldFromCom[0] + wn[1] * worldFromCom[1] + wn[2] * worldFromCom[2] < 0.0f)
+    {
+        wn[0] = -wn[0];
+        wn[1] = -wn[1];
+        wn[2] = -wn[2];
+    }
+    outNormalQu[0] = wn[0];
+    outNormalQu[1] = wn[1];
+    outNormalQu[2] = wn[2];
+    return true;
+}
+
+void StepCapBleeding(CapBleedState &bleed, float dt, const float posQu[3], const float outwardQu[3],
+                     const float velQu[3], int &burstBudget)
+{
+    if (!bleed.active)
+    {
+        return;
+    }
+    bleed.elapsedSec += dt;
+    if (bleed.elapsedSec >= bleed.durationSec)
+    {
+        bleed.active = false;
+        return;
+    }
+    if (burstBudget <= 0)
+    {
+        if (bleed.nextEmitSec < bleed.elapsedSec)
+        {
+            bleed.nextEmitSec = bleed.elapsedSec;
+        }
+        return;
+    }
+    const bool inLiquid = QrayPointInLiquid(posQu);
+    float velDir[3] = { 0.0f, 0.0f, 0.0f };
+    float velWeight = 0.0f;
+    if (velQu)
+    {
+        const float speed = std::sqrt(velQu[0] * velQu[0] + velQu[1] * velQu[1] +
+                                      velQu[2] * velQu[2]);
+        if (std::isfinite(speed) && speed > 1.0f)
+        {
+            NormalizeBleedDir3(velQu, velDir);
+            velWeight = std::min(0.35f, speed / 280.0f);
+        }
+    }
+
+    int guard = 0;
+    while (bleed.elapsedSec >= bleed.nextEmitSec && bleed.active && guard++ < 2 && burstBudget > 0)
+    {
+        bleed.nextEmitSec += bleed.emitIntervalSec * (0.8f + 0.4f * BleedRand01(bleed.rng));
+        float dir[3] = {
+            outwardQu[0] * 0.28f + velDir[0] * velWeight + (BleedRand01(bleed.rng) - 0.5f) * 0.32f,
+            outwardQu[1] * 0.28f + velDir[1] * velWeight + (BleedRand01(bleed.rng) - 0.5f) * 0.32f,
+            -1.0f + velDir[2] * velWeight + (BleedRand01(bleed.rng) - 0.5f) * 0.22f,
+        };
+        NormalizeBleedDir3(dir, dir);
+        const int mainCount = 1 + static_cast<int>(BleedRand01(bleed.rng) * 2.2f);
+        const int fineCount = 1 + static_cast<int>(BleedRand01(bleed.rng) * 1.8f);
+        QrayGameplayFx_SpawnBloodStream(posQu, dir, mainCount, 18.0f, 62.0f, true, inLiquid);
+        QrayGameplayFx_SpawnBloodStream(posQu, dir, fineCount, 28.0f, 85.0f, false, inLiquid);
+        --burstBudget;
+    }
+}
+
+void UpdateSeverBleeding(float dt)
+{
+    if (dt <= 0.0f)
+    {
+        return;
+    }
+    int burstBudget = 12;
+    const uint32_t frameSalt = NextBleedRand(g_bleedRngCounter);
+
+    // 1. Severed ragdoll bodies (remaining torso stump with cut cap).
+    for (auto it = g_activeRagdolls.begin(); it != g_activeRagdolls.end(); ++it)
+    {
+        const int entnum = it->first;
+        const ActiveRagdoll &entry = it->second;
+        qr_ragdoll_render_t render{};
+        if (!entry.asset ||
+            QR_PhysicsCore_GetRagdollRender(entnum, entry.asset, &render) == 0 || !render.active)
+        {
+            g_ragdollBleeds.erase(entnum);
+            continue;
+        }
+        RagdollBleedState &st = g_ragdollBleeds[entnum];
+        const bool newlySevered =
+            render.is_severed != 0 &&
+            (!st.valid || !st.wasSevered || st.lastSeverGen != render.sever_gen);
+        st.valid = true;
+        st.wasSevered = (render.is_severed != 0);
+        st.lastSeverGen = render.sever_gen;
+        if (newlySevered)
+        {
+            const uint32_t seed = (static_cast<uint32_t>(entnum + 1) * 2654435761u) ^
+                                  (render.sever_gen * 2246822519u) ^ frameSalt;
+            StartCapBleed(st.bleed, seed ? seed : (frameSalt | 1u));
+        }
+        if (st.bleed.active && render.is_severed)
+        {
+            qr_chunk_surf_render_t cap{};
+            if (QR_PhysicsCore_GetSeveredRagdollCap(entnum, entry.asset, &cap) == 1 &&
+                cap.vertices && cap.num_vertices > 0u && cap.num_indices >= 3u)
+            {
+                float capPos[3]{};
+                float capNormal[3]{};
+                if (ComputeRagdollCapCentroid(render.pelvis_world_qu, cap, capPos, capNormal))
+                {
+                    StepCapBleeding(st.bleed, dt, capPos, capNormal, nullptr, burstBudget);
+                }
+            }
+        }
+    }
+
+    // 2. Active dynamic chunks with meat caps (severed limbs / dismembered pieces).
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        ChunkBleedSlotState &st = g_chunkBleeds[slot];
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) == 0 || !chunk.active ||
+            chunk.is_weapon_prop)
+        {
+            st = ChunkBleedSlotState{};
+            continue;
+        }
+        const bool hasCap = chunk.meat_cap.vertices && chunk.meat_cap.num_vertices > 0u &&
+                            chunk.meat_cap.num_indices >= 3u;
+        const bool sameChunk = st.seen && st.slotId == chunk.slot_id &&
+                               st.modelKey == chunk.model_key;
+        if (!sameChunk)
+        {
+            st = ChunkBleedSlotState{};
+            st.seen = true;
+            st.slotId = chunk.slot_id;
+            st.modelKey = chunk.model_key;
+            if (hasCap && chunk.age_sec <= 0.5)
+            {
+                const uint32_t ptrBits =
+                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(chunk.model_key));
+                const uint32_t seed = (chunk.slot_id * 2654435761u) ^ ptrBits ^ (frameSalt * 33u + 7u);
+                StartCapBleed(st.bleed, seed ? seed : (frameSalt | 1u));
+            }
+        }
+        if (hasCap && st.bleed.active)
+        {
+            float capPos[3]{};
+            float capNormal[3]{};
+            if (ComputeChunkCapCentroid(chunk, capPos, capNormal))
+            {
+                const float invDt = 1.0f / std::max(dt, 0.001f);
+                const float vel[3] = {
+                    (chunk.curr_pos_qu[0] - chunk.prev_pos_qu[0]) * invDt,
+                    (chunk.curr_pos_qu[1] - chunk.prev_pos_qu[1]) * invDt,
+                    (chunk.curr_pos_qu[2] - chunk.prev_pos_qu[2]) * invDt,
+                };
+                StepCapBleeding(st.bleed, dt, capPos, capNormal, vel, burstBudget);
+            }
+        }
+    }
+
+    // 3. Frozen chunks (settled limbs/remnants that froze while still within their bleed window).
+    const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+    for (uint32_t i = 0u; i < frozenCount; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) == 0 || !chunk.active ||
+            chunk.is_weapon_prop)
+        {
+            continue;
+        }
+        const bool hasCap = chunk.meat_cap.vertices && chunk.meat_cap.num_vertices > 0u &&
+                            chunk.meat_cap.num_indices >= 3u;
+        if (!hasCap)
+        {
+            continue;
+        }
+        auto fit = g_frozenChunkBleeds.find(chunk.slot_id);
+        if (fit == g_frozenChunkBleeds.end())
+        {
+            FrozenChunkBleedState fresh{};
+            fresh.modelKey = chunk.model_key;
+            const uint32_t ptrBits =
+                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(chunk.model_key));
+            const uint32_t seed = (chunk.slot_id * 2654435761u) ^ ptrBits ^ (frameSalt * 17u + 3u);
+            StartCapBleed(fresh.bleed, seed ? seed : (frameSalt | 1u));
+            fit = g_frozenChunkBleeds.emplace(chunk.slot_id, fresh).first;
+        }
+        FrozenChunkBleedState &st = fit->second;
+        if (st.modelKey != chunk.model_key)
+        {
+            st.modelKey = chunk.model_key;
+            const uint32_t ptrBits =
+                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(chunk.model_key));
+            const uint32_t seed = (chunk.slot_id * 2654435761u) ^ ptrBits ^ (frameSalt * 17u + 3u);
+            StartCapBleed(st.bleed, seed ? seed : (frameSalt | 1u));
+        }
+        if (st.bleed.active)
+        {
+            float capPos[3]{};
+            float capNormal[3]{};
+            if (ComputeChunkCapCentroid(chunk, capPos, capNormal))
+            {
+                StepCapBleeding(st.bleed, dt, capPos, capNormal, nullptr, burstBudget);
+            }
+        }
+    }
+    if (!g_frozenChunkBleeds.empty() && frozenCount == 0u)
+    {
+        g_frozenChunkBleeds.clear();
+    }
 }
 
 void UpdateChunkBloodTrails(void)
@@ -2054,6 +2467,11 @@ void CollectChunkViews(void)
 
 } // namespace
 
+bool QrayPhysics_IsPointInLiquid(const float posQu[3])
+{
+    return QrayPointInLiquid(posQu);
+}
+
 bool QrayPhysics_ShouldIncludeWorldSurface(const EditorSurface &surf,
                                            const D3MaterialDef *matDef,
                                            const idMaterial *engineMat)
@@ -2130,6 +2548,7 @@ void QrayPhysics_Shutdown(void)
     g_chunkViews.clear();
     g_pendingCrushedForGame.clear();
     ResetChunkTrailStates();
+    ResetSeverBleedStates();
     ResetLiquidQueryCache();
     BumpChunkFrozenEpoch();
     QR_PhysicsCore_SetWorldMesh(nullptr);
@@ -2153,6 +2572,7 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
     g_nextEntitySkinToken = 1;
     g_pendingCrushedForGame.clear();
     ResetChunkTrailStates();
+    ResetSeverBleedStates();
     ResetLiquidQueryCache();
     BumpChunkFrozenEpoch();
     QR_PhysicsCore_ClearDynamic();
@@ -2244,6 +2664,7 @@ void QrayPhysics_OnWorldFreed(void)
     g_chunkViews.clear();
     g_pendingCrushedForGame.clear();
     ResetChunkTrailStates();
+    ResetSeverBleedStates();
     ResetLiquidQueryCache();
     BumpChunkFrozenEpoch();
     QR_PhysicsCore_ClearDynamic();
@@ -2518,6 +2939,7 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
             g_entitySkinOverrides.clear();
             g_nextEntitySkinToken = 1;
             ResetChunkTrailStates();
+            ResetSeverBleedStates();
             QR_PhysicsCore_ClearDynamic();
             BumpChunkFrozenEpoch();
             g_wasPhysicsEnabled = false;
@@ -2541,6 +2963,7 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
     {
         g_activeRagdolls.clear();
         g_chunkViews.clear();
+        ResetSeverBleedStates();
         qr_chunk_impact_t staleImpact{};
         while (QR_PhysicsCore_PopChunkImpact(&staleImpact))
         {
@@ -2592,6 +3015,7 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
     QR_PhysicsCore_UpdateRagdollsSkinning(QR_MAX_ACTIVE_RAGDOLLS);
     QR_PhysicsCore_UpdateChunks(dt, QR_MAX_ACTIVE_CHUNKS);
     UpdateChunkBloodTrails();
+    UpdateSeverBleeding(dt);
     ProcessChunkBloodEvents();
 
     for (auto it = g_activeRagdolls.begin(); it != g_activeRagdolls.end();)

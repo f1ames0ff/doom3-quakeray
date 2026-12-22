@@ -1103,6 +1103,9 @@ idActor::ProjectOverlay
 ================
 */
 void idActor::ProjectOverlay( const idVec3 &origin, const idVec3 &dir, float size, const char *material ) {
+	if ( af.IsQrayActive() ) {
+		return;
+	}
 	idEntity *ent;
 	idEntity *next;
 
@@ -1115,6 +1118,18 @@ void idActor::ProjectOverlay( const idVec3 &origin, const idVec3 &dir, float siz
 				ent->ProjectOverlay( origin, dir, size, material );
 			}
 		}
+	}
+}
+
+/*
+================
+idActor::ClearQrayCorpseOverlays
+================
+*/
+void idActor::ClearQrayCorpseOverlays( void ) {
+	idAFEntity_Gibbable::ClearQrayCorpseOverlays();
+	if ( head.GetEntity() ) {
+		head.GetEntity()->ClearQrayCorpseOverlays();
 	}
 }
 
@@ -2230,7 +2245,7 @@ idActor::Gib
 ============
 */
 void idActor::Gib( const idVec3 &dir, const char *damageDefName ) {
-	// no gibbing in multiplayer - by self damage or by moving objects
+	// Doom 3 legacy gibbing is disabled; QuakeRay Jolt handles dismemberment and chunks.
 	if ( gameLocal.isMultiplayer || af.IsQrayActive() ) {
 		return;
 	}
@@ -2239,7 +2254,7 @@ void idActor::Gib( const idVec3 &dir, const char *damageDefName ) {
 		return;
 	}
 	idAFEntity_Gibbable::Gib( dir, damageDefName );
-	if ( head.GetEntity() ) {
+	if ( af.IsQrayFullDismembered() && head.GetEntity() ) {
 		head.GetEntity()->Hide();
 	}
 	StopSound( SND_CHANNEL_VOICE, false );
@@ -2662,9 +2677,6 @@ void idActor::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir
 				return;
 			}
 			Killed( inflictor, attacker, damage, dir, location );
-			if ( ( health < -20 ) && spawnArgs.GetBool( "gib" ) && damageDef->GetBool( "gib" ) ) {
-				Gib( dir, damageDefName );
-			}
 		} else {
 			Pain( inflictor, attacker, damage, dir, location );
 		}
@@ -2778,11 +2790,9 @@ idActor::SpawnGibs
 =====================
 */
 void idActor::SpawnGibs( const idVec3 &dir, const char *damageDefName ) {
-	if ( af.IsQrayActive() ) {
-		return;
-	}
-	idAFEntity_Gibbable::SpawnGibs( dir, damageDefName );
-	RemoveAttachments();
+	// Doom 3 legacy gib spawning and timed removal are disabled; QuakeRay Jolt owns chunks.
+	( void )dir;
+	( void )damageDefName;
 }
 
 /*

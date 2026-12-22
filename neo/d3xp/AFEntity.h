@@ -165,6 +165,7 @@ public:
 	virtual void			AddForce( idEntity *ent, int id, const idVec3 &point, const idVec3 &force );
 	virtual bool			Collide( const trace_t &collision, const idVec3 &velocity );
 	virtual bool			GetPhysicsToVisualTransform( idVec3 &origin, idMat3 &axis );
+	virtual void			AddDamageEffect( const trace_t &collision, const idVec3 &velocity, const char *damageDefName );
 	virtual bool			UpdateAnimationControllers( void );
 	virtual void			FreeModelDef( void );
 
@@ -316,6 +317,7 @@ public:
 	virtual void			Hide( void );
 	virtual void			Show( void );
 	virtual void			ProjectOverlay( const idVec3 &origin, const idVec3 &dir, float size, const char *material );
+	virtual void			ClearQrayCorpseOverlays( void );
 
 	virtual void			LinkCombat( void );
 	virtual void			UnlinkCombat( void );

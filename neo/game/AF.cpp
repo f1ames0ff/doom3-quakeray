@@ -1327,6 +1327,9 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 	if ( !re || !re->hModel ) {
 		return false;
 	}
+	// Doom 3 burnaway/death shader must not leak into the Jolt ragdoll/chunk owner state.
+	re->noShadow = self->spawnArgs.GetBool( "noshadows" );
+	re->shaderParms[ SHADERPARM_TIME_OF_DEATH ] = 0.0f;
 	const char *modelName = re->hModel->Name();
 	if ( !modelName || !modelName[0] ) {
 		return false;
@@ -1469,6 +1472,9 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 	physicsObj.UnlinkClip();
 	if ( self ) {
 		self->BecomeInactive( TH_PHYSICS );
+		if ( self->IsType( idAnimatedEntity::Type ) ) {
+			static_cast<idAnimatedEntity *>( self )->ClearQrayCorpseOverlays();
+		}
 	}
 
 	qrayActive = true;

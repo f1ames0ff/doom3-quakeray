@@ -8843,6 +8843,62 @@ void RunParticlesFxAndDecalsParityTests()
                "FX-08/09: spark/fire presets enable affectedByVectorFields, affectedByMedia, extinguishInLiquid");
     }
 
+    // Liquid blood presets matching Quake 1 Host new_blood=2 reference (never retro pixel squares).
+    {
+        EditorParticleEmitterDef primaryEm;
+        ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, primaryEm);
+        QrayGameplayFx_ApplyLiquidBloodPreset(primaryEm, false);
+        const QrParticleBurstInfo primaryBurst = BuildEditorBurstQuakeUnits(primaryEm, QR_NO_MATERIAL);
+        Expect(primaryEm.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   primaryBurst.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   primaryBurst.stain.kind == QR_SURFACE_STAIN_BLOOD &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT) == 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT) == 0u &&
+                   std::fabs(primaryBurst.colorStart.data[0] - 0.072f) < 1e-4f &&
+                   primaryBurst.colorStart.data[1] == 0.0f &&
+                   primaryBurst.colorStart.data[2] == 0.0f &&
+                   std::fabs(primaryBurst.stain.radius - 6.8f) < 1e-4f &&
+                   std::fabs(primaryBurst.stain.opacity - 0.68f) < 1e-4f &&
+                   std::fabs(primaryBurst.stain.wetness - 0.92f) < 1e-4f &&
+                   std::fabs(primaryBurst.stain.color.data[0] - 0.068f) < 1e-4f &&
+                   std::fabs(primaryBurst.mediumResponse.buoyancy - 1.95f) < 1e-4f &&
+                   std::fabs(primaryBurst.mediumResponse.dragScale - 2.0f) < 1e-4f,
+               "FX-BLOOD: primary blood preset uses liquid metaball renderer, linear dark-red pigment, shatter and stains");
+
+        EditorParticleEmitterDef woundEm;
+        ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, woundEm);
+        QrayGameplayFx_ApplyLiquidBloodPreset(woundEm, true);
+        const QrParticleBurstInfo woundBurst = BuildEditorBurstQuakeUnits(woundEm, QR_NO_MATERIAL);
+        Expect(woundEm.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   woundBurst.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   woundBurst.stain.kind == QR_SURFACE_STAIN_BLOOD &&
+                   (woundBurst.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u &&
+                   (woundBurst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u &&
+                   std::fabs(woundBurst.colorStart.data[0] - 0.066f) < 1e-4f &&
+                   std::fabs(woundBurst.stain.radius - 4.0f) < 1e-4f &&
+                   std::fabs(woundBurst.stain.opacity - 0.50f) < 1e-4f,
+               "FX-BLOOD: wound blood preset uses liquid metaball renderer instead of retro pixel squares");
+    }
+
+    // Wet raw-flesh cut cap gloss & random 1..3 s bleed duration helpers.
+    {
+        Expect(std::fabs(QrayDynamics_MakeWetMeatCapRoughness(0.0f) - 0.10f) < 1e-4f &&
+                   std::fabs(QrayDynamics_MakeWetMeatCapRoughness(1.0f) - 0.28f) < 1e-4f &&
+                   QrayDynamics_MakeWetMeatCapRoughness(0.5f) >= 0.10f &&
+                   QrayDynamics_MakeWetMeatCapRoughness(0.5f) <= 0.28f,
+               "FX-BLOOD: meat cap wet gloss roughness stays in glossy wet-flesh range [0.10..0.28]");
+        Expect(std::fabs(QrayGameplayFx_ScaleBleedDuration(-1.0f) - 1.0f) < 1e-4f &&
+                   std::fabs(QrayGameplayFx_ScaleBleedDuration(0.0f) - 1.0f) < 1e-4f &&
+                   std::fabs(QrayGameplayFx_ScaleBleedDuration(1.0f) - 3.0f) < 1e-4f &&
+                   std::fabs(QrayGameplayFx_ScaleBleedDuration(0.5f) - 2.0f) < 1e-4f,
+               "FX-BLOOD: sever bleeding duration helper maps random [0..1] into [1..3] seconds");
+    }
+
     // FX-09: D3MaterialDef lava/slime/water classification -> liquid medium mapping.
     {
         D3MaterialDef lavaDef;
@@ -9059,6 +9115,9 @@ textures/base_wall/tech1
                    !QrayDecal_ShouldAttachWorldProjection(1, true) &&
                    !QrayDecal_ShouldAttachWorldProjection(2, false),
                "FX-02: world projection attaches to mover entity only when single non-static entity touched");
+        Expect(QrayDecal_ShouldAttachToEntity(false) &&
+                   !QrayDecal_ShouldAttachToEntity(true),
+               "FX-02: attached decals/overlays suppressed once entity is driven by Jolt ragdoll");
 
         // Darken/additive decal straight-alpha conversion.
         uint8_t pxSrcColor[4] = { 200, 200, 200, 255 };

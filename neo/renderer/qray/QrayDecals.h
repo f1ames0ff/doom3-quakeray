@@ -428,6 +428,13 @@ inline bool QrayDecal_ShouldKeepRasterSkinnedOverlay(bool modelIsCachedDynamic)
     return modelIsCachedDynamic;
 }
 
+// Jolt ragdoll entities reuse their Doom 3 entity slot whose original skeleton was cleared
+// to T-pose; attached decals/overlays must not render or be recorded against that slot.
+inline bool QrayDecal_ShouldAttachToEntity(bool entityIsRagdoll)
+{
+    return !entityIsRagdoll;
+}
+
 // ---------------------------------------------------------------------------
 // Engine hooks.
 // ---------------------------------------------------------------------------
