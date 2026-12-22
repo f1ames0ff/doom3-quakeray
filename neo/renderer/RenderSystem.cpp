@@ -1049,3 +1049,20 @@ bool idRenderSystemLocal::UploadImage( const char *imageName, const byte *data, 
 	image->SetImageFilterAndRepeat();
 	return true;
 }
+
+/*
+===============
+idRenderSystemLocal::SetQrayScreenEffects
+===============
+*/
+void idRenderSystemLocal::SetQrayScreenEffects( const qrayScreenEffects_t &effects ) {
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayBackend_SetScreenEffects( effects.damageIntensity, effects.chromaticAberration,
+		                              effects.tintIntensity, effects.tintColor,
+		                              effects.suitIntensity, effects.waveIntensity );
+	}
+#else
+	(void)effects;
+#endif
+}

@@ -141,3 +141,17 @@ bool ResolveD3SurfaceOverrideIndexed(const D3SurfaceOverrideIndex &index,
                                      const std::string &normMatName,
                                      const float worldPos[3], float maxDistUnits,
                                      bool &outRenderEnabled, bool &outDtalEnabled);
+
+// Runtime-only lighting quality presets (never modify level YAML).
+enum class D3QualityPreset : uint8_t
+{
+    Custom = 0,
+    High = 1,
+    Balanced = 2,
+    Performance = 3,
+};
+
+bool ParseD3QualityPresetName(const char *text, D3QualityPreset &outPreset);
+const char *D3QualityPresetToString(D3QualityPreset preset);
+bool ApplyD3LightingQualityPreset(D3QualityPreset preset, QrayRuntimeBridgeState &state);
+bool IsD3QualityPresetParamName(const char *paramName);

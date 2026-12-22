@@ -1439,3 +1439,102 @@ bool ResolveD3SurfaceOverrideIndexed(const D3SurfaceOverrideIndex &index,
     outDtalEnabled = best->dtalEnabled;
     return true;
 }
+
+bool ParseD3QualityPresetName(const char *text, D3QualityPreset &outPreset)
+{
+    if (!text)
+    {
+        return false;
+    }
+    std::string lower;
+    lower.reserve(std::strlen(text));
+    for (const char *p = text; *p; ++p)
+    {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (!std::isspace(c))
+        {
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    if (lower == "custom")
+    {
+        outPreset = D3QualityPreset::Custom;
+        return true;
+    }
+    if (lower == "high")
+    {
+        outPreset = D3QualityPreset::High;
+        return true;
+    }
+    if (lower == "balanced")
+    {
+        outPreset = D3QualityPreset::Balanced;
+        return true;
+    }
+    if (lower == "performance" || lower == "perf")
+    {
+        outPreset = D3QualityPreset::Performance;
+        return true;
+    }
+    return false;
+}
+
+const char *D3QualityPresetToString(D3QualityPreset preset)
+{
+    switch (preset)
+    {
+    case D3QualityPreset::High:
+        return "high";
+    case D3QualityPreset::Balanced:
+        return "balanced";
+    case D3QualityPreset::Performance:
+        return "performance";
+    case D3QualityPreset::Custom:
+    default:
+        return "custom";
+    }
+}
+
+bool ApplyD3LightingQualityPreset(D3QualityPreset preset, QrayRuntimeBridgeState &state)
+{
+    switch (preset)
+    {
+    case D3QualityPreset::High:
+        state.settings.restirCandidates = 16.0f;
+        state.settings.shadowRays = 2u;
+        state.settings.neeSamples = 1.0f;
+        state.settings.restirAdaptive = true;
+        state.host.secondBounceOverride = -1;
+        return true;
+    case D3QualityPreset::Balanced:
+        state.settings.restirCandidates = 8.0f;
+        state.settings.shadowRays = 1u;
+        state.settings.neeSamples = 1.0f;
+        state.settings.restirAdaptive = true;
+        state.host.secondBounceOverride = -1;
+        return true;
+    case D3QualityPreset::Performance:
+        state.settings.restirCandidates = 6.0f;
+        state.settings.shadowRays = 1u;
+        state.settings.neeSamples = 1.0f;
+        state.settings.restirAdaptive = true;
+        state.host.secondBounceOverride = 0;
+        return true;
+    case D3QualityPreset::Custom:
+    default:
+        return false;
+    }
+}
+
+bool IsD3QualityPresetParamName(const char *paramName)
+{
+    if (!paramName)
+    {
+        return false;
+    }
+    return std::strcmp(paramName, "qray_restir_candidates") == 0 ||
+           std::strcmp(paramName, "qray_shadowrays") == 0 ||
+           std::strcmp(paramName, "qray_nee_samples") == 0 ||
+           std::strcmp(paramName, "qray_restir_adaptive") == 0 ||
+           std::strcmp(paramName, "qray_second_bounce") == 0;
+}

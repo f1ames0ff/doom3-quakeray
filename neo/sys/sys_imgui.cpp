@@ -604,7 +604,12 @@ bool ShouldShowCursor()
 
 void EndFrame()
 {
-	if (openImguiWindows == 0 && !haveNewFrame)
+#ifdef D3_QUAKERAY
+	const bool profilerOverlayActive = R_UseQuakeRay() && QrayProfiler_IsOverlayEnabled();
+#else
+	const bool profilerOverlayActive = false;
+#endif
+	if (openImguiWindows == 0 && !haveNewFrame && !profilerOverlayActive)
 		return;
 
 	// I think this can happen if we're not coming from idCommon::Frame() but screenshot or sth

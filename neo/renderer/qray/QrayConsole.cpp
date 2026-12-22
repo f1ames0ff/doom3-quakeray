@@ -1127,6 +1127,10 @@ void RegisterAllGroupCommands()
 
 } // namespace
 
+idCVar r_qrayQualityPreset(
+    "r_qrayQualityPreset", "custom", CVAR_RENDERER | CVAR_ARCHIVE,
+    "Runtime lighting quality preset: high, balanced, performance, custom (never modifies level YAML)");
+
 void QrayConsole_Init(void)
 {
     if (g_initialized)
@@ -1213,6 +1217,16 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
         runtime.sun = state.sun;
     }
 
+    D3QualityPreset activePreset = D3QualityPreset::Custom;
+    if (ParseD3QualityPresetName(r_qrayQualityPreset.GetString(), activePreset) &&
+        activePreset != D3QualityPreset::Custom)
+    {
+        ApplyD3LightingQualityPreset(activePreset, state);
+        runtime.settings = state.settings;
+        runtime.sun = state.sun;
+        r_qrayQualityPreset.ClearModified();
+    }
+
     g_debugDrawFlags = state.host.debugDrawFlags;
     g_secondBounceOverride = state.host.secondBounceOverride;
 
@@ -1237,6 +1251,40 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
     bool needDtalRebuild = false;
     bool needStaticRebuild = false;
     bool upscalerChanged = false;
+    bool presetAppliedThisFrame = false;
+
+    if (r_qrayQualityPreset.IsModified())
+    {
+        D3QualityPreset preset = D3QualityPreset::Custom;
+        const bool parsed = ParseD3QualityPresetName(r_qrayQualityPreset.GetString(), preset);
+        r_qrayQualityPreset.ClearModified();
+        if (!parsed)
+        {
+            if (common)
+            {
+                common->Warning("QuakeRay: invalid r_qrayQualityPreset '%s' (expected high, balanced, performance, custom)\n",
+                                r_qrayQualityPreset.GetString());
+            }
+            r_qrayQualityPreset.SetString("custom");
+            r_qrayQualityPreset.ClearModified();
+        }
+        else if (preset != D3QualityPreset::Custom &&
+                 ApplyD3LightingQualityPreset(preset, state))
+        {
+            anyChanged = true;
+            presetAppliedThisFrame = true;
+            r_qrayQualityPreset.SetString(D3QualityPresetToString(preset));
+            r_qrayQualityPreset.ClearModified();
+            if (common)
+            {
+                common->Printf("QuakeRay: lighting quality preset '%s' applied (candidates=%.0f shadowRays=%u secondBounce=%d)\n",
+                               D3QualityPresetToString(preset),
+                               state.settings.restirCandidates,
+                               state.settings.shadowRays,
+                               state.host.secondBounceOverride);
+            }
+        }
+    }
 
     for (const char *legacyName : kLegacyCvarNames)
     {
@@ -1273,6 +1321,11 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
                 std::strcmp(desc.cvarName, "qray_upscale_dlss") == 0)
             {
                 upscalerChanged = true;
+            }
+            if (!presetAppliedThisFrame && IsD3QualityPresetParamName(desc.cvarName))
+            {
+                r_qrayQualityPreset.SetString("custom");
+                r_qrayQualityPreset.ClearModified();
             }
         }
         else if (common)

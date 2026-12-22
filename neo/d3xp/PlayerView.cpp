@@ -511,7 +511,9 @@ void idPlayerView::SingleView( idUserInterface *hud, const renderView_t *view ) 
 		}
 
 		gameRenderWorld->RenderScene( &portalView );
-		renderSystem->CaptureRenderToImage( "_currentRender" );
+		if ( idStr::Icmp( cvarSystem->GetCVarString( "r_backend" ), "opengl" ) == 0 ) {
+			renderSystem->CaptureRenderToImage( "_currentRender" );
+		}
 
 		hackedView.forceUpdate = true;				// FIX: for smoke particles not drawing when portalSky present
 	}
@@ -690,6 +692,71 @@ idPlayerView::RenderPlayerView
 */
 void idPlayerView::RenderPlayerView( idUserInterface *hud ) {
 	const renderView_t *view = player->GetRenderView();
+	const bool isQray = ( idStr::Icmp( cvarSystem->GetCVarString( "r_backend" ), "opengl" ) != 0 );
+
+	if ( isQray ) {
+		qrayScreenEffects_t fx = {};
+		fx.tintColor[0] = 1.0f;
+		fx.tintColor[1] = 1.0f;
+		fx.tintColor[2] = 1.0f;
+
+		if ( !g_skipViewEffects.GetBool() ) {
+			if ( g_doubleVision.GetBool() && gameLocal.fast.time < dvFinishTime ) {
+				const float dvStrength = idMath::ClampFloat( 0.0f, 1.0f, ( dvFinishTime - gameLocal.fast.time ) / 500.0f );
+				fx.damageIntensity = Max( fx.damageIntensity, dvStrength );
+				fx.chromaticAberration = Max( fx.chromaticAberration, 0.45f * dvStrength + 0.15f );
+			}
+			if ( lastDamageTime > 0.0f ) {
+				const float sinceDmg = MS2SEC( gameLocal.slow.time ) - lastDamageTime;
+				if ( sinceDmg >= 0.0f && sinceDmg < 0.6f ) {
+					const float pulse = 1.0f - ( sinceDmg / 0.6f );
+					fx.damageIntensity = Max( fx.damageIntensity, 0.65f * pulse );
+					fx.chromaticAberration = Max( fx.chromaticAberration, 0.40f * pulse );
+				}
+			}
+#ifdef _D3XP
+			if ( player->PowerUpActive( ENVIROSUIT ) ) {
+				fx.suitIntensity = 1.0f;
+			}
+			if ( !gameLocal.inCinematic && !gameLocal.isMultiplayer ) {
+				if ( player->PowerUpActive( BERSERK ) ) {
+					fx.tintIntensity = Max( fx.tintIntensity, 0.25f );
+					fx.tintColor[0] = 1.0f;
+					fx.tintColor[1] = 0.12f;
+					fx.tintColor[2] = 0.08f;
+					fx.chromaticAberration = Max( fx.chromaticAberration, 0.35f );
+					fx.waveIntensity = Max( fx.waveIntensity, 0.25f );
+				} else if ( player->PowerUpActive( HELLTIME ) || player->PowerUpActive( INVULNERABILITY ) ) {
+					fx.tintIntensity = Max( fx.tintIntensity, 0.20f );
+					fx.tintColor[0] = 1.0f;
+					fx.tintColor[1] = 0.25f;
+					fx.tintColor[2] = 0.10f;
+					fx.chromaticAberration = Max( fx.chromaticAberration, 0.30f );
+					fx.waveIntensity = Max( fx.waveIntensity, 0.20f );
+				}
+			}
+#endif
+			if ( player->GetInfluenceMaterial() || player->GetInfluenceEntity() ) {
+				float pct = 1.0f;
+				if ( player->GetInfluenceEntity() ) {
+					const float distance = ( player->GetInfluenceEntity()->GetPhysics()->GetOrigin() - player->GetPhysics()->GetOrigin() ).Length();
+					if ( player->GetInfluenceRadius() != 0.0f && distance < player->GetInfluenceRadius() ) {
+						pct = 1.0f - idMath::ClampFloat( 0.0f, 1.0f, distance / player->GetInfluenceRadius() );
+					}
+				}
+				fx.chromaticAberration = Max( fx.chromaticAberration, 0.45f * pct );
+				fx.waveIntensity = Max( fx.waveIntensity, 0.40f * pct );
+				if ( fx.tintIntensity <= 0.0f ) {
+					fx.tintIntensity = 0.18f * pct;
+					fx.tintColor[0] = 0.9f;
+					fx.tintColor[1] = 0.45f;
+					fx.tintColor[2] = 0.3f;
+				}
+			}
+		}
+
+		renderSystem->SetQrayScreenEffects( fx );
+	}
 
 	SingleView( hud, view );
 	ScreenFade();
@@ -1728,16 +1795,18 @@ void FullscreenFXManager::Initialize( idPlayerView *pv ) {
 	CreateFX( "influencevision", "influencevision", 1000 );
 	CreateFX( "bloom", "bloom", 0 );
 
-	// pre-cache the texture grab so we dont hitch
-	renderSystem->CropRenderSize( 512, 512, true );
-	renderSystem->CaptureRenderToImage( "_accum" );
-	renderSystem->UnCrop();
+	// pre-cache the texture grab so we dont hitch (OpenGL only; QuakeRay uses native GPU post-effects)
+	if ( idStr::Icmp( cvarSystem->GetCVarString( "r_backend" ), "opengl" ) == 0 ) {
+		renderSystem->CropRenderSize( 512, 512, true );
+		renderSystem->CaptureRenderToImage( "_accum" );
+		renderSystem->UnCrop();
 
-	renderSystem->CropRenderSize( 512, 256, true );
-	renderSystem->CaptureRenderToImage( "_scratch" );
-	renderSystem->UnCrop();
+		renderSystem->CropRenderSize( 512, 256, true );
+		renderSystem->CaptureRenderToImage( "_scratch" );
+		renderSystem->UnCrop();
 
-	renderSystem->CaptureRenderToImage( "_currentRender" );
+		renderSystem->CaptureRenderToImage( "_currentRender" );
+	}
 }
 
 /*
@@ -1798,6 +1867,12 @@ FullscreenFXManager::Process
 ==================
 */
 void FullscreenFXManager::Process( const renderView_t *view ) {
+	if ( idStr::Icmp( cvarSystem->GetCVarString( "r_backend" ), "opengl" ) != 0 ) {
+		// QuakeRay replaces copy-render fullscreen FX with native GPU post-effects.
+		gameRenderWorld->RenderScene( view );
+		return;
+	}
+
 	bool allpass = false;
 
 	if ( g_testFullscreenFX.GetInteger() == -2 ) {

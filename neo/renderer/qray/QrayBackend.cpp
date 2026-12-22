@@ -19,12 +19,15 @@
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayProfiler.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3EditorAdapter.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
+#include "renderer/qray/D3ScreenEffects.h"
 #include "renderer/qray/D3SpatialHelpers.h"
+#include "renderer/qray/D3WorkerPool.h"
 #include "sys/sys_imgui.h"
 #include "sys/qray_surface_x11.h"
 
@@ -54,6 +57,8 @@ idCVar r_backend("r_backend", "qray", CVAR_RENDERER | CVAR_ARCHIVE,
                  "rendering backend: qray (Vulkan path tracer) or opengl");
 idCVar r_qrayNoTextures("r_qrayNoTextures", "0", CVAR_RENDERER,
                         "render QuakeRay lighting with flat white albedo (gray mode)");
+idCVar r_qrayLegacyCopyRender("r_qrayLegacyCopyRender", "0", CVAR_RENDERER | CVAR_ARCHIVE,
+                              "allow legacy RC_COPY_RENDER framebuffer readbacks (0=disabled, use native RT post-effects)");
 
 namespace
 {
@@ -68,6 +73,7 @@ bool g_presentFallbackLogged = false;
 bool g_cmdRegistered = false;
 bool g_inExecuteBackEnd = false;
 D3SingleSlotWorker g_acquireWorker;
+D3ParallelWorkerPool g_uploadWorkerPool;
 
 struct ScopedBackEndGuard
 {
@@ -93,6 +99,10 @@ struct Main3DViewSnapshot
 Main3DViewSnapshot g_main3DView;
 
 EditorFrameParams g_frameParams;
+D3QrayScreenPostState g_screenEffects;
+QrPostEffectsGameplayFeedback g_frameGameplayFeedback{};
+QrPostEffectColorTint g_frameColorTint{};
+QrPostEffectWaves g_frameWaves{};
 float g_prevFrameTime = -1.0f;
 int g_prevViewId = -1;
 
@@ -117,6 +127,7 @@ struct CpuBackEndStageTimings
 };
 
 CpuBackEndStageTimings g_cpuStageTimings;
+D3CullingStats g_lastCullingStats{};
 
 double ElapsedMs(std::chrono::steady_clock::time_point start,
                  std::chrono::steady_clock::time_point end)
@@ -258,6 +269,15 @@ void Cmd_QrayStats_f(const idCmdArgs &args)
                    g_cpuStageTimings.physMs, g_cpuStageTimings.lightsMs,
                    g_cpuStageTimings.fxMs, g_cpuStageTimings.audioMs,
                    g_cpuStageTimings.drawMs);
+    common->Printf("  Cull: stDtal=%u/%u dynDtal=%u/%u authL=%u/%u d3L=%u/%u ov=%u/%u dyn=%u/%u offSkinSkip=%u fx=%u/%u\n",
+                   g_lastCullingStats.keptStaticDtal, g_lastCullingStats.totalStaticDtal,
+                   g_lastCullingStats.keptDynDtal, g_lastCullingStats.totalDynDtal,
+                   g_lastCullingStats.keptAuthoredLights, g_lastCullingStats.totalAuthoredLights,
+                   g_lastCullingStats.keptD3Lights, g_lastCullingStats.totalD3Lights,
+                   g_lastCullingStats.keptStaticOverlays, g_lastCullingStats.totalStaticOverlays,
+                   g_lastCullingStats.keptDynEntities, g_lastCullingStats.totalDynEntities,
+                   g_lastCullingStats.skippedOffscreenSkin,
+                   g_lastCullingStats.keptFx, g_lastCullingStats.totalFx);
     common->Printf("  Profiler: overlay=%d tab=%d record=%d scopes=%u counters=%u\n",
                    QrayProfiler_IsOverlayEnabled() ? 1 : 0, QrayProfiler_GetTab(),
                    qrProfilerRecordActive() == QR_TRUE ? 1 : 0,
@@ -862,6 +882,10 @@ void EndQrayFrameWorld3D()
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
     ApplyHostSkyAndFogFrameOverrides(runtime, drawInfo);
+    ApplyD3ScreenEffectsToPostParams(g_screenEffects, g_frameGameplayFeedback,
+                                     g_frameColorTint, g_frameWaves,
+                                     &g_frameParams.chromaticAberration,
+                                     g_frameParams.postEffects);
     g_frameParams.reflectRefract.glassParticles =
         QrayEffects_GetGlassParticlesEnabled() ? 1u : 0u;
     float customMinLum = 0.0f;
@@ -905,6 +929,7 @@ void EndQrayFrameWorld3D()
     g_frameStarted = false;
     g_main3DViewUploadedThisFrame = false;
     g_main3DView.active = false;
+    g_screenEffects = D3QrayScreenPostState{};
     QrayGpuContext_DrainCompletedCaptures();
     QrayGpuContext_SyncHooksAfterFrame(g_instance);
 }
@@ -1038,12 +1063,20 @@ void ConfigureDynamicBlasControls(QrInstance inst)
 
 bool BatchHasCopyRender(const emptyCommand_t *cmds)
 {
+    if (!r_qrayLegacyCopyRender.GetBool())
+    {
+        return false;
+    }
     for (const emptyCommand_t *scout = cmds; scout;
          scout = reinterpret_cast<const emptyCommand_t *>(scout->next))
     {
         if (scout->commandId == RC_COPY_RENDER)
         {
-            return true;
+            const copyRenderCommand_t *copyCmd = reinterpret_cast<const copyRenderCommand_t *>(scout);
+            if (copyCmd->image && !ShouldIgnoreQrayCopyRenderTarget(copyCmd->image->imgName.c_str()))
+            {
+                return true;
+            }
         }
     }
     return false;
@@ -1051,8 +1084,13 @@ bool BatchHasCopyRender(const emptyCommand_t *cmds)
 
 void HandleCopyRenderCommand(const void *rawCmd)
 {
+    if (!r_qrayLegacyCopyRender.GetBool())
+    {
+        return;
+    }
     const copyRenderCommand_t *copyCmd = static_cast<const copyRenderCommand_t *>(rawCmd);
-    if (!copyCmd->image || copyCmd->imageWidth <= 0 || copyCmd->imageHeight <= 0)
+    if (!copyCmd->image || copyCmd->imageWidth <= 0 || copyCmd->imageHeight <= 0 ||
+        ShouldIgnoreQrayCopyRenderTarget(copyCmd->image->imgName.c_str()))
     {
         return;
     }
@@ -1225,6 +1263,7 @@ bool QrayBackend_Init(void)
     ConfigureDynamicBlasControls(g_instance);
     QrayProfiler_Init();
     g_acquireWorker.Start();
+    g_uploadWorkerPool.Start();
 
     const bool hasFsr4Up =
         qrIsRenderUpscaleTechniqueAvailable(g_instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
@@ -1281,6 +1320,7 @@ void QrayBackend_Shutdown(void)
     QrayPhysics_Shutdown();
     if (!g_instance)
     {
+        g_uploadWorkerPool.Stop();
         g_acquireWorker.Stop();
         QrayGpuContext_Shutdown(nullptr);
         QrayScene_DestroyGpuResources();
@@ -1294,6 +1334,7 @@ void QrayBackend_Shutdown(void)
         EndQrayFrameUiOnly();
     }
 
+    g_uploadWorkerPool.Stop();
     g_acquireWorker.Stop();
     // Release host NVRHI resources, remove GPU frame hooks and invalidate the borrowed context
     // before destroying SDK resources and the QrInstance.
@@ -1343,13 +1384,85 @@ uint32_t QrayBackend_GetWhiteMaterial(void)
     return g_whiteMaterial;
 }
 
+D3ParallelWorkerPool &QrayBackend_GetUploadWorkerPool(void)
+{
+    return g_uploadWorkerPool;
+}
+
 void QrayBackend_ClearViewPose(void)
 {
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
     g_main3DViewUploadedThisFrame = false;
+    g_screenEffects = D3QrayScreenPostState{};
     g_prevFrameTime = -1.0f;
     g_prevViewId = -1;
+}
+
+void QrayBackend_SetScreenEffects(float damageIntensity, float chromaticAberration,
+                                  float tintIntensity, const float tintColor[3],
+                                  float suitIntensity, float waveIntensity)
+{
+    g_screenEffects.damageIntensity = damageIntensity;
+    g_screenEffects.chromaticAberration = chromaticAberration;
+    g_screenEffects.tintIntensity = tintIntensity;
+    if (tintColor)
+    {
+        g_screenEffects.tintColor[0] = tintColor[0];
+        g_screenEffects.tintColor[1] = tintColor[1];
+        g_screenEffects.tintColor[2] = tintColor[2];
+    }
+    else
+    {
+        g_screenEffects.tintColor[0] = 1.0f;
+        g_screenEffects.tintColor[1] = 1.0f;
+        g_screenEffects.tintColor[2] = 1.0f;
+    }
+    g_screenEffects.suitIntensity = suitIntensity;
+    g_screenEffects.waveIntensity = waveIntensity;
+}
+
+void QrayBackend_PrewarmCommonUiMaterials(void)
+{
+    if (!g_instance || !declManager)
+    {
+        return;
+    }
+    static const char *const kCommonUiMaterials[] = {
+        "genericDamage",
+        "leftSlash",
+        "rightSlash",
+        "toxinDamage",
+        "textures/decals/tunnel",
+        "textures/decals/berserk",
+        "textures/decals/bloodspray",
+        "armorViewEffect",
+    };
+    for (const char *matName : kCommonUiMaterials)
+    {
+        const idMaterial *mat = declManager->FindMaterial(matName, false);
+        if (!mat)
+        {
+            continue;
+        }
+        const int numStages = mat->GetNumStages();
+        for (int s = 0; s < numStages; ++s)
+        {
+            const shaderStage_t *st = mat->GetStage(s);
+            if (!st || st->texture.cinematic || !st->texture.image)
+            {
+                continue;
+            }
+            const idImage *img = st->texture.image;
+            if (img->type == TT_CUBIC || img == globalImages->scratchImage ||
+                img == globalImages->scratchImage2 || img == globalImages->currentRenderImage ||
+                img == globalImages->currentDepthImage)
+            {
+                continue;
+            }
+            QrayBackend_EnsureImageMaterial(st->texture.image);
+        }
+    }
 }
 
 void QrayBackend_SetSmokeWindDirection(const float dir[3])
@@ -1639,6 +1752,12 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     g_prevFrameTime = vd->floatTime;
                     g_prevViewId = currentViewId;
 
+                    static std::vector<uint64_t> s_reachIds;
+                    static std::vector<float> s_reachMeters;
+                    s_reachIds.clear();
+                    s_reachMeters.clear();
+                    g_lastCullingStats = D3CullingStats{};
+
                     const auto t0 = std::chrono::steady_clock::now();
                     const bool nativeCubemapActive =
                         runtime.settings.skyType == QR_SKY_TYPE_CUBEMAP &&
@@ -1649,7 +1768,8 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                         runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, rayEnvelopeQu);
                     }
                     runtime.UploadSun(g_instance);
-                    runtime.UploadLights(g_instance, vd->floatTime, true);
+                    QrayScene_UploadAuthoredLights(g_instance, vd, vd->floatTime, true,
+                                                   s_reachIds, s_reachMeters, &g_lastCullingStats);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
@@ -1657,22 +1777,24 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     QrayPhysics_StepAndUpload(frameDt);
                     const auto t2 = std::chrono::steady_clock::now();
 
-                    QrayDynamics_UploadView(vd);
+                    QrayDynamics_UploadView(vd, &g_lastCullingStats);
                     const std::vector<EditorEmissiveLight> &dynEmissiveLights =
                         QrayDynamics_GetEmissiveLights();
-                    runtime.UploadEmissiveLights(
-                        g_instance, vd->floatTime,
-                        dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights);
+                    QrayScene_UploadEmissiveLights(
+                        g_instance, vd, vd->floatTime,
+                        dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights,
+                        s_reachIds, s_reachMeters, &g_lastCullingStats);
                     const auto t3 = std::chrono::steady_clock::now();
 
-                    QrayLights_UploadView(vd);
+                    QrayLights_UploadView(vd, &s_reachIds, &s_reachMeters, &g_lastCullingStats);
                     const auto t4 = std::chrono::steady_clock::now();
 
                     // Strict Section 2 FX upload order (particles-fx-and-decals.md):
                     // 1. Surface decals FIRST (PBR decals, world overlays, clipped raster decals)
                     QrayDecals_UploadView(vd);
-                    runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
-                    QrayEffects_BeginViewAndUploadDecals(vd);
+                    QrayScene_UploadWorldOverlays(g_instance, vd, cam, vd->floatTime,
+                                                  &g_lastCullingStats);
+                    QrayEffects_BeginViewAndUploadDecals(vd, &g_lastCullingStats);
                     // 2. World translucent FX / beams / additive shells
                     QrayEffects_UploadWorldFxPass(vd);
                     // 3. Lit raster particles

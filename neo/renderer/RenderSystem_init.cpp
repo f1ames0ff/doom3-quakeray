@@ -45,6 +45,7 @@ If you have questions concerning this license or the applicable additional terms
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayGpuContext.h"
+#include "renderer/qray/QrayScene.h"
 #include <qray/qray.h>
 #endif
 
@@ -2596,6 +2597,11 @@ idRenderSystemLocal::EndLevelLoad
 void idRenderSystemLocal::EndLevelLoad( void ) {
 	renderModelManager->EndLevelLoad();
 	globalImages->EndLevelLoad();
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayScene_OnEndLevelLoad( tr.primaryWorld );
+	}
+#endif
 	if ( r_forceLoadImages.GetBool() ) {
 		RB_ShowImages();
 	}

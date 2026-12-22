@@ -22,6 +22,10 @@ namespace
 struct QrayImGuiBackendState
 {
     std::unordered_set<QrMaterial> ownedMaterials;
+    std::vector<QrVertex> viewVertsScratch;
+    std::vector<uint32_t> viewIndicesScratch;
+    std::vector<QrVertex> imguiVertsScratch;
+    std::vector<uint32_t> imguiIndicesScratch;
 };
 
 QrayImGuiBackendState g_imguiState;
@@ -215,8 +219,8 @@ void QrayUi_SubmitViewDef(const void *rawViewDef)
         -1.0f, -1.0f, 0.0f, 1.0f,
     };
 
-    std::vector<QrVertex> qrVerts;
-    std::vector<uint32_t> qrIndices;
+    std::vector<QrVertex> &qrVerts = g_imguiState.viewVertsScratch;
+    std::vector<uint32_t> &qrIndices = g_imguiState.viewIndicesScratch;
 
     for (int i = 0; i < vd->numDrawSurfs; ++i)
     {
@@ -524,6 +528,10 @@ void QrayUi_DestroyGpuResources(void)
         }
     }
     g_imguiState.ownedMaterials.clear();
+    g_imguiState.viewVertsScratch.clear();
+    g_imguiState.viewIndicesScratch.clear();
+    g_imguiState.imguiVertsScratch.clear();
+    g_imguiState.imguiIndicesScratch.clear();
 
     if (ImGui::GetCurrentContext())
     {
@@ -595,8 +603,8 @@ void QrayUi_RenderImGui(ImDrawData *drawData)
     const ImVec2 clipOff = drawData->DisplayPos;
     const ImVec2 clipScale = drawData->FramebufferScale;
 
-    std::vector<QrVertex> qrVerts;
-    std::vector<uint32_t> qrIndices;
+    std::vector<QrVertex> &qrVerts = g_imguiState.viewVertsScratch;
+    std::vector<uint32_t> &qrIndices = g_imguiState.viewIndicesScratch;
 
     for (const ImDrawList *drawList : drawData->CmdLists)
     {
@@ -660,15 +668,38 @@ void QrayUi_RenderImGui(ImDrawData *drawData)
             }
 
             qrIndices.resize(static_cast<size_t>(pcmd->ElemCount));
+            uint32_t minIdx = UINT32_MAX;
+            uint32_t maxIdx = 0u;
             for (uint32_t k = 0; k < pcmd->ElemCount; ++k)
             {
-                qrIndices[k] = static_cast<uint32_t>(idxData[pcmd->IdxOffset + k]) + pcmd->VtxOffset;
+                const uint32_t absIdx =
+                    static_cast<uint32_t>(idxData[pcmd->IdxOffset + k]) + pcmd->VtxOffset;
+                qrIndices[k] = absIdx;
+                if (absIdx < minIdx)
+                {
+                    minIdx = absIdx;
+                }
+                if (absIdx > maxIdx)
+                {
+                    maxIdx = absIdx;
+                }
+            }
+            if (minIdx > maxIdx || maxIdx >= qrVerts.size())
+            {
+                continue;
+            }
+            if (minIdx > 0u)
+            {
+                for (uint32_t &idx : qrIndices)
+                {
+                    idx -= minIdx;
+                }
             }
 
             QrRasterizedGeometryUploadInfo uploadInfo{};
             uploadInfo.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN;
-            uploadInfo.vertexCount = static_cast<uint32_t>(qrVerts.size());
-            uploadInfo.pVertices = qrVerts.data();
+            uploadInfo.vertexCount = (maxIdx - minIdx) + 1u;
+            uploadInfo.pVertices = qrVerts.data() + minIdx;
             uploadInfo.indexCount = static_cast<uint32_t>(qrIndices.size());
             uploadInfo.pIndices = qrIndices.data();
             FillIdentityTransform(uploadInfo.transform);
