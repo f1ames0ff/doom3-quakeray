@@ -42,7 +42,14 @@ inline int QrayBackend_SelectPrimaryWorldViewIndex(const uint32_t *commandIds,
 extern idCVar r_backend;
 
 // Latched backend selector initialized in R_InitOpenGL() from r_backend ("qray" default vs "opengl").
+#ifdef D3_QUAKERAY
 bool R_UseQuakeRay(void);
+#else
+inline bool R_UseQuakeRay(void)
+{
+    return false;
+}
+#endif
 void QrayBackend_LatchFromCvar(void);
 
 // Implemented in sys/linux/main.cpp and sys/glimp.cpp

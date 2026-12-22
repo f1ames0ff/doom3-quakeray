@@ -39,8 +39,8 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "renderer/tr_local.h"
 #include "renderer/qray/D3FrontendPolicy.h"
-#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
+#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayDynamics.h"
 #endif
 
