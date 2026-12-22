@@ -19,8 +19,15 @@ void QrayAudio_DetachSource(ALuint source);
 void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float floatTimeSec);
 void QrayAudio_TickEfxAudioThread(float dtSec);
 bool QrayAudio_ApplyVoiceAcoustic(ALuint source, int slotIndex, bool isGlobalOrOmni, bool isStereo,
-                                  bool mapHasNativeEfx, float distMeters, float maxDistMeters,
-                                  bool enviroSuit);
+                                  bool isUi, int sourceClass, bool mapHasNativeEfx, float distMeters,
+                                  float maxDistMeters, bool enviroSuit, float baseGain,
+                                  const float listenerPosQu[3], const float sourcePosQu[3]);
+int  QrayAudio_ClassifyShaderName(const char *shaderName);
+float QrayAudio_QueryWallOcclusion(const float listenerPosQu[3], const float sourcePosQu[3],
+                                   int &outAcrossWater);
+void QrayAudio_GetAudioTelemetry(float *outRoomSizeM, float *outDecayTime, float *outWetGain,
+                                 float *outSkyFraction, int *outUnderwater, int *outAvailable,
+                                 int *outActive);
 bool QrayAudio_ShouldResetDevice(void);
 void QrayAudio_ClearResetModified(void);
 

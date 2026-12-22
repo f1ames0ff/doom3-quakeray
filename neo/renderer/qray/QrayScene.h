@@ -25,6 +25,10 @@ extern idCVar r_qrayConfigPath;
 float QrayScene_GetMinLuminance(void);
 bool QrayScene_HasCustomMinLuminance(float *outValue);
 const char *QrayScene_GetTonemapName(void);
+const char *QrayScene_GetTonemapMenuLabel(void);
+void QrayScene_StepTonemapMenu(int dir);
+int QrayScene_QueryCameraMediaType(const float eyePosQu[3]);
+int QrayScene_QueryPointLiquidKind(const float posQu[3], float *outSurfaceZ = nullptr);
 
 // Static world scene bridge (shared EditorSceneRuntime static pipeline between dhewm3 and editor).
 void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFilename);

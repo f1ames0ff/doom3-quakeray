@@ -29,6 +29,8 @@ If you have questions concerning this license or the applicable additional terms
 #ifndef __TR_LOCAL_H__
 #define __TR_LOCAL_H__
 
+#include <cstdint>
+
 class idScreenRect; // yay for include recursion
 
 #include "renderer/Image.h"
@@ -201,6 +203,7 @@ public:
 
 	idRenderWorldLocal *	world;
 	int						index;					// in world lightdefs
+	uint64_t				qrayUniqueId;			// persistent QuakeRay light uniqueID (0x5000... range)
 
 	int						areaNum;				// if not -1, we may be able to cull all the light's
 													// interactions if !viewDef->connectedAreas[areaNum]

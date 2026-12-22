@@ -13,6 +13,7 @@
 #include <qray/audio_efx.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -39,12 +40,13 @@ bool g_cmdRegistered = false;
 ALCdevice *g_activeDevice = nullptr;
 
 std::mutex g_probeMutex;
+std::mutex g_traceMutex;
 QrAudioRoomProbe g_latestProbe{};
 bool g_hasLastProbe = false;
 float g_lastProbePos[3] = {};
 float g_lastProbeTime = -1000.0f;
 
-// Main-thread only: cached AABB acceleration over static EditorScene::surfaces.
+// Cached AABB acceleration over static EditorScene::surfaces (guarded by g_traceMutex).
 D3SceneRayAccelerator g_audioAccel;
 
 void Cmd_QrayAudioStatus_f(const idCmdArgs &)
@@ -82,9 +84,10 @@ void Cmd_QrayAudioStatus_f(const idCmdArgs &)
     common->Printf("  EFX: available=%d active=%d mode=%d roomSize=%.2fm skyFrac=%.2f decay=%.2fs wetGain=%.2f underwater=%d\n",
                    st.available, st.active, st.mode, st.room_size_m, st.sky_fraction,
                    st.decay_time, st.wet_gain, st.underwater);
-    common->Printf("  Probe: valid=%d mean=%.2fm median=%.2fm skyFrac=%.2f overrideNativeEfx=%d\n",
+    common->Printf("  Probe: valid=%d mean=%.2fm median=%.2fm skyFrac=%.2f underwater=%d overrideNativeEfx=%d\n",
                    probeCopy.valid, probeCopy.mean_dist_m, probeCopy.median_dist_m,
-                   probeCopy.sky_fraction, s_qrayAcousticsOverride.GetBool() ? 1 : 0);
+                   probeCopy.sky_fraction, probeCopy.underwater,
+                   s_qrayAcousticsOverride.GetBool() ? 1 : 0);
 }
 
 QrAudioEfxConfig BuildCurrentEfxConfig()
@@ -92,7 +95,7 @@ QrAudioEfxConfig BuildCurrentEfxConfig()
     QrAudioEfxConfig cfg{};
     cfg.mode = std::clamp(s_qrayAcousticsMode.GetInteger(), 0, 2);
     cfg.reverb_gain = 1.0f;
-    cfg.enable_occlusion = 0;
+    cfg.enable_occlusion = 1;
     cfg.enable_underwater = 1;
     return cfg;
 }
@@ -231,7 +234,10 @@ void QrayAudio_OnMapUnload(void)
         g_hasLastProbe = false;
         g_lastProbeTime = -1000.0f;
     }
-    g_audioAccel = D3SceneRayAccelerator{};
+    {
+        std::lock_guard<std::mutex> traceLock(g_traceMutex);
+        g_audioAccel = D3SceneRayAccelerator{};
+    }
     if (g_efx.available)
     {
         qrAudioEfxReset(&g_efx);
@@ -269,7 +275,16 @@ void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float 
     {
         std::lock_guard<std::mutex> lock(g_probeMutex);
         g_latestProbe.valid = 0;
+        g_latestProbe.underwater = 0;
         return;
+    }
+
+    const int mediaType = QrayScene_QueryCameraMediaType(listenerOriginQu);
+    const int underwaterNow =
+        (mediaType != static_cast<int>(QR_MEDIA_TYPE_VACUUM)) ? 1 : 0;
+    {
+        std::lock_guard<std::mutex> lock(g_probeMutex);
+        g_latestProbe.underwater = underwaterNow;
     }
 
     const EditorSceneRuntime &rt = QrayScene_GetRuntime();
@@ -290,37 +305,40 @@ void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float 
         return;
     }
 
-    if (g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
-        g_audioAccel.surfaceCount != rt.scene.surfaces.size())
-    {
-        BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
-    }
-
     float distsM[QR_AUDIO_PROBE_RAYS]{};
     int   isSky[QR_AUDIO_PROBE_RAYS]{};
     constexpr float kProbeMaxDistQu = 26.0f * kEditorUnitsPerMeter; // 1040 Quake units (>24m clamp)
 
-    for (int i = 0; i < QR_AUDIO_PROBE_RAYS; ++i)
     {
-        float dir[3]{};
-        qrAudioGetProbeRayDir(i, dir);
-        D3SceneProbeHit hit;
-        if (ProbeD3EditorSceneRayFast(rt.scene, g_audioAccel, listenerOriginQu, dir,
-                                      kProbeMaxDistQu, hit, true))
+        std::lock_guard<std::mutex> traceLock(g_traceMutex);
+        if (g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
+            g_audioAccel.surfaceCount != rt.scene.surfaces.size())
         {
-            distsM[i] = hit.distanceUnits / kEditorUnitsPerMeter;
-            isSky[i] = hit.isSky ? 1 : 0;
+            BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
         }
-        else
+
+        for (int i = 0; i < QR_AUDIO_PROBE_RAYS; ++i)
         {
-            distsM[i] = 24.0f;
-            isSky[i] = 0;
+            float dir[3]{};
+            qrAudioGetProbeRayDir(i, dir);
+            D3SceneProbeHit hit;
+            if (ProbeD3EditorSceneRayFast(rt.scene, g_audioAccel, listenerOriginQu, dir,
+                                          kProbeMaxDistQu, hit, true))
+            {
+                distsM[i] = hit.distanceUnits / kEditorUnitsPerMeter;
+                isSky[i] = (hit.isSky || qrAudioGetProbeSkyWeight(i) > 0.0f) ? 1 : 0;
+            }
+            else
+            {
+                distsM[i] = 24.0f;
+                isSky[i] = (qrAudioGetProbeSkyWeight(i) > 0.0f) ? 1 : 0;
+            }
         }
     }
 
     QrAudioRoomProbe probe{};
     qrAudioCombineRoomHits(distsM, isSky, QR_AUDIO_PROBE_RAYS, &probe);
-    probe.underwater = 0;
+    probe.underwater = underwaterNow;
 
     std::memcpy(g_lastProbePos, listenerOriginQu, sizeof(g_lastProbePos));
     g_lastProbeTime = floatTimeSec;
@@ -328,6 +346,122 @@ void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float 
 
     std::lock_guard<std::mutex> lock(g_probeMutex);
     g_latestProbe = probe;
+}
+
+bool ContainsIgnoreCase(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || needle[0] == '\0')
+    {
+        return false;
+    }
+    const size_t nLen = std::strlen(needle);
+    for (const char *p = haystack; *p; ++p)
+    {
+        size_t i = 0;
+        while (i < nLen && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i])))
+        {
+            ++i;
+        }
+        if (i == nLen)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+int QrayAudio_ClassifyShaderName(const char *shaderName)
+{
+    if (!shaderName || shaderName[0] == '\0')
+    {
+        return static_cast<int>(QR_AUDIO_CLASS_DEFAULT);
+    }
+    if (ContainsIgnoreCase(shaderName, "explosion") ||
+        ContainsIgnoreCase(shaderName, "grenade") ||
+        ContainsIgnoreCase(shaderName, "bfg") ||
+        ContainsIgnoreCase(shaderName, "rocket_explode") ||
+        ContainsIgnoreCase(shaderName, "barrel") ||
+        ContainsIgnoreCase(shaderName, "impulse"))
+    {
+        return static_cast<int>(QR_AUDIO_CLASS_EXPLOSION);
+    }
+    if (ContainsIgnoreCase(shaderName, "chaingun") ||
+        ContainsIgnoreCase(shaderName, "plasmagun") ||
+        ContainsIgnoreCase(shaderName, "shotgun") ||
+        ContainsIgnoreCase(shaderName, "machinegun") ||
+        ContainsIgnoreCase(shaderName, "rocketlauncher") ||
+        ContainsIgnoreCase(shaderName, "heavymetal") ||
+        ContainsIgnoreCase(shaderName, "heavy"))
+    {
+        return static_cast<int>(QR_AUDIO_CLASS_HEAVY_WEAPON);
+    }
+    return static_cast<int>(QR_AUDIO_CLASS_DEFAULT);
+}
+
+float QrayAudio_QueryWallOcclusion(const float listenerPosQu[3], const float sourcePosQu[3],
+                                   int &outAcrossWater)
+{
+    outAcrossWater = 0;
+    if (!listenerPosQu || !sourcePosQu)
+    {
+        return 0.0f;
+    }
+
+    const int listenerMedia = QrayScene_QueryCameraMediaType(listenerPosQu);
+    const int sourceMedia = QrayScene_QueryCameraMediaType(sourcePosQu);
+    const bool listenerWet = (listenerMedia != static_cast<int>(QR_MEDIA_TYPE_VACUUM));
+    const bool sourceWet = (sourceMedia != static_cast<int>(QR_MEDIA_TYPE_VACUUM));
+    if (listenerWet != sourceWet)
+    {
+        outAcrossWater = 1;
+    }
+
+    const float dx = sourcePosQu[0] - listenerPosQu[0];
+    const float dy = sourcePosQu[1] - listenerPosQu[1];
+    const float dz = sourcePosQu[2] - listenerPosQu[2];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    if (distSq < 8.0f * 8.0f || !QrayScene_HasLoadedWorld())
+    {
+        return 0.0f;
+    }
+    const float dist = std::sqrt(distSq);
+    const float dirFwd[3] = { dx / dist, dy / dist, dz / dist };
+    const float dirRev[3] = { -dirFwd[0], -dirFwd[1], -dirFwd[2] };
+
+    const EditorSceneRuntime &rt = QrayScene_GetRuntime();
+    if (rt.scene.surfaces.empty())
+    {
+        return 0.0f;
+    }
+
+    float clearanceQu = 0.0f;
+    {
+        std::lock_guard<std::mutex> traceLock(g_traceMutex);
+        if (g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
+            g_audioAccel.surfaceCount != rt.scene.surfaces.size())
+        {
+            BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
+        }
+        D3SceneProbeHit hitFwd;
+        D3SceneProbeHit hitRev;
+        const bool hasFwd = ProbeD3EditorSceneRayFast(rt.scene, g_audioAccel, listenerPosQu,
+                                                      dirFwd, dist, hitFwd, true);
+        const bool hasRev = ProbeD3EditorSceneRayFast(rt.scene, g_audioAccel, sourcePosQu,
+                                                      dirRev, dist, hitRev, true);
+        if (hasFwd && hasRev && !hitFwd.isSky && !hitRev.isSky)
+        {
+            const float sum = hitFwd.distanceUnits + hitRev.distanceUnits;
+            clearanceQu = dist - sum;
+        }
+    }
+    if (clearanceQu <= 0.0f)
+    {
+        return 0.0f;
+    }
+    const float thicknessM = clearanceQu / kEditorUnitsPerMeter;
+    return std::clamp(thicknessM / (thicknessM + 0.35f), 0.0f, 1.0f);
 }
 
 void QrayAudio_TickEfxAudioThread(float dtSec)
@@ -355,8 +489,10 @@ void QrayAudio_TickEfxAudioThread(float dtSec)
 }
 
 bool QrayAudio_ApplyVoiceAcoustic(ALuint source, int slotIndex, bool isGlobalOrOmni, bool isStereo,
-                                  bool mapHasNativeEfx, float distMeters, float maxDistMeters,
-                                  bool enviroSuit)
+                                  bool isUi, int sourceClass, bool mapHasNativeEfx,
+                                  float distMeters, float maxDistMeters, bool enviroSuit,
+                                  float baseGain, const float listenerPosQu[3],
+                                  const float sourcePosQu[3])
 {
     if (!source || !s_qrayAudio.GetBool())
     {
@@ -365,7 +501,7 @@ bool QrayAudio_ApplyVoiceAcoustic(ALuint source, int slotIndex, bool isGlobalOrO
 
     if (g_hasDirectChannelsRemix || g_hasDirectChannels)
     {
-        if (isGlobalOrOmni && isStereo)
+        if (isUi || (isGlobalOrOmni && isStereo))
         {
             alSourcei(source, AL_DIRECT_CHANNELS_SOFT,
                       g_hasDirectChannelsRemix ? AL_REMIX_UNMATCHED_SOFT : AL_TRUE);
@@ -386,18 +522,81 @@ bool QrayAudio_ApplyVoiceAcoustic(ALuint source, int slotIndex, bool isGlobalOrO
         return false;
     }
 
+    const QrAudioSourceClass cls = static_cast<QrAudioSourceClass>(
+        std::clamp(sourceClass, static_cast<int>(QR_AUDIO_CLASS_DEFAULT),
+                   static_cast<int>(QR_AUDIO_CLASS_EXPLOSION)));
+    const float classScale = qrAudioClassAttenuationScale(cls);
+    const float classBoost = qrAudioClassGainBoost(cls);
+
     QrAudioSourceAcoustic ac{};
-    ac.is_first_person = isGlobalOrOmni ? 1 : 0;
-    ac.is_ui = (isGlobalOrOmni && isStereo) ? 1 : 0;
-    ac.dry_atten = (!isGlobalOrOmni && maxDistMeters > 0.01f)
-                       ? qrAudioDistanceAttenuation(std::max(0.0f, distMeters) / maxDistMeters)
+    ac.is_first_person = (isGlobalOrOmni && !isUi) ? 1 : 0;
+    ac.is_ui = isUi ? 1 : 0;
+    ac.is_explosive = (cls == QR_AUDIO_CLASS_EXPLOSION) ? 1 : 0;
+    ac.dry_atten = (!isGlobalOrOmni && !isUi && maxDistMeters > 0.01f)
+                       ? std::clamp(qrAudioDistanceAttenuation(std::max(0.0f, distMeters) / maxDistMeters) *
+                                        classScale,
+                                    0.0f, 1.0f)
                        : 1.0f;
-    ac.reverb_weight = 1.0f;
-    ac.dry_scale = 1.0f;
-    ac.wet_scale = 1.0f;
+    ac.reverb_weight = qrAudioClassReverbWeight(cls);
+    ac.occlusion = 0.0f;
+    ac.across_water = 0;
+    if (!isGlobalOrOmni && !isUi && listenerPosQu && sourcePosQu)
+    {
+        ac.occlusion = QrayAudio_QueryWallOcclusion(listenerPosQu, sourcePosQu, ac.across_water);
+    }
+
+    float dryScale = 1.0f;
+    float wetScale = 1.0f;
+    const float boostedBase = std::clamp(baseGain * classBoost, 0.0f, 1.0f);
+    const float sourceGain =
+        qrAudioEfxComputeSourceGain(&g_efx, &ac, &cfg, boostedBase, &dryScale, &wetScale);
+    ac.dry_scale = dryScale;
+    ac.wet_scale = wetScale;
+    alSourcef(source, AL_GAIN, std::clamp(sourceGain, 0.0f, 1.0f));
 
     qrAudioEfxApplySource(&g_efx, slotIndex, source, &ac, &cfg);
     return true;
+}
+
+void QrayAudio_GetAudioTelemetry(float *outRoomSizeM, float *outDecayTime, float *outWetGain,
+                                 float *outSkyFraction, int *outUnderwater, int *outAvailable,
+                                 int *outActive)
+{
+    QrAudioRoomProbe probe{};
+    {
+        std::lock_guard<std::mutex> lock(g_probeMutex);
+        probe = g_latestProbe;
+    }
+    QrAudioEfxStatus st{};
+    qrAudioEfxGetStatus(&g_efx, &st);
+    if (outRoomSizeM)
+    {
+        *outRoomSizeM = st.room_size_m;
+    }
+    if (outDecayTime)
+    {
+        *outDecayTime = st.decay_time;
+    }
+    if (outWetGain)
+    {
+        *outWetGain = st.wet_gain;
+    }
+    if (outSkyFraction)
+    {
+        *outSkyFraction = st.sky_fraction;
+    }
+    if (outUnderwater)
+    {
+        *outUnderwater = probe.underwater ? 1 : 0;
+    }
+    if (outAvailable)
+    {
+        *outAvailable = st.available ? 1 : 0;
+    }
+    if (outActive)
+    {
+        *outActive = st.active ? 1 : 0;
+    }
 }
 
 bool QrayAudio_ShouldResetDevice(void)

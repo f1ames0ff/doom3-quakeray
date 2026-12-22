@@ -1877,9 +1877,16 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 			const int voiceSlot = soundSystemLocal.FindOpenALSourceSlot( chan->openalSource );
 			const float voiceDistM = ( !global ) ? ( spatializedOriginInMeters - listenerPos ).Length() : 0.0f;
 			const bool voiceStereo = ( chan->leadinSample && chan->leadinSample->objectInfo.nChannels == 2 );
+			const bool voiceUi = ( sound == localSound ) || ( global && listenerPrivateId != 0 && sound->listenerId == listenerPrivateId );
+			const int voiceClass = QrayAudio_ClassifyShaderName( shader ? shader->GetName() : nullptr );
+			const idVec3 listenerPosDoom = listenerPos * METERS_TO_DOOM;
+			const float listenerPosQu[3] = { listenerPosDoom.x, listenerPosDoom.y, listenerPosDoom.z };
+			const idVec3 sourcePosDoom = ( !global && !omni ) ? sound->origin : listenerPosDoom;
+			const float sourcePosQu[3] = { sourcePosDoom.x, sourcePosDoom.y, sourcePosDoom.z };
 			const bool qrayEfxApplied = QrayAudio_ApplyVoiceAcoustic(
 				chan->openalSource, voiceSlot, ( global || omni ), voiceStereo,
-				soundSystemLocal.efxloaded, voiceDistM, maxd, enviroSuitActive );
+				voiceUi, voiceClass, soundSystemLocal.efxloaded, voiceDistM, maxd,
+				enviroSuitActive, volume, listenerPosQu, sourcePosQu );
 			if ( !qrayEfxApplied && idSoundSystemLocal::useEFXReverb ) {
 				if (enviroSuitActive) {
 					alSourcei(chan->openalSource, AL_DIRECT_FILTER, listenerFilters[0]);
