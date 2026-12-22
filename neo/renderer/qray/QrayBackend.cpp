@@ -535,6 +535,7 @@ bool BeginQrayFrame()
     startInfo.wantFullscreenExclusive = QR_FALSE;
     startInfo.hasFocus = QR_TRUE;
 
+    const double waitToken = QrayProfiler_BeginWait();
     QrResult res = qrStartFrame(g_instance, &startInfo);
     if (res == QR_FEATURE_UNAVAILABLE && startInfo.presentMode != QR_PRESENT_MODE_VSYNC)
     {
@@ -548,6 +549,7 @@ bool BeginQrayFrame()
         startInfo.maxFrameLatency = 1u;
         res = qrStartFrame(g_instance, &startInfo);
     }
+    QrayProfiler_EndWait(waitToken);
 
     if (res != QR_SUCCESS)
     {
@@ -824,6 +826,18 @@ void ApplyHostSkyAndFogFrameOverrides(EditorSceneRuntime &runtime, QrDrawFrameIn
             g_frameParams.fog.color.data[c] =
                 D3SrgbToLinear(std::clamp(g_frameParams.fog.color.data[c], 0.0f, 1.0f));
         }
+    }
+
+    // Auto-gate idle lightShafts/froxel volume dispatches in indoor corridors when there is
+    // no global scene fog, no active DTAL lightShaft emitter, no nearby fog volume, and no
+    // volumetric smoke puff uploaded this frame.
+    if (g_frameParams.volume.enable != 0 && settings.volumeType == 0 &&
+        runtime.levelEffects.empty() &&
+        !QrayScene_LastFrameHasActiveLightShafts() &&
+        QrayLights_GetLastUploadedFogVolumes() == 0u &&
+        QrayEffects_GetLastUploadedSmokePuffs() == 0u)
+    {
+        g_frameParams.volume.enable = 0;
     }
 }
 

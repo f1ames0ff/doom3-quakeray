@@ -442,7 +442,12 @@ void R_DeriveLightData( idRenderLightLocal *light ) {
 
 	// a projected light will have one shadowFrustum, a point light will have
 	// six unless the light center is outside the box
-	R_MakeShadowFrustums( light );
+#ifdef D3_QUAKERAY
+	if ( !R_UseQuakeRay() )
+#endif
+	{
+		R_MakeShadowFrustums( light );
+	}
 }
 
 /*

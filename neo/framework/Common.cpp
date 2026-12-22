@@ -2586,9 +2586,12 @@ void idCommonLocal::Frame( void ) {
 				double now = Sys_MillisecondsPrecise();
 				if ( nextTicTime > now ) {
 					nextTicTime = now;
-				} // else a new tic is started anyway (which often means that this frame was too long)
+				} else if ( now - nextTicTime > com_preciseFrameLengthMS ) {
+					// Prevent a single >16.67ms frame from triggering a multi-tic catch-up spiral.
+					nextTicTime = now - com_preciseFrameLengthMS;
+				}
 			}
-			else if ( com_ticNumber == ticNumAtStart ) {
+			else if ( com_ticNumber == ticNumAtStart && GLimp_GetSwapInterval() != 0 ) {
 				Com_WaitForNextTicStart();
 			}
 			// else the com_ticNumber has already been updated and it's past time to start the next frame

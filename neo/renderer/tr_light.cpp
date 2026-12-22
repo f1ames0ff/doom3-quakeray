@@ -35,12 +35,16 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "renderer/tr_local.h"
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayPhysics.h"
+#include "renderer/qray/QrayScene.h"
 #include "renderer/qray/D3FrontendPolicy.h"
 
 #include "Model_local.h"
 
 
 static const float CHECK_BOUNDS_EPSILON = 1.0f;
+static idCVar r_qrayGuiCullDist( "r_qrayGuiCullDist", "1000", CVAR_RENDERER | CVAR_ARCHIVE,
+                                 "Distance cull in Doom 3 units for distant in-world 3D GUI redraws (0=unlimited)" );
 
 /*
 ===========================================================================================
@@ -1329,26 +1333,38 @@ void R_AddDrawSurf( const srfTriangles_t *tri, const viewEntity_t *space, const 
 	}
 
 	if ( gui ) {
-		// force guis on the fast time
-		float oldFloatTime;
-		int oldTime;
-
-		oldFloatTime = tr.viewDef->floatTime;
-		oldTime = tr.viewDef->renderView.time;
-
-		tr.viewDef->floatTime = game->GetTimeGroupTime( 1 ) * 0.001;
-		tr.viewDef->renderView.time = game->GetTimeGroupTime( 1 );
-
-		idBounds ndcBounds;
-
-		if ( !R_PreciseCullSurface( drawSurf, ndcBounds ) ) {
-			// did we ever use this to forward an entity color to a gui that didn't set color?
-//			memcpy( tr.guiShaderParms, shaderParms, sizeof( tr.guiShaderParms ) );
-			R_RenderGuiSurf( gui, drawSurf );
+		bool skipFarGui = false;
+		if ( R_UseQuakeRay() && r_qrayGuiCullDist.GetFloat() > 0.0f &&
+		     !space->weaponDepthHack &&
+		     !( space->entityDef && tr.viewDef->renderView.viewID > 0 &&
+		        space->entityDef->parms.allowSurfaceInViewID == tr.viewDef->renderView.viewID ) ) {
+			idVec3 worldCenter;
+			R_LocalPointToGlobal( space->modelMatrix, drawSurf->geo->bounds.GetCenter(), worldCenter );
+			const float maxGuiDist = r_qrayGuiCullDist.GetFloat() + drawSurf->geo->bounds.GetRadius();
+			if ( ( worldCenter - tr.viewDef->renderView.vieworg ).LengthSqr() > maxGuiDist * maxGuiDist ) {
+				skipFarGui = true;
+			}
 		}
+		if ( !skipFarGui ) {
+			// force guis on the fast time
+			float oldFloatTime;
+			int oldTime;
 
-		tr.viewDef->floatTime = oldFloatTime;
-		tr.viewDef->renderView.time = oldTime;
+			oldFloatTime = tr.viewDef->floatTime;
+			oldTime = tr.viewDef->renderView.time;
+
+			tr.viewDef->floatTime = game->GetTimeGroupTime( 1 ) * 0.001;
+			tr.viewDef->renderView.time = game->GetTimeGroupTime( 1 );
+
+			idBounds ndcBounds;
+
+			if ( !R_PreciseCullSurface( drawSurf, ndcBounds ) ) {
+				R_RenderGuiSurf( gui, drawSurf );
+			}
+
+			tr.viewDef->floatTime = oldFloatTime;
+			tr.viewDef->renderView.time = oldTime;
+		}
 	}
 
 	// we can't add subviews at this point, because that would
@@ -1475,6 +1491,17 @@ static void R_AddAmbientDrawsurfs( viewEntity_t *vEntity ) {
 				}
 			}
 
+			// QrayEffects skips all opaque static world and baked func_static surfaces (they are
+			// already ray-traced from static BLAS). Skip emitting dead drawSurf_t entries & qsort work.
+			if ( R_UseQuakeRay() &&
+			     ( def->parms.hModel->IsStaticWorldModel() || QrayScene_IsBakedStaticEntity( def ) ) &&
+			     shader->Spectrum() == 0 && !shader->HasGui() &&
+			     !def->parms.gui[0] && !def->parms.gui[1] && !def->parms.gui[2] &&
+			     shader->Deform() == DFRM_NONE && !shader->HasSubview() &&
+			     shader->Coverage() == MC_OPAQUE && shader->GetSort() == SS_OPAQUE ) {
+				continue;
+			}
+
 			// add the surface for drawing
 			R_AddDrawSurf( tri, vEntity, &vEntity->entityDef->parms, shader, vEntity->scissorRect, particle_radius );
 
@@ -1576,6 +1603,13 @@ void R_AddModelSurfaces( void ) {
 
 		// add the ambient surface if it has a visible rectangle
 		if ( !vEntity->scissorRect.IsEmpty() ) {
+			if ( R_UseQuakeRay() && QrayPhysics_IsEntityRagdoll( vEntity->entityDef->parms.entityNum ) ) {
+				if ( vEntity->entityDef->parms.timeGroup ) {
+					tr.viewDef->floatTime = oldFloatTime;
+					tr.viewDef->renderView.time = oldTime;
+				}
+				continue;
+			}
 			model = R_EntityDefDynamicModel( vEntity->entityDef );
 			if ( model == NULL || model->NumSurfaces() <= 0 ) {
 				if ( vEntity->entityDef->parms.timeGroup ) {

@@ -1305,11 +1305,17 @@ void UpdateParticleModelEmitters(const struct viewDef_s *vd, EditorSceneRuntime 
     const float viewTimeSec = static_cast<float>(vd->renderView.time) * 0.001f;
     const idVec3 &camOrg = vd->renderView.vieworg;
     const float cullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
+    constexpr float kMaxPrtVolumetricDistSq = 800.0f * 800.0f;
     idRenderWorldLocal *world = vd->renderWorld;
     for (int i = 0; i < world->entityDefs.Num(); ++i)
     {
         const idRenderEntityLocal *ent = world->entityDefs[i];
-        if (!ent || !ent->parms.hModel)
+        if (!ent || !ent->parms.hModel ||
+            ent->parms.hModel->IsDynamicModel() != DM_CONTINUOUS)
+        {
+            continue;
+        }
+        if ((ent->parms.origin - camOrg).LengthSqr() > kMaxPrtVolumetricDistSq)
         {
             continue;
         }
@@ -1685,6 +1691,42 @@ bool QrayGameplayFx_IsEffectParticleDrawSurf(const struct drawSurf_s *ds)
     return false;
 }
 
+struct ReplacedBindingPairKey
+{
+    const idMaterial *mat = nullptr;
+    const idRenderModel *model = nullptr;
+
+    bool operator==(const ReplacedBindingPairKey &o) const
+    {
+        return mat == o.mat && model == o.model;
+    }
+};
+
+struct ReplacedBindingPairKeyHash
+{
+    size_t operator()(const ReplacedBindingPairKey &k) const noexcept
+    {
+        return std::hash<const void *>{}(k.mat) ^
+               (std::hash<const void *>{}(k.model) * 0x9e3779b9u);
+    }
+};
+
+uint64_t g_replacedCacheGen = 0ull;
+uint64_t g_configGeneration = 1ull;
+// 0 = not a prt model, 1 = prt model (no binding), 2 = prt model (replaced by binding)
+std::unordered_map<const idRenderModel *, uint8_t> g_prtReplacedCache;
+std::unordered_map<ReplacedBindingPairKey, bool, ReplacedBindingPairKeyHash> g_spriteReplacedCache;
+
+void SyncReplacedCachesLocked()
+{
+    if (g_replacedCacheGen != g_configGeneration)
+    {
+        g_prtReplacedCache.clear();
+        g_spriteReplacedCache.clear();
+        g_replacedCacheGen = g_configGeneration;
+    }
+}
+
 bool QrayGameplayFx_IsReplacedDrawSurf(const struct drawSurf_s *ds, const char *normMatName)
 {
     if (!ds || !ds->material || !ds->space || !ds->space->entityDef)
@@ -1739,6 +1781,7 @@ void QrayGameplayFx_ReloadConfig(void)
 void QrayGameplayFx_Reset(void)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
+    ++g_configGeneration;
     g_pendingEvents.clear();
     g_pendingBursts.clear();
     g_pendingRawBursts.clear();

@@ -43,9 +43,13 @@ class idSIMD_SSE2 : public idSIMD_SSE {
 public:
 #if defined(__GNUC__) && defined(__SSE2__)
 	using idSIMD_SSE::CmpLT;
+	using idSIMD_SSE::MinMax;
+	using idSIMD_SSE::TransformVerts;
 
 	virtual const char * VPCALL GetName( void ) const;
 	virtual void VPCALL CmpLT( byte *dst,			const byte bitNum,		const float *src0,		const float constant,	const int count );
+	virtual void VPCALL MinMax( idVec3 &min,		idVec3 &max,			const idDrawVert *src,	const int count );
+	virtual void VPCALL TransformVerts( idDrawVert *verts, const int numVerts, const idJointMat *joints, const idVec4 *weights, const int *index, const int numWeights );
 
 #elif defined(_MSC_VER) && defined(_M_IX86)
 	virtual const char * VPCALL GetName( void ) const;
