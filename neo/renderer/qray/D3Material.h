@@ -122,6 +122,7 @@ public:
 
     const D3MaterialDef *Find(const std::string &name) const;
     D3MaterialDef ResolveOrImplicit(const std::string &name) const;
+    std::vector<std::string> MaterialNames() const;
     size_t Count() const { return m_materials.size(); }
 
 private:

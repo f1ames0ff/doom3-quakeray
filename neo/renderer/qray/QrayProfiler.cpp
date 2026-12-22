@@ -268,6 +268,19 @@ void QrayProfiler_EndDrawFrame(double token)
     }
 }
 
+double QrayProfiler_BeginWait(void)
+{
+    return g_profilerInitialized ? qrProfilerBegin() : 0.0;
+}
+
+void QrayProfiler_EndWait(double token)
+{
+    if (g_profilerInitialized)
+    {
+        qrProfilerEnd(QR_PROFILER_SCOPE_WAIT, token);
+    }
+}
+
 void QrayProfiler_RecordFrameStats(void)
 {
     if (!g_profilerInitialized || qrProfilerFrameCaptured() != QR_TRUE)

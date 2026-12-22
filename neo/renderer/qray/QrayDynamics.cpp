@@ -2,20 +2,25 @@
 #include "framework/Common.h"
 #include "framework/CVarSystem.h"
 #include "framework/DeclManager.h"
+#include "framework/DeclSkin.h"
 #include "framework/Game.h"
 #include "renderer/tr_local.h"
 #include "renderer/Model.h"
+#include "renderer/ModelManager.h"
 #include "renderer/Model_local.h"
 #include "renderer/RenderWorld_local.h"
 #include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3Model.h"
+#include "renderer/qray/D3Proc.h"
 #include "renderer/qray/D3WorkerPool.h"
 #include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayPhysics.h"
+#include "renderer/qray/QrayProfiler.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorDtalPipeline.h>
@@ -45,12 +50,13 @@ idCVar r_qrayDynMatBudgetMs("r_qrayDynMatBudgetMs", "3.0", CVAR_RENDERER | CVAR_
                             "Max CPU milliseconds per frame spent decoding/creating uncached dynamic PBR materials (0=unlimited)");
 idCVar r_qrayPrewarmDynamics("r_qrayPrewarmDynamics", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
                              "Prewarm placed dynamic entity PBR materials and rigid local meshes during level load");
+idCVar r_qrayPrewarmBudgetMs("r_qrayPrewarmBudgetMs", "300", CVAR_RENDERER | CVAR_ARCHIVE,
+                             "Max CPU milliseconds spent creating dynamic PBR materials during post-spawn prewarm (0=unlimited)");
 
 namespace
 {
 
 constexpr uint32_t kMaxDynamicGeometriesPerFrame = 3800u;
-constexpr uint32_t kMaxPrewarmDynMaterials = 512u;
 D3FrameMaterialBudget g_dynMatBudget;
 constexpr float kDefaultDynamicGlassTransparency = 0.85f;
 constexpr float kDefaultDynamicGlassIor = 1.50f;
@@ -748,10 +754,15 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
                     return out;
                 }
             }
-            else if (activeDoc && activeDoc->Exists())
+            else if (activeDoc && activeDoc->Exists() && activeDoc->HasMaterial(normName) &&
+                     g_dynMatBudget.CanBuildAnother())
             {
+                const auto tDyn0 = std::chrono::steady_clock::now();
                 const EditorDynamicMaterialResult dyn =
                     runtime.ResolveDynamicMaterial(inst, assets, normName, activeDoc, nullptr);
+                const double dynMs = std::chrono::duration<double, std::milli>(
+                                         std::chrono::steady_clock::now() - tDyn0).count();
+                g_dynMatBudget.RecordBuild(dynMs);
                 if (dyn.hasAuthoredOverride)
                 {
                     out.editorParams = dyn.params;
@@ -836,9 +847,9 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
                     pbrMat = CreateDynamicPbrMaterial(inst, assets, *effectiveDef,
                                                       glassTransparency, wetMeatCap);
                 }
-                const auto tBuild1 = std::chrono::steady_clock::now();
-                g_dynMatBudget.RecordBuild(
-                    std::chrono::duration<double, std::milli>(tBuild1 - tBuild0).count());
+                const double buildMs = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - tBuild0).count();
+                g_dynMatBudget.RecordBuild(buildMs);
 
                 // Always store negative result too so missing-albedo animated materials
                 // never re-open .pk4 archives on every frame.
@@ -864,9 +875,9 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
         const auto tRes0 = std::chrono::steady_clock::now();
         const EditorDynamicMaterialResult dyn =
             runtime.ResolveDynamicMaterial(inst, assets, normName, activeDoc, nullptr);
-        const auto tRes1 = std::chrono::steady_clock::now();
-        g_dynMatBudget.RecordBuild(
-            std::chrono::duration<double, std::milli>(tRes1 - tRes0).count());
+        const double resMs = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - tRes0).count();
+        g_dynMatBudget.RecordBuild(resMs);
         if (dyn.hasAuthoredOverride && !out.hasEditorParams)
         {
             out.editorParams = dyn.params;
@@ -1169,39 +1180,24 @@ void StoreRigidDtalSignature(RigidDtalCacheEntry &entry, uint64_t meshKey,
     entry.emission = emission;
 }
 
-const RigidLocalMeshEntry *GetOrBuildRigidLocalMesh(const srfTriangles_t *geo, bool backSided,
-                                                    bool twoSided, bool cutoutBias,
-                                                    bool useSmoothRecompute)
+bool BuildRigidLocalMeshData(const srfTriangles_t *geo, bool backSided, bool twoSided,
+                             bool cutoutBias, bool useSmoothRecompute, uint64_t fingerprint,
+                             RigidLocalMeshEntry &entry)
 {
+    entry = RigidLocalMeshEntry{};
     if (!geo || !geo->verts || !geo->indexes || geo->numVerts <= 0 || geo->numIndexes < 3)
     {
-        return nullptr;
+        return false;
     }
 
     const size_t nVerts = static_cast<size_t>(geo->numVerts);
     const size_t nIndices = static_cast<size_t>(geo->numIndexes);
-    const uint64_t fp = ComputeD3RigidMeshFingerprint(
-        nVerts, nIndices, geo->verts, geo->indexes, geo->verts[0].xyz.ToFloatPtr(),
-        geo->verts[nVerts / 2u].xyz.ToFloatPtr(), geo->verts[nVerts - 1u].xyz.ToFloatPtr());
-
-    const RigidLocalMeshKey key{ geo, backSided, twoSided, cutoutBias, useSmoothRecompute };
-    RigidLocalMeshEntry &entry = g_rigidMeshCache[key];
-    if (entry.fingerprint == fp && entry.opaqueMeshKey != 0ull && entry.indices.size() >= 3u)
-    {
-        return &entry;
-    }
-
-    entry = RigidLocalMeshEntry{};
-    if (!geo->tangentsCalculated && !useSmoothRecompute)
-    {
-        R_DeriveTangents(const_cast<srfTriangles_t *>(geo), false);
-    }
 
     BuildD3DynamicCcwIndices(geo->indexes, nIndices, nVerts, 1.0f, backSided, twoSided,
                              entry.indices);
     if (entry.indices.size() < 3u)
     {
-        return nullptr;
+        return false;
     }
 
     entry.localVertsMeters.resize(twoSided ? (nVerts * 2u) : nVerts);
@@ -1249,9 +1245,10 @@ const RigidLocalMeshEntry *GetOrBuildRigidLocalMesh(const srfTriangles_t *geo, b
 
     if (useSmoothRecompute)
     {
+        std::vector<uint32_t> silRemap;
         ComputeD3DynamicSmoothNormals(entry.localVertsMeters, nVerts, geo->indexes, nIndices,
                                       geo->silIndexes, geo->silIndexes ? nIndices : 0u,
-                                      entry.indices, twoSided, &g_dynWorkerScratch[0].silRemap);
+                                      entry.indices, twoSided, &silRemap);
         for (size_t i = 0; i < nVerts; ++i)
         {
             entry.localAvgNormal[0] += entry.localVertsMeters[i].normal[0];
@@ -1276,10 +1273,48 @@ const RigidLocalMeshEntry *GetOrBuildRigidLocalMesh(const srfTriangles_t *geo, b
         dv.position[2] *= invUnitsPerMeter;
     }
 
+    entry.fingerprint = fingerprint;
+    return true;
+}
+
+const RigidLocalMeshEntry *GetOrBuildRigidLocalMesh(const srfTriangles_t *geo, bool backSided,
+                                                    bool twoSided, bool cutoutBias,
+                                                    bool useSmoothRecompute)
+{
+    if (!geo || !geo->verts || !geo->indexes || geo->numVerts <= 0 || geo->numIndexes < 3)
+    {
+        return nullptr;
+    }
+
+    const size_t nVerts = static_cast<size_t>(geo->numVerts);
+    const size_t nIndices = static_cast<size_t>(geo->numIndexes);
+    const uint64_t fp = ComputeD3RigidMeshFingerprint(
+        nVerts, nIndices, geo->verts, geo->indexes, geo->verts[0].xyz.ToFloatPtr(),
+        geo->verts[nVerts / 2u].xyz.ToFloatPtr(), geo->verts[nVerts - 1u].xyz.ToFloatPtr());
+
+    const RigidLocalMeshKey key{ geo, backSided, twoSided, cutoutBias, useSmoothRecompute };
+    if (const auto it = g_rigidMeshCache.find(key);
+        it != g_rigidMeshCache.end() && it->second.fingerprint == fp &&
+        it->second.opaqueMeshKey != 0ull && it->second.indices.size() >= 3u)
+    {
+        return &it->second;
+    }
+
+    if (!geo->tangentsCalculated && !useSmoothRecompute)
+    {
+        R_DeriveTangents(const_cast<srfTriangles_t *>(geo), false);
+    }
+
+    RigidLocalMeshEntry entry;
+    if (!BuildRigidLocalMeshData(geo, backSided, twoSided, cutoutBias, useSmoothRecompute, fp, entry))
+    {
+        return nullptr;
+    }
     entry.opaqueMeshKey = NextInstancedMeshKey();
     entry.nonOpaqueMeshKey = NextInstancedMeshKey();
-    entry.fingerprint = fp;
-    return &entry;
+    RigidLocalMeshEntry &stored = g_rigidMeshCache[key];
+    stored = std::move(entry);
+    return &stored;
 }
 
 void EmitRigidCachedDynamicDtal(uint64_t surfaceUid, const RigidLocalMeshEntry &rigid,
@@ -2164,31 +2199,78 @@ const float *EvaluateDynamicSurfaceRegisters(const idMaterial *mat,
 
 struct VisibleDrawSurfLookup
 {
-    std::unordered_map<const srfTriangles_t *, const drawSurf_t *> byGeo;
-    std::unordered_map<const idMaterial *, std::vector<const drawSurf_t *>> byDeformedMat;
+    struct GeoEntry
+    {
+        const srfTriangles_t *geo = nullptr;
+        const drawSurf_t *ds = nullptr;
+    };
+    struct DeformedEntry
+    {
+        const idMaterial *mat = nullptr;
+        std::vector<const drawSurf_t *> surfs;
+        size_t cursor = 0u;
+    };
+
+    std::vector<GeoEntry> geoEntries;
+    std::vector<DeformedEntry> deformedEntries;
+    size_t activeDeformedCount = 0u;
+    bool present = false;
+
+    void Clear()
+    {
+        geoEntries.clear();
+        for (size_t i = 0; i < activeDeformedCount; ++i)
+        {
+            deformedEntries[i].mat = nullptr;
+            deformedEntries[i].surfs.clear();
+            deformedEntries[i].cursor = 0u;
+        }
+        activeDeformedCount = 0u;
+        present = false;
+    }
+
+    DeformedEntry &GetOrAddDeformed(const idMaterial *mat)
+    {
+        for (size_t i = 0; i < activeDeformedCount; ++i)
+        {
+            if (deformedEntries[i].mat == mat)
+            {
+                return deformedEntries[i];
+            }
+        }
+        if (activeDeformedCount < deformedEntries.size())
+        {
+            DeformedEntry &de = deformedEntries[activeDeformedCount++];
+            de.mat = mat;
+            de.cursor = 0u;
+            return de;
+        }
+        deformedEntries.push_back({ mat, {}, 0u });
+        ++activeDeformedCount;
+        return deformedEntries.back();
+    }
 };
 
 void BuildVisibleDrawSurfLookups(const viewDef_t *vd,
-                                 std::unordered_map<const idRenderEntityLocal *, VisibleDrawSurfLookup> &out)
+                                 std::vector<VisibleDrawSurfLookup> &out,
+                                 std::vector<int> &activeIndices)
 {
-    if (out.size() > 512u)
+    for (int idx : activeIndices)
     {
-        out.clear();
-    }
-    else
-    {
-        for (auto &kv : out)
+        if (idx >= 0 && idx < static_cast<int>(out.size()))
         {
-            kv.second.byGeo.clear();
-            for (auto &dv : kv.second.byDeformedMat)
-            {
-                dv.second.clear();
-            }
+            out[static_cast<size_t>(idx)].Clear();
         }
     }
-    if (!vd)
+    activeIndices.clear();
+    if (!vd || !vd->renderWorld)
     {
         return;
+    }
+    const int numEnts = vd->renderWorld->entityDefs.Num();
+    if (static_cast<int>(out.size()) < numEnts)
+    {
+        out.resize(static_cast<size_t>(numEnts));
     }
     for (int i = 0; i < vd->numDrawSurfs; ++i)
     {
@@ -2197,12 +2279,35 @@ void BuildVisibleDrawSurfLookups(const viewDef_t *vd,
         {
             continue;
         }
-        VisibleDrawSurfLookup &entry = out[ds->space->entityDef];
+        const idRenderEntityLocal *entDef = ds->space->entityDef;
+        const int entIdx = entDef->index;
+        if (entIdx < 0 || entIdx >= numEnts || vd->renderWorld->entityDefs[entIdx] != entDef)
+        {
+            continue;
+        }
+        VisibleDrawSurfLookup &entry = out[static_cast<size_t>(entIdx)];
+        if (!entry.present)
+        {
+            entry.present = true;
+            activeIndices.push_back(entIdx);
+        }
         if (ds->material->Deform() != DFRM_NONE)
         {
-            entry.byDeformedMat[ds->material].push_back(ds);
+            entry.GetOrAddDeformed(ds->material).surfs.push_back(ds);
         }
-        entry.byGeo.emplace(ds->geo, ds);
+        bool geoSeen = false;
+        for (const VisibleDrawSurfLookup::GeoEntry &ge : entry.geoEntries)
+        {
+            if (ge.geo == ds->geo)
+            {
+                geoSeen = true;
+                break;
+            }
+        }
+        if (!geoSeen)
+        {
+            entry.geoEntries.push_back({ ds->geo, ds });
+        }
     }
 }
 
@@ -2563,8 +2668,7 @@ void UploadQrayPhysicsChunks(
 void PrepareEntityDeterministicSurfaces(
     QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
     const D3MaterialLibrary *matLib, const idRenderEntityLocal *entDef, const viewDef_t *vd,
-    const VisibleDrawSurfLookup *visLookup,
-    std::unordered_map<const idMaterial *, size_t> &deformedCursor,
+    VisibleDrawSurfLookup *visLookup,
     std::vector<float> &regsScratch, std::vector<float> &evalRegsPool,
     QrMaterial fallbackMat, float dynDtalFade, int32_t dtalBudgetLimit,
     std::vector<PreparedDynSurfaceTask> &outTasks,
@@ -2593,10 +2697,6 @@ void PrepareEntityDeterministicSurfaces(
     float modelMatrix[16]{};
     R_AxisToModelMatrix(entDef->parms.axis, entDef->parms.origin, modelMatrix);
 
-    if (visLookup && !visLookup->byDeformedMat.empty())
-    {
-        deformedCursor.clear();
-    }
     const int numSurfs = model->NumSurfaces();
     for (int s = 0; s < numSurfs && outTasks.size() < kMaxDynamicGeometriesPerFrame; ++s)
     {
@@ -2619,24 +2719,31 @@ void PrepareEntityDeterministicSurfaces(
         {
             if (remappedMat->Deform() != DFRM_NONE && remappedMat->Deform() != DFRM_EYEBALL)
             {
-                const auto dit = visLookup->byDeformedMat.find(remappedMat);
-                if (dit != visLookup->byDeformedMat.end())
+                for (size_t di = 0; di < visLookup->activeDeformedCount; ++di)
                 {
-                    size_t &cursor = deformedCursor[remappedMat];
-                    if (cursor < dit->second.size())
+                    VisibleDrawSurfLookup::DeformedEntry &de = visLookup->deformedEntries[di];
+                    if (de.mat != remappedMat)
                     {
-                        const drawSurf_t *ds = dit->second[cursor++];
+                        continue;
+                    }
+                    if (de.cursor < de.surfs.size())
+                    {
+                        const drawSurf_t *ds = de.surfs[de.cursor++];
                         geo = ds->geo;
                         shaderRegisters = ds->shaderRegisters;
                     }
+                    break;
                 }
             }
             if (!shaderRegisters)
             {
-                const auto git = visLookup->byGeo.find(ms->geometry);
-                if (git != visLookup->byGeo.end())
+                for (const VisibleDrawSurfLookup::GeoEntry &ge : visLookup->geoEntries)
                 {
-                    shaderRegisters = git->second->shaderRegisters;
+                    if (ge.geo == ms->geometry)
+                    {
+                        shaderRegisters = ge.ds->shaderRegisters;
+                        break;
+                    }
                 }
             }
         }
@@ -2754,6 +2861,12 @@ void QrayDynamics_PrepareFirstPersonViewerModels(struct viewDef_s *vd)
 
 void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw)
 {
+    struct PrewarmMatCandidate
+    {
+        const idMaterial *mat = nullptr;
+        const idRenderEntityLocal *entDef = nullptr;
+    };
+
     QrInstance inst = QrayBackend_GetInstance();
     if (!inst || !rw || !r_qrayPrewarmDynamics.GetBool())
     {
@@ -2766,8 +2879,9 @@ void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw)
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
     const QrMaterial fallbackMat = QrayBackend_GetWhiteMaterial();
 
-    // Unlimited budget during level load prewarm.
-    g_dynMatBudget.Reset(0.0f);
+    // Bound synchronous dynamic PBR material builds during level load; remaining materials stream in
+    // via r_qrayDynMatBudgetMs on the first frames instead of stalling map load for seconds.
+    g_dynMatBudget.Reset(std::max(0.0f, r_qrayPrewarmBudgetMs.GetFloat()));
 
     if (g_dynPbrInstance != inst)
     {
@@ -2777,11 +2891,18 @@ void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw)
         g_dynPbrInstance = inst;
     }
 
-    std::unordered_set<const idMaterial *> seenMats;
-    seenMats.reserve(256u);
     uint32_t prewarmedMats = 0u;
     uint32_t prewarmedMeshes = 0u;
 
+    // Phase 1: collect missing rigid local meshes (DM_STATIC entities) and build them in parallel.
+    struct RigidPrewarmTask
+    {
+        RigidLocalMeshKey key;
+        const srfTriangles_t *geo = nullptr;
+        uint64_t fingerprint = 0ull;
+    };
+    std::vector<RigidPrewarmTask> rigidTasks;
+    std::unordered_set<RigidLocalMeshKey, RigidLocalMeshKeyHash> seenMeshKeys;
     for (int idx = 0; idx < rw->entityDefs.Num(); ++idx)
     {
         const idRenderEntityLocal *entDef = rw->entityDefs[idx];
@@ -2798,6 +2919,10 @@ void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw)
         }
         const bool isDmStatic = (model->IsDynamicModel() == DM_STATIC) &&
                                 (entDef->parms.callback == nullptr);
+        if (!isDmStatic)
+        {
+            continue;
+        }
         const int numSurfs = model->NumSurfaces();
         for (int s = 0; s < numSurfs; ++s)
         {
@@ -2815,48 +2940,501 @@ void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw)
                 continue;
             }
             const DynMatMetaEntry &meta = GetOrBuildDynMatMeta(matLib.get(), mat);
-            if (meta.isToolNoDraw || (meta.d3Def && (meta.d3Def->IsOverlayOnly() || meta.d3Def->IsHelperNoDraw())))
+            if (meta.isToolNoDraw ||
+                (meta.d3Def && (meta.d3Def->IsOverlayOnly() || meta.d3Def->IsHelperNoDraw())))
             {
                 continue;
             }
-
-            if (isDmStatic && mat->Deform() == DFRM_NONE && ms->geometry->verts &&
-                ms->geometry->indexes && ms->geometry->numVerts > 0 && ms->geometry->numIndexes >= 3)
-            {
-                const bool useSmooth = (ms->geometry->dominantTris != nullptr);
-                const bool backSided = (mat->GetCullType() == CT_BACK_SIDED);
-                const bool twoSided = (mat->GetCullType() == CT_TWO_SIDED || mat->ShouldCreateBackSides());
-                const bool cutoutBias = (meta.d3Def && meta.d3Def->IsLitDiffuseCutoutDecal());
-                if (GetOrBuildRigidLocalMesh(ms->geometry, backSided, twoSided, cutoutBias, useSmooth))
-                {
-                    ++prewarmedMeshes;
-                }
-            }
-
-            if (prewarmedMats >= kMaxPrewarmDynMaterials || seenMats.count(mat) != 0u)
+            if (mat->Deform() != DFRM_NONE || !ms->geometry->verts ||
+                !ms->geometry->indexes || ms->geometry->numVerts <= 0 ||
+                ms->geometry->numIndexes < 3)
             {
                 continue;
             }
-            seenMats.insert(mat);
-
-            if (mat->Deform() == DFRM_EYEBALL)
+            const bool useSmooth = (ms->geometry->dominantTris != nullptr);
+            const bool backSided = (mat->GetCullType() == CT_BACK_SIDED);
+            const bool twoSided =
+                (mat->GetCullType() == CT_TWO_SIDED || mat->ShouldCreateBackSides());
+            const bool cutoutBias = (meta.d3Def && meta.d3Def->IsLitDiffuseCutoutDecal());
+            const RigidLocalMeshKey key{ ms->geometry, backSided, twoSided, cutoutBias, useSmooth };
+            if (!seenMeshKeys.insert(key).second)
             {
                 continue;
             }
-            if (!meta.normName.empty() && g_dynPbrCache.find(meta.normName) != g_dynPbrCache.end())
+            const size_t nVerts = static_cast<size_t>(ms->geometry->numVerts);
+            const size_t nIndices = static_cast<size_t>(ms->geometry->numIndexes);
+            const uint64_t fp = ComputeD3RigidMeshFingerprint(
+                nVerts, nIndices, ms->geometry->verts, ms->geometry->indexes,
+                ms->geometry->verts[0].xyz.ToFloatPtr(),
+                ms->geometry->verts[nVerts / 2u].xyz.ToFloatPtr(),
+                ms->geometry->verts[nVerts - 1u].xyz.ToFloatPtr());
+            if (const auto it = g_rigidMeshCache.find(key);
+                it != g_rigidMeshCache.end() && it->second.fingerprint == fp &&
+                it->second.opaqueMeshKey != 0ull && it->second.indices.size() >= 3u)
             {
                 continue;
             }
-            if (!meta.normName.empty() && runtime.materials.IndexOf(meta.normName) >= 0)
+            if (!ms->geometry->tangentsCalculated && !useSmooth)
             {
-                continue;
+                R_DeriveTangents(const_cast<srfTriangles_t *>(ms->geometry), false);
             }
-
-            ResolveMaterialForDynamicSurface(inst, runtime, assets, meta.d3Def, mat,
-                                             meta.normName, entDef, nullptr, fallbackMat);
-            ++prewarmedMats;
+            rigidTasks.push_back({ key, ms->geometry, fp });
         }
     }
+
+    if (!rigidTasks.empty())
+    {
+        std::vector<RigidLocalMeshEntry> built(rigidTasks.size());
+        std::vector<uint8_t> builtOk(rigidTasks.size(), 0u);
+        D3ParallelWorkerPool &pool = QrayBackend_GetUploadWorkerPool();
+        pool.ParallelFor(
+            rigidTasks.size(),
+            [&](size_t, size_t taskIdx) {
+                const RigidPrewarmTask &task = rigidTasks[taskIdx];
+                if (BuildRigidLocalMeshData(task.geo, task.key.backSided, task.key.twoSided,
+                                            task.key.cutoutBias, task.key.useSmoothRecompute,
+                                            task.fingerprint, built[taskIdx]))
+                {
+                    builtOk[taskIdx] = 1u;
+                }
+            },
+            2u);
+        for (size_t i = 0; i < rigidTasks.size(); ++i)
+        {
+            if (!builtOk[i])
+            {
+                continue;
+            }
+            built[i].opaqueMeshKey = NextInstancedMeshKey();
+            built[i].nonOpaqueMeshKey = NextInstancedMeshKey();
+            g_rigidMeshCache[rigidTasks[i].key] = std::move(built[i]);
+            ++prewarmedMeshes;
+        }
+    }
+
+    // Phase 2: prewarm dynamic PBR materials under the configured CPU budget.
+    // Prioritize first-person viewer entities and nearest entities to the player start,
+    // and parallel-predecode their texture expressions so each PBR build only copies pixels.
+    struct PrewarmEntityEntry
+    {
+        const idRenderEntityLocal *entDef = nullptr;
+        bool isFpv = false;
+        float distSq = 0.0f;
+    };
+    const idVec3 prewarmCam = runtime.scene.hasCamera
+                                 ? idVec3(runtime.scene.cameraPosition[0],
+                                          runtime.scene.cameraPosition[1],
+                                          runtime.scene.cameraPosition[2])
+                                 : idVec3(0.0f, 0.0f, 0.0f);
+    std::vector<PrewarmEntityEntry> prewarmEntities;
+    prewarmEntities.reserve(static_cast<size_t>(rw->entityDefs.Num()));
+    for (int idx = 0; idx < rw->entityDefs.Num(); ++idx)
+    {
+        const idRenderEntityLocal *entDef = rw->entityDefs[idx];
+        if (!entDef || !entDef->parms.hModel)
+        {
+            continue;
+        }
+        const idRenderModel *model = entDef->parms.hModel;
+        if (model->IsStaticWorldModel() || QrayScene_IsBakedStaticEntity(entDef) ||
+            QrayDynamics_IsNonTracedFxModelName(model->Name()) ||
+            dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
+        {
+            continue;
+        }
+        PrewarmEntityEntry entry;
+        entry.entDef = entDef;
+        entry.isFpv = (entDef->parms.allowSurfaceInViewID != 0) ||
+                      entDef->parms.weaponDepthHack;
+        entry.distSq = (entDef->parms.origin - prewarmCam).LengthSqr();
+        prewarmEntities.push_back(entry);
+    }
+    std::sort(prewarmEntities.begin(), prewarmEntities.end(),
+              [](const PrewarmEntityEntry &a, const PrewarmEntityEntry &b) {
+                  if (a.isFpv != b.isFpv)
+                  {
+                      return a.isFpv;
+                  }
+                  return a.distSq < b.distSq;
+              });
+
+    const EditorMaterialsDocument *activeDoc = QrayScene_GetActiveMaterialsDoc();
+    constexpr size_t kMaxPrewarmMatCandidates = 24u;
+    constexpr size_t kMaxPrewarmHintCandidates = 13u;
+    constexpr size_t kMaxPrewarmEntityCandidates = 8u;
+    std::vector<PrewarmMatCandidate> matCandidates;
+    matCandidates.reserve(kMaxPrewarmMatCandidates);
+    std::unordered_set<const idMaterial *> seenCandidateMats;
+    std::unordered_set<std::string> seenCandidateNames;
+
+    auto addCandidateMat = [&](const idMaterial *mat, const idRenderEntityLocal *entDef,
+                               bool allowAuthored = false) {
+        if (matCandidates.size() >= kMaxPrewarmMatCandidates || !mat ||
+            !seenCandidateMats.insert(mat).second)
+        {
+            return false;
+        }
+        if (!mat->IsDrawn() || mat->IsFogLight() || mat->IsBlendLight() || mat->HasGui() ||
+            mat->Spectrum() != 0 || mat->Deform() == DFRM_EYEBALL ||
+            QrayDynamics_IsNonTracedFxDeform(static_cast<int>(mat->Deform())))
+        {
+            return false;
+        }
+        const DynMatMetaEntry &meta = GetOrBuildDynMatMeta(matLib.get(), mat);
+        if (meta.isToolNoDraw ||
+            (meta.d3Def && (meta.d3Def->IsOverlayOnly() || meta.d3Def->IsHelperNoDraw())))
+        {
+            return false;
+        }
+        if (!meta.normName.empty())
+        {
+            if (!allowAuthored && activeDoc && activeDoc->Exists() &&
+                activeDoc->HasMaterial(meta.normName))
+            {
+                // Authored overrides may reference large upscaled texture sets; stream them on
+                // demand instead of synchronously reading hundreds of MB during level load.
+                return false;
+            }
+            if (!seenCandidateNames.insert(meta.normName).second)
+            {
+                return false;
+            }
+            if (g_dynPbrCache.find(meta.normName) != g_dynPbrCache.end() ||
+                runtime.materials.IndexOf(meta.normName) >= 0)
+            {
+                return false;
+            }
+        }
+        matCandidates.push_back({ mat, entDef });
+        return true;
+    };
+
+    std::vector<std::string> predecodeExprs;
+    std::unordered_set<std::string> seenPredecodeMats;
+    auto appendPredecodeExprs = [&](const std::string &normName, const D3MaterialDef *defIn) {
+        if (normName.empty() || !seenPredecodeMats.insert(normName).second)
+        {
+            return;
+        }
+        const D3MaterialDef def =
+            defIn ? *defIn : (matLib ? matLib->ResolveOrImplicit(normName) : D3MaterialDef{});
+        if (activeDoc && activeDoc->Exists() && activeDoc->HasMaterial(normName))
+        {
+            EditorMaterialParams authored;
+            if (activeDoc->ReadMaterial(normName, authored))
+            {
+                if (!authored.baseTexture.empty())
+                {
+                    predecodeExprs.push_back(authored.baseTexture);
+                }
+                if (!authored.normalTexture.empty())
+                {
+                    predecodeExprs.push_back(authored.normalTexture);
+                }
+                if (!authored.heightTexture.empty())
+                {
+                    predecodeExprs.push_back(authored.heightTexture);
+                }
+                if (!authored.glossTexture.empty())
+                {
+                    predecodeExprs.push_back(authored.glossTexture);
+                }
+                if (!authored.emissiveTexture.empty())
+                {
+                    predecodeExprs.push_back(authored.emissiveTexture);
+                }
+            }
+        }
+        const std::string primaryExpr = def.PreferredAlbedoExpr();
+        if (!primaryExpr.empty())
+        {
+            predecodeExprs.push_back(primaryExpr);
+        }
+        if (!def.editorImage.empty() && def.editorImage != primaryExpr)
+        {
+            predecodeExprs.push_back(def.editorImage);
+        }
+        if (!def.name.empty() && def.name != primaryExpr)
+        {
+            predecodeExprs.push_back(def.name);
+        }
+        if (!def.emissiveMap.empty())
+        {
+            predecodeExprs.push_back(def.emissiveMap);
+        }
+        std::string normMap;
+        std::string heightMap;
+        std::string glossMap;
+        ResolveD3DefaultPbrMaps(&assets, def, normMap, heightMap, glossMap);
+        if (!normMap.empty())
+        {
+            predecodeExprs.push_back(normMap);
+        }
+        if (!heightMap.empty())
+        {
+            predecodeExprs.push_back(heightMap);
+        }
+        if (!glossMap.empty())
+        {
+            predecodeExprs.push_back(glossMap);
+        }
+    };
+
+    // Collect materials from companion .map entity hints + player/weapon models (dormant/FPV
+    // entities are not yet present in rw->entityDefs during the settle frames).
+    std::vector<const idMaterial *> hintMats;
+    std::vector<std::string> hintMatNames;
+    std::unordered_set<const idMaterial *> seenHintMats;
+    auto findHintSkin = [&](const char *classname) -> const idDeclSkin * {
+        if (!gameEdit || !declManager || !classname || !classname[0])
+        {
+            return nullptr;
+        }
+        const idDict *def = gameEdit->FindEntityDefDict(classname, false);
+        if (!def)
+        {
+            return nullptr;
+        }
+        const char *skinName = def->GetString("skin");
+        if (!skinName || !skinName[0])
+        {
+            return nullptr;
+        }
+        return declManager->FindSkin(skinName, false);
+    };
+    auto isAuthoredWeaponMat = [&](const idMaterial *mat) -> bool {
+        if (!activeDoc || !activeDoc->Exists() || !mat || !mat->GetName())
+        {
+            return false;
+        }
+        const std::string norm = NormalizeD3MaterialName(mat->GetName());
+        return norm.rfind("models/weapons/", 0) == 0 && activeDoc->HasMaterial(norm);
+    };
+    auto addHintMaterial = [&](const idMaterial *mat, const idDeclSkin *skin) {
+        if (!mat || isAuthoredWeaponMat(mat))
+        {
+            return;
+        }
+        const idMaterial *mapped = skin ? skin->RemapShaderBySkin(mat) : mat;
+        const idMaterial *effective = mapped ? mapped : mat;
+        if (effective && seenHintMats.insert(effective).second)
+        {
+            hintMats.push_back(effective);
+        }
+    };
+    auto addModelHintMats = [&](const idRenderModel *model, const idDeclSkin *skin) {
+        if (!model || model->IsStaticWorldModel() || model->IsDefaultModel())
+        {
+            return;
+        }
+        if (!model->IsLoaded())
+        {
+            const_cast<idRenderModel *>(model)->LoadModel();
+        }
+        const int numSurfs = model->NumSurfaces();
+        for (int s = 0; s < numSurfs; ++s)
+        {
+            const modelSurface_t *ms = model->Surface(s);
+            if (!ms || !ms->shader)
+            {
+                continue;
+            }
+            addHintMaterial(ms->shader, skin);
+        }
+        if (numSurfs == 0 && model->Name())
+        {
+            const std::string modelName = model->Name();
+            if (modelName.size() >= 8 &&
+                modelName.compare(modelName.size() - 8, 8, ".md5mesh") == 0)
+            {
+                D3ParsedMd5Rig rig;
+                std::string err;
+                if (LoadD3Md5RigFromAssets(&assets, modelName, rig, err))
+                {
+                    for (const D3Md5Mesh &mesh : rig.meshes)
+                    {
+                        if (mesh.shader.empty())
+                        {
+                            continue;
+                        }
+                        if (declManager)
+                        {
+                            if (const idDecl *decl = declManager->FindType(
+                                    DECL_MATERIAL, mesh.shader.c_str(), false))
+                            {
+                                addHintMaterial(static_cast<const idMaterial *>(decl), skin);
+                                continue;
+                            }
+                        }
+                        hintMatNames.push_back(mesh.shader);
+                    }
+                }
+            }
+        }
+    };
+    auto addWeaponHintMats = [&](const char *classname) {
+        if (!gameEdit || !classname || !classname[0])
+        {
+            return;
+        }
+        const idDeclSkin *skin = findHintSkin(classname);
+        const idDict *def = gameEdit->FindEntityDefDict(classname, false);
+        if (!def)
+        {
+            return;
+        }
+        const char *modelView = def->GetString("model_view");
+        if (modelView && modelView[0] != '\0')
+        {
+            idDict viewDict;
+            viewDict.Set("model", modelView);
+            addModelHintMats(gameEdit->ANIM_GetModelFromEntityDef(&viewDict), skin);
+        }
+        const char *modelWorld = def->GetString("model_world");
+        if (modelWorld && modelWorld[0] != '\0')
+        {
+            idDict worldDict;
+            worldDict.Set("model", modelWorld);
+            addModelHintMats(gameEdit->ANIM_GetModelFromEntityDef(&worldDict), skin);
+        }
+    };
+    std::unordered_set<std::string> mapWeaponNames;
+    if (gameEdit)
+    {
+        addModelHintMats(gameEdit->ANIM_GetModelFromEntityDef("player"),
+                         findHintSkin("player_doommarine"));
+        addModelHintMats(gameEdit->ANIM_GetModelFromEntityDef("player_doommarine"),
+                         findHintSkin("player_doommarine"));
+        addWeaponHintMats("weapon_fists");
+        addWeaponHintMats("weapon_flashlight");
+        for (const D3ProcMapEntityHint &hint : GetLastD3ProcMapEntityHints())
+        {
+            if (hint.classname.rfind("weapon_", 0) == 0)
+            {
+                mapWeaponNames.insert(hint.classname.substr(7));
+                addWeaponHintMats(hint.classname.c_str());
+                continue;
+            }
+            if (hint.classname.rfind("monster_", 0) == 0 ||
+                hint.classname.rfind("char_", 0) == 0 ||
+                hint.classname.rfind("npc_", 0) == 0)
+            {
+                const idDict *def = gameEdit->FindEntityDefDict(hint.classname.c_str(), false);
+                if (def)
+                {
+                    addModelHintMats(gameEdit->ANIM_GetModelFromEntityDef(def),
+                                     findHintSkin(hint.classname.c_str()));
+                }
+            }
+        }
+    }
+    for (const std::string &name : hintMatNames)
+    {
+        const std::string norm = NormalizeD3MaterialName(name);
+        if (activeDoc && activeDoc->Exists() && activeDoc->HasMaterial(norm) &&
+            norm.rfind("models/weapons/", 0) == 0)
+        {
+            continue;
+        }
+        const D3MaterialDef *def = matLib ? matLib->Find(name) : nullptr;
+        appendPredecodeExprs(norm, def);
+    }
+    for (const idMaterial *mat : hintMats)
+    {
+        if (matCandidates.size() >= kMaxPrewarmHintCandidates)
+        {
+            break;
+        }
+        addCandidateMat(mat, nullptr);
+    }
+
+    size_t entityCandidates = 0u;
+    for (const PrewarmEntityEntry &entry : prewarmEntities)
+    {
+        if (entityCandidates >= kMaxPrewarmEntityCandidates ||
+            matCandidates.size() >= kMaxPrewarmMatCandidates)
+        {
+            break;
+        }
+        const idRenderEntityLocal *entDef = entry.entDef;
+        const idRenderModel *model = entDef->parms.hModel;
+        const int numSurfs = model->NumSurfaces();
+        for (int s = 0; s < numSurfs; ++s)
+        {
+            if (entityCandidates >= kMaxPrewarmEntityCandidates ||
+                matCandidates.size() >= kMaxPrewarmMatCandidates)
+            {
+                break;
+            }
+            const modelSurface_t *ms = model->Surface(s);
+            if (!ms || !ms->shader || !ms->geometry)
+            {
+                continue;
+            }
+            const idMaterial *mat = R_RemapShaderBySkin(
+                ms->shader, entDef->parms.customSkin, entDef->parms.customShader);
+            if (addCandidateMat(mat, entDef))
+            {
+                ++entityCandidates;
+            }
+        }
+    }
+
+    std::vector<const idMaterial *> authoredWeaponCandidates;
+    if (activeDoc && activeDoc->Exists() && declManager && !mapWeaponNames.empty())
+    {
+        for (const std::string &name : activeDoc->MaterialNames())
+        {
+            if (name.rfind("models/weapons/", 0) != 0)
+            {
+                continue;
+            }
+            const size_t slash = name.find('/', 15u);
+            const std::string weaponDir =
+                (slash != std::string::npos) ? name.substr(15u, slash - 15u) : std::string();
+            if (weaponDir.empty() || mapWeaponNames.count(weaponDir) == 0u)
+            {
+                continue;
+            }
+            if (const idMaterial *mat = declManager->FindMaterial(name.c_str(), false))
+            {
+                authoredWeaponCandidates.push_back(mat);
+            }
+        }
+    }
+    for (const idMaterial *mat : authoredWeaponCandidates)
+    {
+        addCandidateMat(mat, nullptr, true);
+    }
+
+    for (const PrewarmMatCandidate &candidate : matCandidates)
+    {
+        const DynMatMetaEntry &meta = GetOrBuildDynMatMeta(matLib.get(), candidate.mat);
+        appendPredecodeExprs(meta.normName, meta.d3Def);
+    }
+    if (!predecodeExprs.empty())
+    {
+        PredecodeD3ImagesForLevelLoad(&assets, predecodeExprs);
+    }
+
+    for (const PrewarmMatCandidate &candidate : matCandidates)
+    {
+        if (!g_dynMatBudget.CanBuildAnother())
+        {
+            break;
+        }
+        const DynMatMetaEntry &meta = GetOrBuildDynMatMeta(matLib.get(), candidate.mat);
+        const bool suppressColoredEmission = ShouldSuppressColoredEmission(meta.d3Def, candidate.entDef);
+        const DynResolvedMatKey resolvedKey{ candidate.mat, suppressColoredEmission, false };
+        if (g_dynResolvedMatCache.find(resolvedKey) != g_dynResolvedMatCache.end())
+        {
+            continue;
+        }
+        ResolveMaterialForDynamicSurface(inst, runtime, assets, meta.d3Def, candidate.mat,
+                                         meta.normName, candidate.entDef, nullptr, fallbackMat);
+        ++prewarmedMats;
+    }
+    ClearD3PredecodedImageCache();
 
     const double elapsedMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
@@ -2892,17 +3470,27 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
     const QrMaterial fallbackMat = QrayBackend_GetWhiteMaterial();
 
-    static std::unordered_map<const idRenderEntityLocal *, VisibleDrawSurfLookup> visibleLookups;
-    static std::unordered_map<const idMaterial *, size_t> deformedCursor;
+    static std::vector<VisibleDrawSurfLookup> visibleLookups;
+    static std::vector<int> activeVisibleLookupIndices;
     static std::vector<float> regsScratch;
     static std::vector<float> evalRegsPool;
     static std::vector<PreparedDynSurfaceTask> preparedTasks;
     static std::vector<std::vector<EditorEmissiveLight>> taskDtalChunks;
     static std::vector<float> taskDtalFades;
 
-    BuildVisibleDrawSurfLookups(vd, visibleLookups);
+    BuildVisibleDrawSurfLookups(vd, visibleLookups, activeVisibleLookupIndices);
     evalRegsPool.clear();
     preparedTasks.clear();
+
+    auto getVisibleLookup = [&](const idRenderEntityLocal *entDef) -> VisibleDrawSurfLookup * {
+        if (!entDef || entDef->index < 0 ||
+            static_cast<size_t>(entDef->index) >= visibleLookups.size())
+        {
+            return nullptr;
+        }
+        VisibleDrawSurfLookup &entry = visibleLookups[static_cast<size_t>(entDef->index)];
+        return entry.present ? &entry : nullptr;
+    };
 
     const idRenderWorldLocal *rw = vd->renderWorld;
     const int viewId = vd->renderView.viewID;
@@ -2926,11 +3514,9 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
             {
                 continue;
             }
-            const auto visIt = visibleLookups.find(entDef);
             PrepareEntityDeterministicSurfaces(
                 inst, runtime, assets, matLib.get(), entDef, vd,
-                (visIt != visibleLookups.end()) ? &visIt->second : nullptr,
-                deformedCursor, regsScratch, evalRegsPool, fallbackMat, 1.0f,
+                getVisibleLookup(entDef), regsScratch, evalRegsPool, fallbackMat, 1.0f,
                 g_dynDtalBudget, preparedTasks, taskDtalChunks);
         }
     }
@@ -2950,8 +3536,8 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
         {
             continue;
         }
-        const auto visIt = visibleLookups.find(entDef);
-        if (visIt == visibleLookups.end() && !EntityTouchesConnectedArea(vd, entDef))
+        VisibleDrawSurfLookup *visLookup = getVisibleLookup(entDef);
+        if (!visLookup && !EntityTouchesConnectedArea(vd, entDef))
         {
             continue;
         }
@@ -2966,7 +3552,7 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
         {
             continue;
         }
-        if (visIt == visibleLookups.end() && radius < 128.0f &&
+        if (!visLookup && radius < 128.0f &&
             ShouldCullD3Distance(dist, radius, offscreenDist))
         {
             continue;
@@ -2978,8 +3564,7 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
         const float dynDtalFade = ComputeD3RadialFade(dist, radius, dtalCullDist);
         PrepareEntityDeterministicSurfaces(
             inst, runtime, assets, matLib.get(), entDef, vd,
-            (visIt != visibleLookups.end()) ? &visIt->second : nullptr,
-            deformedCursor, regsScratch, evalRegsPool, fallbackMat, dynDtalFade,
+            visLookup, regsScratch, evalRegsPool, fallbackMat, dynDtalFade,
             g_dynDtalBudget, preparedTasks, taskDtalChunks);
     }
 
@@ -2996,18 +3581,27 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
 
     // Phase 2 (parallel workers via SDK upload lanes): transform, normals, cluster, qrUploadGeometry.
     D3ParallelWorkerPool &pool = QrayBackend_GetUploadWorkerPool();
-    pool.ParallelFor(
+    const double waitStart = QrayProfiler_BeginWait();
+    pool.ParallelForWorkers(
         taskCount,
-        [&](size_t workerIdx, size_t taskIdx) {
+        [&](size_t workerIdx, const D3ParallelWorkerPool::RangeFetcher &ranges) {
             const size_t slot = workerIdx % kMaxDynWorkers;
             const uint32_t lane = static_cast<uint32_t>(QR_UPLOAD_LANE_ENTITIES_0 + slot);
-            qrUploadLanePush(inst, lane);
-            ExecutePreparedDynamicSurfaceTask(inst, runtime, preparedTasks[taskIdx],
-                                              evalRegsPool, g_dynDtalBudget,
-                                              g_dynWorkerScratch[slot], taskDtalChunks[taskIdx]);
-            qrUploadLanePop(inst);
+            D3ScopedUploadLane uploadLane(inst, lane);
+            size_t begin = 0u;
+            size_t end = 0u;
+            while (ranges.Next(begin, end))
+            {
+                for (size_t taskIdx = begin; taskIdx < end; ++taskIdx)
+                {
+                    ExecutePreparedDynamicSurfaceTask(inst, runtime, preparedTasks[taskIdx],
+                                                      evalRegsPool, g_dynDtalBudget,
+                                                      g_dynWorkerScratch[slot], taskDtalChunks[taskIdx]);
+                }
+            }
         },
         4u);
+    QrayProfiler_EndWait(waitStart);
 
     // Phase 3 (main thread): aggregate stats & merge dynamic DTAL in deterministic task order.
     for (size_t w = 0; w < kMaxDynWorkers; ++w)
@@ -3103,6 +3697,7 @@ void QrayDynamics_DestroyGpuResources(void)
     g_dynEmissiveLights.clear();
     g_dynDtalBudget = 0;
     g_dynPbrInstance = nullptr;
+    ClearD3PredecodedImageCache();
 }
 
 uint32_t QrayDynamics_GetLastUploadedSurfaces(void)
@@ -3128,4 +3723,14 @@ uint32_t QrayDynamics_GetLastRigidCachedSurfaces(void)
 uint32_t QrayDynamics_GetCachedRigidMeshCount(void)
 {
     return static_cast<uint32_t>(g_rigidMeshCache.size());
+}
+
+bool QrayDynamics_CanBuildDynamicMaterial(void)
+{
+    return g_dynMatBudget.CanBuildAnother();
+}
+
+void QrayDynamics_RecordDynamicMaterialBuild(double durationMs)
+{
+    g_dynMatBudget.RecordBuild(durationMs);
 }

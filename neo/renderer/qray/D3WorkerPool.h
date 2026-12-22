@@ -9,7 +9,10 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
+
+#include <qray/qray.h>
 
 /// Persistent pool of N worker threads for bounded per-frame parallel loops.
 /// Each worker receives its deterministic index `0..WorkerCount()-1` so callers
@@ -79,10 +82,58 @@ public:
 
     bool IsRunning() const { return WorkerCount() > 0; }
 
+    /// Chunked range fetcher passed to ParallelForWorkers bodies.
+    struct RangeFetcher
+    {
+        std::atomic<size_t> *nextIndex = nullptr;
+        size_t itemCount = 0u;
+        size_t chunkSize = 1u;
+
+        bool Next(size_t &outBegin, size_t &outEnd) const
+        {
+            if (!nextIndex || itemCount == 0u)
+            {
+                return false;
+            }
+            const size_t start = nextIndex->fetch_add(chunkSize, std::memory_order_relaxed);
+            if (start >= itemCount)
+            {
+                return false;
+            }
+            outBegin = start;
+            outEnd = std::min(start + chunkSize, itemCount);
+            return true;
+        }
+    };
+
     /// Runs `fn(workerIdx, itemIdx)` across `[0, itemCount)` and blocks until all items complete.
-    /// Falls back inline on the caller thread (`workerIdx = 0`) when unstarted or `itemCount <= 1`.
+    /// Uses chunked work-stealing and stack-allocated dispatch (no per-call heap allocation).
+    /// Falls back inline on the caller thread (`workerIdx = 0`) when unstarted or `itemCount < minParallelItems`.
     template <typename Fn>
     void ParallelFor(size_t itemCount, Fn &&fn, size_t minParallelItems = 2u)
+    {
+        ParallelForWorkers(
+            itemCount,
+            [&](size_t workerIdx, const RangeFetcher &ranges) {
+                size_t begin = 0u;
+                size_t end = 0u;
+                while (ranges.Next(begin, end))
+                {
+                    for (size_t idx = begin; idx < end; ++idx)
+                    {
+                        fn(workerIdx, idx);
+                    }
+                }
+            },
+            minParallelItems);
+    }
+
+    /// Runs `workerBody(workerIdx, const RangeFetcher &)` once per active worker (including inline
+    /// fallback on worker 0) and blocks until all workers finish. Used to hold RAII per-worker
+    /// state (SDK upload lane, deferred light slot) across a worker's whole chunk loop.
+    template <typename WorkerBodyFn>
+    void ParallelForWorkers(size_t itemCount, WorkerBodyFn &&workerBody,
+                            size_t minParallelItems = 2u)
     {
         if (itemCount == 0u)
         {
@@ -95,51 +146,61 @@ public:
         }
         if (workerCount <= 1u || itemCount < minParallelItems)
         {
-            for (size_t i = 0; i < itemCount; ++i)
-            {
-                fn(static_cast<size_t>(0u), i);
-            }
+            std::atomic<size_t> inlineNext{ 0u };
+            const RangeFetcher inlineRanges{ &inlineNext, itemCount, itemCount };
+            workerBody(static_cast<size_t>(0u), inlineRanges);
             return;
         }
 
         const size_t activeCount = std::min(workerCount, itemCount);
-        std::atomic<size_t> nextIndex{ 0u };
-        auto wrapper = [&](size_t workerIdx) {
-            if (workerIdx >= activeCount)
-            {
-                return;
-            }
-            for (;;)
-            {
-                const size_t idx = nextIndex.fetch_add(1u, std::memory_order_relaxed);
-                if (idx >= itemCount)
-                {
-                    break;
-                }
-                fn(workerIdx, idx);
-            }
+        const size_t targetChunks = activeCount * 4u;
+        const size_t chunkSize = std::max<size_t>(1u, (itemCount + targetChunks - 1u) / targetChunks);
+        using BodyT = std::remove_reference_t<WorkerBodyFn>;
+
+        struct TaskState
+        {
+            BodyT *body = nullptr;
+            size_t itemCount = 0u;
+            size_t chunkSize = 1u;
+            size_t activeCount = 0u;
+            std::atomic<size_t> nextIndex{ 0u };
         };
 
-        std::function<void(size_t)> taskFn = wrapper;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_workers.empty())
+        TaskState state{};
+        state.body = &workerBody;
+        state.itemCount = itemCount;
+        state.chunkSize = chunkSize;
+        state.activeCount = activeCount;
+        state.nextIndex.store(0u, std::memory_order_relaxed);
+
+        auto invoke = +[](void *raw, size_t workerIdx) {
+            TaskState *s = static_cast<TaskState *>(raw);
+            if (workerIdx >= s->activeCount)
             {
-                for (size_t i = 0; i < itemCount; ++i)
-                {
-                    fn(static_cast<size_t>(0u), i);
-                }
                 return;
             }
-            m_task = &taskFn;
-            m_activeWorkers = m_workers.size();
-            ++m_generation;
-            m_workCv.notify_all();
-        }
+            const RangeFetcher ranges{ &s->nextIndex, s->itemCount, s->chunkSize };
+            (*s->body)(workerIdx, ranges);
+        };
 
         std::unique_lock<std::mutex> lock(m_mutex);
+        if (m_workers.empty())
+        {
+            lock.unlock();
+            std::atomic<size_t> inlineNext{ 0u };
+            const RangeFetcher inlineRanges{ &inlineNext, itemCount, itemCount };
+            workerBody(static_cast<size_t>(0u), inlineRanges);
+            return;
+        }
+        m_taskInvoke = invoke;
+        m_taskState = &state;
+        m_activeWorkers = m_workers.size();
+        ++m_generation;
+        m_workCv.notify_all();
+
         m_doneCv.wait(lock, [this]() { return m_activeWorkers == 0u; });
-        m_task = nullptr;
+        m_taskInvoke = nullptr;
+        m_taskState = nullptr;
     }
 
 private:
@@ -149,7 +210,8 @@ private:
         uint64_t seenGen = 0u;
         for (;;)
         {
-            std::function<void(size_t)> taskCopy;
+            TaskInvokeFn taskInvoke = nullptr;
+            void *taskState = nullptr;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_workCv.wait(lock, [this, &seenGen]() {
@@ -160,17 +222,15 @@ private:
                     return;
                 }
                 seenGen = m_generation;
-                if (m_task)
-                {
-                    taskCopy = *m_task;
-                }
+                taskInvoke = m_taskInvoke;
+                taskState = m_taskState;
             }
 
-            if (taskCopy)
+            if (taskInvoke)
             {
                 try
                 {
-                    taskCopy(workerIdx);
+                    taskInvoke(taskState, workerIdx);
                 }
                 catch (...)
                 {
@@ -191,11 +251,14 @@ private:
         }
     }
 
+    using TaskInvokeFn = void (*)(void *, size_t);
+
     mutable std::mutex m_mutex;
     std::condition_variable m_workCv;
     std::condition_variable m_doneCv;
     std::vector<std::thread> m_workers;
-    std::function<void(size_t)> *m_task = nullptr;
+    TaskInvokeFn m_taskInvoke = nullptr;
+    void *m_taskState = nullptr;
     uint64_t m_generation = 0u;
     size_t m_activeWorkers = 0u;
     bool m_stop = false;
@@ -388,5 +451,58 @@ inline uint32_t MergeD3BudgetedChunks(const std::vector<std::vector<Item>> &chun
     }
     return totalEmitted;
 }
+
+/// RAII guard pairing qrUploadLanePush/qrUploadLanePop on a pooled worker task.
+/// Must be scope-bound on the worker thread before returning to the pool (docs/concurrency.md §5.1).
+class D3ScopedUploadLane
+{
+public:
+    D3ScopedUploadLane(QrInstance instance, uint32_t lane)
+        : m_instance(instance),
+          m_active(instance != nullptr && qrUploadLanePush(instance, lane) == QR_SUCCESS)
+    {
+    }
+    ~D3ScopedUploadLane()
+    {
+        if (m_active)
+        {
+            qrUploadLanePop(m_instance);
+        }
+    }
+    D3ScopedUploadLane(const D3ScopedUploadLane &) = delete;
+    D3ScopedUploadLane &operator=(const D3ScopedUploadLane &) = delete;
+    bool Active() const { return m_active; }
+
+private:
+    QrInstance m_instance = nullptr;
+    bool m_active = false;
+};
+
+/// RAII guard binding one deferred light upload slot [0, QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS-1]
+/// to the calling worker thread until scope exit (docs/concurrency.md §5.2).
+class D3ScopedDeferredLightSlot
+{
+public:
+    D3ScopedDeferredLightSlot(QrInstance instance, uint32_t slot)
+        : m_instance(instance),
+          m_active(instance != nullptr && slot < QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS &&
+                   qrBeginDeferredLightUploads(instance, slot) == QR_SUCCESS)
+    {
+    }
+    ~D3ScopedDeferredLightSlot()
+    {
+        if (m_active)
+        {
+            qrEndDeferredLightUploads(m_instance);
+        }
+    }
+    D3ScopedDeferredLightSlot(const D3ScopedDeferredLightSlot &) = delete;
+    D3ScopedDeferredLightSlot &operator=(const D3ScopedDeferredLightSlot &) = delete;
+    bool Active() const { return m_active; }
+
+private:
+    QrInstance m_instance = nullptr;
+    bool m_active = false;
+};
 
 #endif // __D3_WORKER_POOL_H__

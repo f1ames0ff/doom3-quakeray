@@ -13,6 +13,7 @@
 #include "renderer/qray/D3WorkerPool.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayLights.h"
+#include "renderer/qray/QrayProfiler.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorSceneRuntime.h>
@@ -696,16 +697,25 @@ void QrayLights_UploadView(const struct viewDef_s *vd,
         const bool useParallelDeferred = (lightTaskCount >= 8u && pool.WorkerCount() > 1u);
         if (useParallelDeferred)
         {
-            pool.ParallelFor(
+            const double waitStart = QrayProfiler_BeginWait();
+            pool.ParallelForWorkers(
                 lightTaskCount,
-                [&](size_t workerIdx, size_t taskIdx) {
+                [&](size_t workerIdx, const D3ParallelWorkerPool::RangeFetcher &ranges) {
                     const size_t slot = workerIdx % kMaxLightWorkers;
-                    qrBeginDeferredLightUploads(inst, static_cast<uint32_t>(slot));
-                    ProcessPreparedD3LightTask(inst, g_preparedLightTasks[taskIdx], lightScale,
-                                               lightCullDist, g_lightWorkerScratch[slot]);
-                    qrEndDeferredLightUploads(inst);
+                    D3ScopedDeferredLightSlot deferredSlot(inst, static_cast<uint32_t>(slot));
+                    size_t begin = 0u;
+                    size_t end = 0u;
+                    while (ranges.Next(begin, end))
+                    {
+                        for (size_t taskIdx = begin; taskIdx < end; ++taskIdx)
+                        {
+                            ProcessPreparedD3LightTask(inst, g_preparedLightTasks[taskIdx], lightScale,
+                                                       lightCullDist, g_lightWorkerScratch[slot]);
+                        }
+                    }
                 },
                 8u);
+            QrayProfiler_EndWait(waitStart);
             qrFlushDeferredLightUploads(inst);
         }
         else

@@ -33,6 +33,7 @@ bool QrayEffects_GetGlassParticlesEnabled(void);
 
 // Compatibility wrapper: executes all ordered passes in sequence.
 void QrayEffects_UploadView(const struct viewDef_s *vd, D3CullingStats *stats = nullptr);
+void QrayEffects_InvalidateMaterialCache(void);
 void QrayEffects_DestroyGpuResources(void);
 uint32_t QrayEffects_GetLastUploadedEffects(void);
 

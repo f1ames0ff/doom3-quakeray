@@ -6,6 +6,7 @@
 #include "renderer/tr_local.h"
 #include "renderer/RenderWorld_local.h"
 #include "renderer/qray/D3Culling.h"
+#include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
 #include "renderer/qray/D3QrayParamRegistry.h"
@@ -1032,6 +1033,8 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     // media are wired here after YAML.
     ApplyD3MaterialRuntimeDefaults(GetCachedD3MaterialLibrary(&g_assets));
 
+    // Albedo/emissive predecode cache is no longer needed now that scene.textures holds decoded pixels.
+    ClearD3PredecodedImageCache();
     return true;
 }
 
@@ -1060,17 +1063,47 @@ bool UploadStaticSceneToGpu(QrInstance inst)
     }
 
     const QrMaterial fallbackMat = QrayBackend_GetWhiteMaterial();
+    {
+        std::vector<std::string> predecodeExprs;
+        predecodeExprs.reserve(g_runtime.scene.textures.size() * 4u);
+        for (const EditorTexture &tex : g_runtime.scene.textures)
+        {
+            if (!tex.defaultNormalTexture.empty())
+            {
+                predecodeExprs.push_back(tex.defaultNormalTexture);
+            }
+            if (!tex.defaultHeightTexture.empty())
+            {
+                predecodeExprs.push_back(tex.defaultHeightTexture);
+            }
+            if (!tex.defaultGlossTexture.empty())
+            {
+                predecodeExprs.push_back(tex.defaultGlossTexture);
+            }
+            if (!tex.defaultEmissiveTexture.empty())
+            {
+                predecodeExprs.push_back(tex.defaultEmissiveTexture);
+            }
+        }
+        if (!predecodeExprs.empty())
+        {
+            PredecodeD3ImagesForLevelLoad(&g_assets, predecodeExprs);
+        }
+    }
     if (!g_runtime.CreateTextureMaterials(inst, g_assets, QraySceneLog))
     {
+        ClearD3PredecodedImageCache();
         Sys_Printf("QuakeRay WARNING: CreateTextureMaterials failed for %s\n", g_loadedProcPath.c_str());
         return false;
     }
     QrayDynamics_ResetInstancedMeshes();
     if (!g_runtime.UploadStaticGeometry(inst, g_assets, fallbackMat, QraySceneLog))
     {
+        ClearD3PredecodedImageCache();
         Sys_Printf("QuakeRay WARNING: UploadStaticGeometry failed for %s\n", g_loadedProcPath.c_str());
         return false;
     }
+    ClearD3PredecodedImageCache();
     if (!g_runtime.UploadWorldClusters(inst, QraySceneLog))
     {
         Sys_Printf("QuakeRay WARNING: UploadWorldClusters failed for %s\n", g_loadedProcPath.c_str());
@@ -1298,8 +1331,23 @@ void QrayScene_OnEndLevelLoad(const idRenderWorldLocal *world)
     {
         return;
     }
-    QrayDynamics_PrewarmWorld(target);
     QrayBackend_PrewarmCommonUiMaterials();
+    g_prewarmedWorld = target;
+}
+
+void QrayScene_OnPostSpawnPrewarm(const idRenderWorldLocal *world)
+{
+    if (!R_UseQuakeRay())
+    {
+        return;
+    }
+    const idRenderWorldLocal *target = world ? world : g_loadedWorld;
+    QrayScene_EnsureGpuUploaded();
+    if (!target || !QrayBackend_GetInstance())
+    {
+        return;
+    }
+    QrayDynamics_PrewarmWorld(target);
     g_prewarmedWorld = target;
 }
 
@@ -1509,6 +1557,7 @@ void QrayScene_RebuildDtalAndLights(bool rebuildStaticGeometry)
     g_authoredDtalCache.clear();
     QrayDynamics_InvalidateDtalCache();
     QrayDynamics_InvalidateMaterialCache();
+    QrayEffects_InvalidateMaterialCache();
     if (rebuildStaticGeometry || g_runtime.HasForceRasterizedSetChanged())
     {
         QrayDynamics_ResetInstancedMeshes();
@@ -1570,6 +1619,7 @@ void QrayScene_ReloadConfigAndSkyFromDisk(void)
 
     g_authoredDtalCache.clear();
     QrayDynamics_InvalidateMaterialCache();
+    QrayEffects_InvalidateMaterialCache();
     if (!g_hasAuthoredConfig)
     {
         ConfigureFallbackDoom3Settings(QrayBackend_GetInstance());

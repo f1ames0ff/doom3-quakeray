@@ -6,11 +6,16 @@
 #include <stb_image.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace
 {
@@ -415,6 +420,80 @@ std::string NormalizeD3RelativeImagePath(const std::string &raw)
     return p;
 }
 
+struct D3PredecodedImageEntry
+{
+    std::vector<uint8_t> rgba;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::string resolvedPath;
+    bool isRxgbNormal = false;
+};
+
+std::mutex g_d3PredecodedMutex;
+std::unordered_map<std::string, D3PredecodedImageEntry> g_d3PredecodedImages;
+
+std::string NormalizeD3PredecodeExprKey(const std::string &imageExpr)
+{
+    std::string key = TrimAscii(imageExpr);
+    for (char &ch : key)
+    {
+        ch = (ch == '\\') ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return key;
+}
+
+struct D3ImageReader
+{
+    const EditorAssetSource *assets = nullptr;
+    const std::unordered_map<std::string, std::vector<uint8_t>> *preloaded = nullptr;
+    bool allowAssetFallback = true;
+
+    bool ReadFile(const std::string &rawPath, std::vector<uint8_t> &out) const
+    {
+        if (preloaded)
+        {
+            const std::string norm = NormalizeEditorAssetPath(rawPath);
+            auto it = preloaded->find(norm);
+            if (it == preloaded->end())
+            {
+                it = preloaded->find(rawPath);
+            }
+            if (it != preloaded->end() && !it->second.empty())
+            {
+                out = it->second;
+                return true;
+            }
+            if (!allowAssetFallback)
+            {
+                return false;
+            }
+        }
+        if (!assets || !assets->ReadFile(rawPath, out))
+        {
+            return false;
+        }
+        return !out.empty();
+    }
+
+    bool Exists(const std::string &rawPath) const
+    {
+        if (preloaded)
+        {
+            const std::string norm = NormalizeEditorAssetPath(rawPath);
+            if (preloaded->find(norm) != preloaded->end() ||
+                preloaded->find(rawPath) != preloaded->end())
+            {
+                return true;
+            }
+            if (!allowAssetFallback)
+            {
+                return false;
+            }
+        }
+        return assets && assets->Exists(rawPath);
+    }
+};
+
 bool EndsWithIgnoreCase(std::string_view value, std::string_view suffix)
 {
     if (value.size() < suffix.size())
@@ -514,17 +593,13 @@ void BuildD3DirectCandidateList(const std::string &rawPath, std::vector<std::str
     pushUnique("dds/" + bareStem + ".dds");
 }
 
-bool CanResolveD3DirectImageFile(const EditorAssetSource *assets, const std::string &rawPath)
+bool CanResolveD3DirectImageFile(const D3ImageReader &reader, const std::string &rawPath)
 {
-    if (!assets)
-    {
-        return false;
-    }
     std::vector<std::string> candidates;
     BuildD3DirectCandidateList(rawPath, candidates);
     for (const std::string &candidate : candidates)
     {
-        if (assets->Exists(candidate))
+        if (reader.Exists(candidate))
         {
             return true;
         }
@@ -841,32 +916,32 @@ bool IsD3SingleInputProgramFn(const std::string &fn)
            fn == "d3lumaalpha" || fn == "downsize";
 }
 
-bool CanResolveD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr,
+bool CanResolveD3ImageInternal(const D3ImageReader &reader, const std::string &imageExpr,
                                int depth);
 
-bool CanResolveD3ProgramArgs(const EditorAssetSource *assets, const std::string &fn,
+bool CanResolveD3ProgramArgs(const D3ImageReader &reader, const std::string &fn,
                              const std::vector<std::string> &args, int depth)
 {
     if (fn == "heightmap")
     {
-        return !args.empty() && CanResolveD3ImageInternal(assets, args[0], depth + 1);
+        return !args.empty() && CanResolveD3ImageInternal(reader, args[0], depth + 1);
     }
     if (fn == "addnormals" || fn == "add")
     {
-        return args.size() >= 2 && CanResolveD3ImageInternal(assets, args[0], depth + 1) &&
-               CanResolveD3ImageInternal(assets, args[1], depth + 1);
+        return args.size() >= 2 && CanResolveD3ImageInternal(reader, args[0], depth + 1) &&
+               CanResolveD3ImageInternal(reader, args[1], depth + 1);
     }
     if (IsD3SingleInputProgramFn(fn))
     {
-        return !args.empty() && CanResolveD3ImageInternal(assets, args[0], depth + 1);
+        return !args.empty() && CanResolveD3ImageInternal(reader, args[0], depth + 1);
     }
     return false;
 }
 
-bool CanResolveD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr,
+bool CanResolveD3ImageInternal(const D3ImageReader &reader, const std::string &imageExpr,
                                int depth)
 {
-    if (!assets || depth > 16)
+    if ((!reader.assets && !reader.preloaded) || depth > 16)
     {
         return false;
     }
@@ -883,16 +958,16 @@ bool CanResolveD3ImageInternal(const EditorAssetSource *assets, const std::strin
     std::string fn;
     std::vector<std::string> args;
     if (ParseD3ImageProgramCall(expr, fn, args) &&
-        CanResolveD3ProgramArgs(assets, fn, args, depth))
+        CanResolveD3ProgramArgs(reader, fn, args, depth))
     {
         return true;
     }
-    if (CanResolveD3DirectImageFile(assets, expr))
+    if (CanResolveD3DirectImageFile(reader, expr))
     {
         return true;
     }
     const std::string ddsPath = BuildD3CompressedImageProgramDdsPath(expr);
-    return !ddsPath.empty() && assets->Exists(ddsPath);
+    return !ddsPath.empty() && reader.Exists(ddsPath);
 }
 
 bool FindFirstD3LeafPath(const std::string &imageExpr, int depth, std::string &outPath)
@@ -1413,7 +1488,7 @@ bool TryLoadSolidBuiltin(const std::string &lower, std::vector<uint8_t> &outRgba
     return true;
 }
 
-bool TryLoadDirectImageFile(const EditorAssetSource *assets, const std::string &rawPath,
+bool TryLoadDirectImageFile(const D3ImageReader &reader, const std::string &rawPath,
                             std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                             std::string &outResolvedPath, bool *outIsRxgbNormal)
 {
@@ -1423,7 +1498,7 @@ bool TryLoadDirectImageFile(const EditorAssetSource *assets, const std::string &
     for (const std::string &cand : candidates)
     {
         std::vector<uint8_t> bytes;
-        if (!assets->ReadFile(cand, bytes) || bytes.empty())
+        if (!reader.ReadFile(cand, bytes) || bytes.empty())
         {
             continue;
         }
@@ -1440,11 +1515,11 @@ bool TryLoadDirectImageFile(const EditorAssetSource *assets, const std::string &
     return false;
 }
 
-bool LoadD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr, int depth,
+bool LoadD3ImageInternal(const D3ImageReader &reader, const std::string &imageExpr, int depth,
                          std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                          std::string &outResolvedPath, bool *outIsRxgbNormal);
 
-bool LoadD3ImageInternalBody(const EditorAssetSource *assets, const std::string &expr, int depth,
+bool LoadD3ImageInternalBody(const D3ImageReader &reader, const std::string &expr, int depth,
                              std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                              std::string &outResolvedPath, bool *outIsRxgbNormal)
 {
@@ -1471,7 +1546,7 @@ bool LoadD3ImageInternalBody(const EditorAssetSource *assets, const std::string 
             return false;
         }
 
-        if (!LoadD3ImageInternal(assets, args[0], depth + 1, outRgba, outWidth, outHeight,
+        if (!LoadD3ImageInternal(reader, args[0], depth + 1, outRgba, outWidth, outHeight,
                                  outResolvedPath, outIsRxgbNormal))
         {
             return false;
@@ -1496,7 +1571,7 @@ bool LoadD3ImageInternalBody(const EditorAssetSource *assets, const std::string 
             std::vector<uint8_t> rgba2;
             uint32_t w2 = 0, h2 = 0;
             std::string path2;
-            if (!LoadD3ImageInternal(assets, args[1], depth + 1, rgba2, w2, h2, path2, nullptr))
+            if (!LoadD3ImageInternal(reader, args[1], depth + 1, rgba2, w2, h2, path2, nullptr))
             {
                 return false;
             }
@@ -1518,7 +1593,7 @@ bool LoadD3ImageInternalBody(const EditorAssetSource *assets, const std::string 
             std::vector<uint8_t> rgba2;
             uint32_t w2 = 0, h2 = 0;
             std::string path2;
-            if (!LoadD3ImageInternal(assets, args[1], depth + 1, rgba2, w2, h2, path2, nullptr))
+            if (!LoadD3ImageInternal(reader, args[1], depth + 1, rgba2, w2, h2, path2, nullptr))
             {
                 return false;
             }
@@ -1596,14 +1671,15 @@ bool LoadD3ImageInternalBody(const EditorAssetSource *assets, const std::string 
         }
     }
 
-    return TryLoadDirectImageFile(assets, expr, outRgba, outWidth, outHeight, outResolvedPath, outIsRxgbNormal);
+    return TryLoadDirectImageFile(reader, expr, outRgba, outWidth, outHeight, outResolvedPath,
+                                  outIsRxgbNormal);
 }
 
-bool LoadD3ImageInternal(const EditorAssetSource *assets, const std::string &imageExpr, int depth,
+bool LoadD3ImageInternal(const D3ImageReader &reader, const std::string &imageExpr, int depth,
                          std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                          std::string &outResolvedPath, bool *outIsRxgbNormal)
 {
-    if (!assets || depth > 16)
+    if ((!reader.assets && !reader.preloaded) || depth > 16)
     {
         return false;
     }
@@ -1614,7 +1690,7 @@ bool LoadD3ImageInternal(const EditorAssetSource *assets, const std::string &ima
         return false;
     }
 
-    if (LoadD3ImageInternalBody(assets, expr, depth, outRgba, outWidth, outHeight,
+    if (LoadD3ImageInternalBody(reader, expr, depth, outRgba, outWidth, outHeight,
                                 outResolvedPath, outIsRxgbNormal))
     {
         return true;
@@ -1628,13 +1704,69 @@ bool LoadD3ImageInternal(const EditorAssetSource *assets, const std::string &ima
     {
         const std::string ddsPath = BuildD3CompressedImageProgramDdsPath(expr);
         if (!ddsPath.empty() &&
-            TryLoadDirectImageFile(assets, ddsPath, outRgba, outWidth, outHeight,
+            TryLoadDirectImageFile(reader, ddsPath, outRgba, outWidth, outHeight,
                                    outResolvedPath, outIsRxgbNormal))
         {
             return true;
         }
     }
     return false;
+}
+
+void CollectD3PredecodeLeafExprs(const std::string &expr, int depth,
+                                 std::vector<std::string> &outLeaves)
+{
+    if (depth > 16)
+    {
+        return;
+    }
+    const std::string trimmed = TrimAscii(expr);
+    if (trimmed.empty() || IsD3BuiltinOrSolidImageExpr(trimmed))
+    {
+        return;
+    }
+    std::string fn;
+    std::vector<std::string> args;
+    if (ParseD3ImageProgramCall(trimmed, fn, args) && !args.empty())
+    {
+        const std::string lowerFn = ToLowerAscii(fn);
+        CollectD3PredecodeLeafExprs(args[0], depth + 1, outLeaves);
+        if ((lowerFn == "addnormals" || lowerFn == "add") && args.size() >= 2)
+        {
+            CollectD3PredecodeLeafExprs(args[1], depth + 1, outLeaves);
+        }
+        const std::string ddsPath = BuildD3CompressedImageProgramDdsPathInternal(trimmed);
+        if (!ddsPath.empty())
+        {
+            outLeaves.push_back(ddsPath);
+        }
+        return;
+    }
+    outLeaves.push_back(trimmed);
+}
+
+bool DecodeD3ImageWithReader(const D3ImageReader &reader, const std::string &imageExpr,
+                             D3PredecodedImageEntry &outEntry)
+{
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    std::string resolved;
+    bool isRxgb = false;
+    if (!LoadD3ImageInternal(reader, imageExpr, 0, rgba, w, h, resolved, &isRxgb))
+    {
+        return false;
+    }
+    if (w == 0u || h == 0u || rgba.empty())
+    {
+        return false;
+    }
+    outEntry.rgba = std::move(rgba);
+    outEntry.width = w;
+    outEntry.height = h;
+    outEntry.resolvedPath = std::move(resolved);
+    outEntry.isRxgbNormal = isRxgb;
+    return true;
 }
 
 } // namespace
@@ -1923,7 +2055,30 @@ bool LoadD3ImageFromAssets(const EditorAssetSource *assets, const std::string &i
                            std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                            std::string &outResolvedPath, bool *outIsRxgbNormal)
 {
-    return LoadD3ImageInternal(assets, imageExpr, 0, outRgba, outWidth, outHeight,
+    if (!assets)
+    {
+        return false;
+    }
+    const std::string cacheKey = NormalizeD3PredecodeExprKey(imageExpr);
+    if (!cacheKey.empty())
+    {
+        std::lock_guard<std::mutex> lock(g_d3PredecodedMutex);
+        if (const auto it = g_d3PredecodedImages.find(cacheKey); it != g_d3PredecodedImages.end())
+        {
+            const D3PredecodedImageEntry &entry = it->second;
+            outRgba = entry.rgba;
+            outWidth = entry.width;
+            outHeight = entry.height;
+            outResolvedPath = entry.resolvedPath;
+            if (outIsRxgbNormal)
+            {
+                *outIsRxgbNormal = entry.isRxgbNormal;
+            }
+            return true;
+        }
+    }
+    const D3ImageReader reader{ assets, nullptr, true };
+    return LoadD3ImageInternal(reader, imageExpr, 0, outRgba, outWidth, outHeight,
                                outResolvedPath, outIsRxgbNormal);
 }
 
@@ -1934,7 +2089,146 @@ std::string BuildD3CompressedImageProgramDdsPath(const std::string &imageExpr)
 
 bool CanResolveD3ImageFromAssets(const EditorAssetSource *assets, const std::string &imageExpr)
 {
-    return CanResolveD3ImageInternal(assets, imageExpr, 0);
+    const D3ImageReader reader{ assets, nullptr, true };
+    return CanResolveD3ImageInternal(reader, imageExpr, 0);
+}
+
+void PredecodeD3ImagesForLevelLoad(const EditorAssetSource *assets,
+                                   const std::vector<std::string> &imageExprs)
+{
+    if (!assets || imageExprs.empty())
+    {
+        return;
+    }
+
+    std::vector<std::string> uniqueExprs;
+    std::vector<std::string> leafExprs;
+    std::unordered_set<std::string> seenExprs;
+    std::unordered_set<std::string> seenLeaves;
+    uniqueExprs.reserve(imageExprs.size());
+    leafExprs.reserve(imageExprs.size() * 2u);
+
+    for (const std::string &rawExpr : imageExprs)
+    {
+        const std::string trimmed = TrimAscii(rawExpr);
+        if (trimmed.empty())
+        {
+            continue;
+        }
+        const std::string key = NormalizeD3PredecodeExprKey(trimmed);
+        if (!seenExprs.insert(key).second)
+        {
+            continue;
+        }
+        uniqueExprs.push_back(trimmed);
+
+        std::vector<std::string> leaves;
+        CollectD3PredecodeLeafExprs(trimmed, 0, leaves);
+        for (const std::string &leaf : leaves)
+        {
+            const std::string trimmedLeaf = TrimAscii(leaf);
+            if (trimmedLeaf.empty())
+            {
+                continue;
+            }
+            const std::string leafKey = NormalizeD3PredecodeExprKey(trimmedLeaf);
+            if (seenLeaves.insert(leafKey).second)
+            {
+                leafExprs.push_back(trimmedLeaf);
+            }
+        }
+    }
+    if (uniqueExprs.empty())
+    {
+        return;
+    }
+
+    // Read raw file bytes on the calling (main/frame-owner) thread; EditorAssetSource::ReadFile
+    // forwards to host VFS/PK4 callbacks that are not thread-safe.
+    std::unordered_map<std::string, std::vector<uint8_t>> preloaded;
+    preloaded.reserve(leafExprs.size() + 16u);
+    for (const std::string &leaf : leafExprs)
+    {
+        std::vector<std::string> candidates;
+        BuildD3DirectCandidateList(leaf, candidates);
+        for (const std::string &candidate : candidates)
+        {
+            std::vector<uint8_t> bytes;
+            if (assets->ReadFile(candidate, bytes) && !bytes.empty())
+            {
+                preloaded.emplace(NormalizeEditorAssetPath(candidate), std::move(bytes));
+                break;
+            }
+        }
+    }
+
+    unsigned hw = std::thread::hardware_concurrency();
+    size_t workerCount = (hw >= 4u) ? std::min<size_t>(4u, static_cast<size_t>(hw) - 1u) : 1u;
+    workerCount = std::max<size_t>(1u, std::min<size_t>(workerCount, uniqueExprs.size()));
+
+    struct DecodedPair
+    {
+        std::string key;
+        D3PredecodedImageEntry entry;
+    };
+    std::vector<std::vector<DecodedPair>> workerResults(workerCount);
+    const D3ImageReader workerReader{ nullptr, &preloaded, false };
+    std::atomic<size_t> nextIndex{ 0u };
+
+    auto worker = [&](size_t workerIdx) {
+        auto &bucket = workerResults[workerIdx];
+        bucket.reserve(uniqueExprs.size() / workerCount + 1u);
+        for (;;)
+        {
+            const size_t idx = nextIndex.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= uniqueExprs.size())
+            {
+                break;
+            }
+            D3PredecodedImageEntry entry;
+            if (DecodeD3ImageWithReader(workerReader, uniqueExprs[idx], entry))
+            {
+                bucket.push_back({ NormalizeD3PredecodeExprKey(uniqueExprs[idx]),
+                                   std::move(entry) });
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    if (workerCount > 1u)
+    {
+        threads.reserve(workerCount - 1u);
+        for (size_t w = 1u; w < workerCount; ++w)
+        {
+            threads.emplace_back(worker, w);
+        }
+    }
+    worker(0u);
+    for (std::thread &t : threads)
+    {
+        t.join();
+    }
+
+    std::lock_guard<std::mutex> lock(g_d3PredecodedMutex);
+    for (auto &bucket : workerResults)
+    {
+        for (DecodedPair &pair : bucket)
+        {
+            g_d3PredecodedImages[pair.key] = std::move(pair.entry);
+        }
+    }
+}
+
+void ClearD3PredecodedImageCache()
+{
+    std::lock_guard<std::mutex> lock(g_d3PredecodedMutex);
+    g_d3PredecodedImages.clear();
+}
+
+size_t GetD3PredecodedImageCount()
+{
+    std::lock_guard<std::mutex> lock(g_d3PredecodedMutex);
+    return g_d3PredecodedImages.size();
 }
 
 bool ExtractD3HeightmapPath(const std::string &bumpExpr, std::string &outHeightPath)

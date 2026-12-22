@@ -717,6 +717,36 @@ void RunDdsProgramAndHeightmapTests(const std::filesystem::path &tmpDir)
                w == 4u && h == 4u && resolved == addDds,
            "LoadD3ImageFromAssets decodes addnormals DDS fallback when leaves missing");
 
+    // Parallel level-load image predecode cache: populate, consume with identical results, then clear.
+    {
+        ClearD3PredecodedImageCache();
+        Expect(GetD3PredecodedImageCount() == 0u,
+               "D3PredecodedImageCache starts empty after Clear");
+        const std::vector<uint8_t> directDds =
+            BuildSyntheticDdsRgba32(4u, 4u, 11u, 22u, 33u, 255u);
+        Expect(WriteFileBytes(tmpDir / "textures/test/predec_direct.dds", directDds.data(),
+                              directDds.size()),
+               "Write synthetic direct DDS for predecode test");
+        const std::string directExpr = "textures/test/predec_direct.dds";
+        const std::vector<std::string> exprs = { heightExpr, directExpr, addExpr, directExpr };
+        PredecodeD3ImagesForLevelLoad(&assets, exprs);
+        Expect(GetD3PredecodedImageCount() == 3u,
+               "PredecodeD3ImagesForLevelLoad deduplicates expressions and caches decoded DDS");
+        std::vector<uint8_t> cachedRgba;
+        uint32_t cw = 0, ch = 0;
+        std::string cachedPath;
+        Expect(LoadD3ImageFromAssets(&assets, directExpr, cachedRgba, cw, ch, cachedPath) &&
+                   cw == 4u && ch == 4u && cachedRgba.size() >= 64u &&
+                   cachedRgba[0] == 11u && cachedRgba[1] == 22u && cachedRgba[2] == 33u,
+               "Predecoded direct DDS expression decodes to expected RGBA pixels");
+        Expect(LoadD3ImageFromAssets(&assets, heightExpr, cachedRgba, cw, ch, cachedPath) &&
+                   cw == 4u && ch == 4u && cachedPath == heightDds && cachedRgba[0] == 12u,
+               "Predecoded heightmap DDS expression preserves fallback result");
+        ClearD3PredecodedImageCache();
+        Expect(GetD3PredecodedImageCount() == 0u,
+               "ClearD3PredecodedImageCache releases cached images");
+    }
+
     std::string hmPath;
     Expect(ExtractD3HeightmapPath("heightmap(textures/test/foo_h.tga, 4)", hmPath) &&
                hmPath == "textures/test/foo_h.tga",
@@ -10709,6 +10739,52 @@ void RunCpuMtWorkerAndAudioSchedulerTests()
                "D3ParallelWorkerPool completes all 64 items across workers");
         pool.Stop();
         Expect(!pool.IsRunning(), "D3ParallelWorkerPool stops cleanly");
+    }
+
+    // 1b. ParallelForWorkers: one scoped invocation per worker with chunked ranges.
+    {
+        D3ParallelWorkerPool pool;
+        pool.Start(4);
+        constexpr size_t kItems = 128u;
+        std::vector<int> out(kItems, 0);
+        std::atomic<uint32_t> scopesEntered{ 0u };
+        std::atomic<uint32_t> scopesExited{ 0u };
+        std::atomic<bool> indicesValid{ true };
+        pool.ParallelForWorkers(
+            kItems,
+            [&](size_t w, const D3ParallelWorkerPool::RangeFetcher &ranges) {
+                if (w >= 4u)
+                {
+                    indicesValid.store(false, std::memory_order_relaxed);
+                }
+                scopesEntered.fetch_add(1u, std::memory_order_relaxed);
+                size_t begin = 0u;
+                size_t end = 0u;
+                while (ranges.Next(begin, end))
+                {
+                    for (size_t i = begin; i < end; ++i)
+                    {
+                        out[i] = static_cast<int>(w * 1000u + i + 1u);
+                    }
+                }
+                scopesExited.fetch_add(1u, std::memory_order_relaxed);
+            },
+            2u);
+        bool allSet = true;
+        for (size_t i = 0; i < kItems; ++i)
+        {
+            if (out[i] == 0)
+            {
+                allSet = false;
+                break;
+            }
+        }
+        const uint32_t entered = scopesEntered.load(std::memory_order_acquire);
+        const uint32_t exited = scopesExited.load(std::memory_order_acquire);
+        Expect(indicesValid.load(std::memory_order_acquire) && allSet && entered >= 1u &&
+                   entered <= 4u && exited == entered,
+               "ParallelForWorkers runs one balanced worker scope with chunked ranges");
+        pool.Stop();
     }
 
     // 2. MergeD3BudgetedChunks: deterministic task-order merge + budget clamp + fade scaling.

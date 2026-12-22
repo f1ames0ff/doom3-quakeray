@@ -27,6 +27,7 @@ namespace
 {
 
 constexpr uint32_t kMaxWorldClusters = 8192u;
+std::vector<D3ProcMapEntityHint> g_lastProcMapEntityHints;
 
 std::string ToLowerAscii(std::string s)
 {
@@ -2384,6 +2385,11 @@ void BakeStaticMapEntities(
 
 } // namespace
 
+const std::vector<D3ProcMapEntityHint> &GetLastD3ProcMapEntityHints(void)
+{
+    return g_lastProcMapEntityHints;
+}
+
 bool IsDoom3ProcMemory(const std::vector<uint8_t> &bytes)
 {
     if (bytes.size() < 11)
@@ -2410,6 +2416,7 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
 {
     scene = EditorScene{};
     scene.usesExternalLightingModel = true;
+    g_lastProcMapEntityHints.clear();
 
     if (!IsDoom3ProcMemory(bytes))
     {
@@ -2429,6 +2436,64 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(options.assets);
     SceneBuilder builder(scene, options.assets, matLib);
     builder.AllocateSkyFlags(scene.worldClusters.leafCluster.size());
+
+    if (options.assets)
+    {
+        std::vector<std::string> predecodeExprs;
+        std::unordered_set<std::string> seenMats;
+        for (const ProcModel &m : proc.models)
+        {
+            for (const ProcSurface &surf : m.surfaces)
+            {
+                const D3MaterialDef matDef = builder.ResolveMaterial(surf.materialName);
+                if (matDef.name.empty() || !seenMats.insert(matDef.name).second)
+                {
+                    continue;
+                }
+                if (matDef.IsHelperNoDraw() || matDef.IsFakeLightFlare() || matDef.spectrum != 0 ||
+                    matDef.IsCurrentRenderDistortionOnly())
+                {
+                    continue;
+                }
+                const std::string primaryExpr = matDef.PreferredAlbedoExpr();
+                if (!primaryExpr.empty())
+                {
+                    predecodeExprs.push_back(primaryExpr);
+                }
+                if (!matDef.editorImage.empty() && matDef.editorImage != primaryExpr)
+                {
+                    predecodeExprs.push_back(matDef.editorImage);
+                }
+                if (!matDef.name.empty() && matDef.name != primaryExpr)
+                {
+                    predecodeExprs.push_back(matDef.name);
+                }
+                if (!matDef.emissiveMap.empty())
+                {
+                    predecodeExprs.push_back(matDef.emissiveMap);
+                }
+                if (matDef.isSky && !matDef.skyCubeMap.empty())
+                {
+                    static constexpr const char *kSkySuffixes[3][6] = {
+                        { "_forward", "_left", "_back", "_right", "_up", "_down" },
+                        { "_rt", "_bk", "_lf", "_ft", "_up", "_dn" },
+                        { "_px", "_py", "_nx", "_ny", "_pz", "_nz" },
+                    };
+                    for (const auto &family : kSkySuffixes)
+                    {
+                        for (const char *suffix : family)
+                        {
+                            predecodeExprs.push_back(matDef.skyCubeMap + suffix);
+                        }
+                    }
+                }
+            }
+        }
+        if (!predecodeExprs.empty())
+        {
+            PredecodeD3ImagesForLevelLoad(options.assets, predecodeExprs);
+        }
+    }
 
     std::unordered_map<std::string, const ProcModel *> namedSubmodels;
     for (const ProcModel &m : proc.models)
@@ -2466,6 +2531,22 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
     if (LoadCompanionMapBytes(sourceName, options, mapBytes))
     {
         const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+
+        std::unordered_set<std::string> hintSeen;
+        for (const MapEntity &ent : entities)
+        {
+            const std::string cls = ToLowerAscii(ent.Get("classname"));
+            const std::string mdl = ToLowerAscii(ent.Get("model"));
+            if (cls.empty() && mdl.empty())
+            {
+                continue;
+            }
+            const std::string key = cls + "|" + mdl;
+            if (hintSeen.insert(key).second)
+            {
+                g_lastProcMapEntityHints.push_back({ cls, mdl });
+            }
+        }
 
         // Find player start camera
         for (const MapEntity &ent : entities)

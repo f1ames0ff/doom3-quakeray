@@ -34,3 +34,11 @@ bool ExtractD3HeightmapPath(const std::string &bumpExpr, std::string &outHeightP
 bool LoadD3ImageFromAssets(const EditorAssetSource *assets, const std::string &imageExpr,
                            std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                            std::string &outResolvedPath, bool *outIsRxgbNormal = nullptr);
+
+// Parallel level-load predecode: reads raw file bytes on the calling thread (EditorAssetSource::ReadFile
+// is not thread-safe) and decodes all requested expressions concurrently, caching results for
+// subsequent LoadD3ImageFromAssets calls. Clear after level load finishes to release memory.
+void PredecodeD3ImagesForLevelLoad(const EditorAssetSource *assets,
+                                   const std::vector<std::string> &imageExprs);
+void ClearD3PredecodedImageCache();
+size_t GetD3PredecodedImageCount();

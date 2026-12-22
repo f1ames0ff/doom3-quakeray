@@ -5,6 +5,8 @@
 #include "renderer/tr_local.h"
 #include "renderer/Model_local.h"
 #include "renderer/RenderWorld_local.h"
+#include "renderer/qray/D3Culling.h"
+#include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayGameplayFxInternal.h"
 #include "renderer/qray/QrayPhysics.h"
@@ -18,6 +20,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -27,6 +30,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+extern idCVar r_qrayEffectCullDist;
 
 namespace
 {
@@ -84,6 +89,68 @@ std::unordered_map<uint64_t, GameplayEmitter> g_emitters;
 std::unordered_map<std::string, uint64_t> g_spriteBurstSeen;
 uint64_t g_frameSerial = 1;
 std::unordered_map<std::string, const idDeclParticle *> g_declCache;
+
+struct ParticleModelInfo
+{
+    bool valid = false;
+    bool looping = false;
+    bool resolved = false;
+    bool hasEmitter = false;
+    std::string asset;
+    uint64_t loopingEmitterId = 0;
+    std::string loopingSourceKey;
+    ResolvedPreset preset;
+};
+
+struct SpriteEntityKey
+{
+    const idRenderModel *model = nullptr;
+    const idMaterial *mat = nullptr;
+
+    bool operator==(const SpriteEntityKey &other) const
+    {
+        return model == other.model && mat == other.mat;
+    }
+};
+
+struct SpriteEntityKeyHash
+{
+    size_t operator()(const SpriteEntityKey &key) const
+    {
+        const size_t h1 = std::hash<const void *>{}(key.model);
+        const size_t h2 = std::hash<const void *>{}(key.mat);
+        return h1 ^ (h2 + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
+struct SpriteEntityInfo
+{
+    bool rejected = true;
+    std::string normName;
+    std::string asset;
+    ResolvedPreset preset;
+};
+
+std::unordered_map<const idRenderModel *, bool> g_modelIsPrtCache;
+std::unordered_map<const idRenderModel *, ParticleModelInfo> g_particleModelCache;
+std::unordered_map<SpriteEntityKey, SpriteEntityInfo, SpriteEntityKeyHash> g_spriteEntityCache;
+std::unordered_map<SpriteEntityKey, bool, SpriteEntityKeyHash> g_replacedDrawSurfCache;
+
+bool ModelIsPrt(const idRenderModel *model)
+{
+    if (!model)
+    {
+        return false;
+    }
+    const auto it = g_modelIsPrtCache.find(model);
+    if (it != g_modelIsPrtCache.end())
+    {
+        return it->second;
+    }
+    const bool isPrt = (dynamic_cast<const idRenderModelPrt *>(model) != nullptr);
+    g_modelIsPrtCache.emplace(model, isPrt);
+    return isPrt;
+}
 
 std::vector<EditorEffectPresetDef> g_presets;
 std::unordered_map<std::string, size_t> g_presetIndex;
@@ -610,6 +677,10 @@ void EnsureConfigLoaded(EditorSceneRuntime &runtime)
     }
     g_configLoaded = true;
     g_loadedLevelKey = levelKey;
+    g_modelIsPrtCache.clear();
+    g_particleModelCache.clear();
+    g_spriteEntityCache.clear();
+    g_replacedDrawSurfCache.clear();
     g_yamlBindings.clear();
     g_defaultBindings.clear();
     g_levelBindings = runtime.levelEffectBindings;
@@ -655,9 +726,9 @@ uint32_t ResolveCluster(const EditorSceneRuntime &runtime, const float originUni
 std::string CombinedModelAssetName(const idRenderModel *model)
 {
     std::string asset = model && model->Name() ? model->Name() : "";
-    const idRenderModelPrt *prt = dynamic_cast<const idRenderModelPrt *>(model);
-    if (prt)
+    if (ModelIsPrt(model))
     {
+        const auto *prt = static_cast<const idRenderModelPrt *>(model);
         const idDeclParticle *decl = prt->GetParticleSystem();
         if (decl && decl->GetName())
         {
@@ -956,6 +1027,40 @@ bool IsSmokeSnapshotModel(const idRenderModel *model)
     return name && std::strstr(name, "_SmokeParticle_Snapshot_") != nullptr;
 }
 
+bool EntityTouchesConnectedAreaForFx(const struct viewDef_s *vd,
+                                     const idRenderEntityLocal *entDef)
+{
+    if (!vd || !vd->connectedAreas || !vd->renderWorld || vd->areaNum < 0)
+    {
+        return true;
+    }
+    const int numAreas = vd->renderWorld->numPortalAreas;
+    if (entDef && QrayPhysics_IsEntityRagdoll(entDef->parms.entityNum))
+    {
+        float ragOriginQu[3];
+        if (QrayPhysics_GetEntityRagdollOrigin(entDef->parms.entityNum, ragOriginQu))
+        {
+            const int area = vd->renderWorld->PointInArea(
+                idVec3(ragOriginQu[0], ragOriginQu[1], ragOriginQu[2]));
+            if (area >= 0 && area < numAreas)
+            {
+                return vd->connectedAreas[area] != 0;
+            }
+            return true;
+        }
+    }
+    for (const areaReference_t *ref = entDef ? entDef->entityRefs : nullptr; ref != nullptr;
+         ref = ref->ownerNext)
+    {
+        if (ref->area && ref->area->areaNum >= 0 && ref->area->areaNum < numAreas &&
+            vd->connectedAreas[ref->area->areaNum])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct QueuedBurst
 {
     EditorParticleEmitterDef def;
@@ -971,7 +1076,24 @@ QrMaterial ResolvePresetMaterial(EditorSceneRuntime &runtime, QrInstance instanc
     {
         return QR_NO_MATERIAL;
     }
-    const int32_t texIdx = runtime.ResolveOrLoadTexture(instance, assets, def.textureName);
+    const int32_t existingIdx = runtime.TextureIndexByName(def.textureName);
+    int32_t texIdx = -1;
+    if (existingIdx < 0)
+    {
+        if (!QrayDynamics_CanBuildDynamicMaterial())
+        {
+            return QR_NO_MATERIAL;
+        }
+        const auto tResolve0 = std::chrono::steady_clock::now();
+        texIdx = runtime.ResolveOrLoadTexture(instance, assets, def.textureName);
+        const auto tResolve1 = std::chrono::steady_clock::now();
+        QrayDynamics_RecordDynamicMaterialBuild(
+            std::chrono::duration<double, std::milli>(tResolve1 - tResolve0).count());
+    }
+    else
+    {
+        texIdx = runtime.ResolveOrLoadTexture(instance, assets, def.textureName);
+    }
     if (texIdx >= 0 && static_cast<size_t>(texIdx) < runtime.textureMaterials.size())
     {
         return runtime.textureMaterials[static_cast<size_t>(texIdx)];
@@ -1181,6 +1303,8 @@ void UpdateParticleModelEmitters(const struct viewDef_s *vd, EditorSceneRuntime 
         return;
     }
     const float viewTimeSec = static_cast<float>(vd->renderView.time) * 0.001f;
+    const idVec3 &camOrg = vd->renderView.vieworg;
+    const float cullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
     idRenderWorldLocal *world = vd->renderWorld;
     for (int i = 0; i < world->entityDefs.Num(); ++i)
     {
@@ -1189,13 +1313,7 @@ void UpdateParticleModelEmitters(const struct viewDef_s *vd, EditorSceneRuntime 
         {
             continue;
         }
-        const idRenderModelPrt *prt = dynamic_cast<const idRenderModelPrt *>(ent->parms.hModel);
-        if (!prt)
-        {
-            continue;
-        }
-        const idDeclParticle *decl = prt->GetParticleSystem();
-        if (!decl || !decl->GetName())
+        if (!ModelIsPrt(ent->parms.hModel))
         {
             continue;
         }
@@ -1204,27 +1322,88 @@ void UpdateParticleModelEmitters(const struct viewDef_s *vd, EditorSceneRuntime 
         {
             continue;
         }
-        const std::string asset = CombinedModelAssetName(prt);
-        ResolvedPreset resolved;
-        if (!ResolveEvent(runtime, "entity.particle_model", asset, "", "", resolved) ||
-            !resolved.emitter)
+
+        auto cacheIt = g_particleModelCache.find(ent->parms.hModel);
+        if (cacheIt == g_particleModelCache.end())
+        {
+            const auto *prt = static_cast<const idRenderModelPrt *>(ent->parms.hModel);
+            ParticleModelInfo info{};
+            const idDeclParticle *decl = prt ? prt->GetParticleSystem() : nullptr;
+            if (decl && decl->GetName())
+            {
+                info.valid = true;
+                for (int stageIdx = 0; stageIdx < decl->stages.Num(); ++stageIdx)
+                {
+                    const idParticleStage *stage = decl->stages[stageIdx];
+                    if (stage && stage->cycles <= 0.0f)
+                    {
+                        info.looping = true;
+                        break;
+                    }
+                }
+                info.asset = CombinedModelAssetName(prt);
+                ResolvedPreset resolved;
+                if (ResolveEvent(runtime, "entity.particle_model", info.asset, "", "", resolved) &&
+                    resolved.emitter)
+                {
+                    info.hasEmitter = true;
+                    info.preset = resolved;
+                }
+                info.resolved = true;
+            }
+            cacheIt = g_particleModelCache.emplace(ent->parms.hModel, std::move(info)).first;
+        }
+        const ParticleModelInfo &info = cacheIt->second;
+        if (!info.valid || !info.hasEmitter)
         {
             continue;
         }
-        bool looping = false;
-        for (int stageIdx = 0; stageIdx < decl->stages.Num(); ++stageIdx)
-        {
-            const idParticleStage *stage = decl->stages[stageIdx];
-            if (stage && stage->cycles <= 0.0f)
+
+        const auto markCulledPersistentSeen = [&]() {
+            if (!info.looping)
             {
-                looping = true;
-                break;
+                return;
+            }
+            const uint64_t id = GameplayEmitterKey(Fnv1a64(std::string("pm:") +
+                                                           std::to_string(ent->index)));
+            auto it = g_emitters.find(id);
+            if (it != g_emitters.end())
+            {
+                it->second.seenThisFrame = true;
+            }
+        };
+
+        if (!EntityTouchesConnectedAreaForFx(vd, ent))
+        {
+            markCulledPersistentSeen();
+            continue;
+        }
+        if (cullDist > 0.0f)
+        {
+            const bool hasBounds = !ent->referenceBounds.IsCleared();
+            const idVec3 worldCenter = hasBounds
+                ? (ent->parms.origin + ent->parms.axis * ent->referenceBounds.GetCenter())
+                : ent->parms.origin;
+            const float sx = ent->parms.axis[0].Length();
+            const float sy = ent->parms.axis[1].Length();
+            const float sz = ent->parms.axis[2].Length();
+            const float maxScale = std::max(1.0f, std::max(sx, std::max(sy, sz)));
+            const float radius = hasBounds
+                ? std::max(0.0f, ent->referenceBounds.GetRadius() * maxScale)
+                : 32.0f;
+            const float dist = (worldCenter - camOrg).Length();
+            if (ShouldCullD3Distance(dist, radius, cullDist))
+            {
+                markCulledPersistentSeen();
+                continue;
             }
         }
+
+        const ResolvedPreset &resolved = info.preset;
         const idVec3 &up = ent->parms.axis[2];
         const float origin[3] = { ent->parms.origin.x, ent->parms.origin.y, ent->parms.origin.z };
         const float upf[3] = { up.x, up.y, up.z };
-        if (looping)
+        if (info.looping)
         {
             EditorParticleEmitterDef def = *resolved.emitter;
             ScaleDef(def, resolved.scale);
@@ -1264,7 +1443,7 @@ void UpdateParticleModelEmitters(const struct viewDef_s *vd, EditorSceneRuntime 
         }
         else
         {
-            const std::string key = "pm:" + std::to_string(ent->index) + ":" + asset;
+            const std::string key = "pm:" + std::to_string(ent->index) + ":" + info.asset;
             if (ShouldSpawnBurstOnce(key))
             {
                 EditorParticleEmitterDef def = *resolved.emitter;
@@ -1297,9 +1476,12 @@ void UpdateSpriteEntityEmitters(const struct viewDef_s *vd, EditorSceneRuntime &
             continue;
         }
         const idRenderModel *model = ds->space->entityDef->parms.hModel;
-        if (!model || IsSmokeSnapshotModel(model) ||
-            dynamic_cast<const idRenderModelPrt *>(model) != nullptr ||
+        if (!model || IsSmokeSnapshotModel(model) || ModelIsPrt(model) ||
             model->IsStaticWorldModel())
+        {
+            continue;
+        }
+        if (!QrayGameplayFx_IsEffectParticleDrawSurf(ds))
         {
             continue;
         }
@@ -1310,28 +1492,37 @@ void UpdateSpriteEntityEmitters(const struct viewDef_s *vd, EditorSceneRuntime &
         {
             continue;
         }
-        std::string normName = ToLower(mat->GetName() ? mat->GetName() : "");
-        if (normName.rfind("gui/", 0) == 0 || normName.rfind("guis/", 0) == 0)
+        const SpriteEntityKey cacheKey{ model, mat };
+        auto cacheIt = g_spriteEntityCache.find(cacheKey);
+        if (cacheIt == g_spriteEntityCache.end())
+        {
+            SpriteEntityInfo info{};
+            info.normName = ToLower(mat->GetName() ? mat->GetName() : "");
+            if (info.normName.rfind("gui/", 0) != 0 && info.normName.rfind("guis/", 0) != 0)
+            {
+                info.asset = info.normName + " " + (model->Name() ? model->Name() : "");
+                ResolvedPreset resolved;
+                if (ResolveEvent(runtime, "entity.sprite", info.asset, "", "", resolved) &&
+                    resolved.emitter)
+                {
+                    info.preset = resolved;
+                    info.rejected = false;
+                }
+            }
+            cacheIt = g_spriteEntityCache.emplace(cacheKey, std::move(info)).first;
+        }
+        if (cacheIt->second.rejected)
         {
             continue;
         }
-        if (!QrayGameplayFx_IsEffectParticleDrawSurf(ds))
-        {
-            continue;
-        }
-        const std::string asset = normName + " " + (model->Name() ? model->Name() : "");
-        ResolvedPreset resolved;
-        if (!ResolveEvent(runtime, "entity.sprite", asset, "", "", resolved) ||
-            !resolved.emitter)
-        {
-            continue;
-        }
+        const SpriteEntityInfo &info = cacheIt->second;
+        const ResolvedPreset &resolved = info.preset;
         const idVec3 &up = ds->space->entityDef->parms.axis[2];
         const float origin[3] = { ds->space->entityDef->parms.origin.x,
                                   ds->space->entityDef->parms.origin.y,
                                   ds->space->entityDef->parms.origin.z };
         const float upf[3] = { up.x, up.y, up.z };
-        const std::string baseKey = std::to_string(ds->space->entityDef->index) + ":" + normName;
+        const std::string baseKey = std::to_string(ds->space->entityDef->index) + ":" + info.normName;
         float localDir[3] = { resolved.emitter->direction[0], resolved.emitter->direction[1],
                               resolved.emitter->direction[2] };
         float worldDir[3];
@@ -1474,7 +1665,7 @@ bool QrayGameplayFx_IsEffectParticleDrawSurf(const struct drawSurf_s *ds)
         return false;
     }
     const idRenderModel *model = ds->space->entityDef->parms.hModel;
-    if (IsSmokeSnapshotModel(model) || dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
+    if (IsSmokeSnapshotModel(model) || ModelIsPrt(model))
     {
         return true;
     }
@@ -1507,24 +1698,31 @@ bool QrayGameplayFx_IsReplacedDrawSurf(const struct drawSurf_s *ds, const char *
     {
         return true;
     }
-    const idRenderModelPrt *prt = dynamic_cast<const idRenderModelPrt *>(model);
-    if (prt)
+    const SpriteEntityKey cacheKey{ model, mat };
+    if (const auto it = g_replacedDrawSurfCache.find(cacheKey);
+        it != g_replacedDrawSurfCache.end())
+    {
+        return it->second;
+    }
+    bool replaced = false;
+    if (ModelIsPrt(model))
     {
         const std::string asset = CombinedModelAssetName(model);
         std::lock_guard<std::mutex> lock(g_mutex);
-        return HasAnyBinding("entity.particle_model", asset);
+        replaced = HasAnyBinding("entity.particle_model", asset);
     }
-    if (mat->GetSort() == static_cast<float>(SS_DECAL) || mat->HasGui() ||
-        !QrayGameplayFx_IsEffectParticleDrawSurf(ds))
+    else if (!(mat->GetSort() == static_cast<float>(SS_DECAL) || mat->HasGui() ||
+               !QrayGameplayFx_IsEffectParticleDrawSurf(ds)))
     {
-        return false;
+        std::string matName = normMatName && *normMatName
+                                  ? ToLower(normMatName)
+                                  : ToLower(mat->GetName() ? mat->GetName() : "");
+        const std::string asset = matName + " " + (model && model->Name() ? model->Name() : "");
+        std::lock_guard<std::mutex> lock(g_mutex);
+        replaced = HasAnyBinding("entity.sprite", asset);
     }
-    std::string matName = normMatName && *normMatName
-                              ? ToLower(normMatName)
-                              : ToLower(mat->GetName() ? mat->GetName() : "");
-    const std::string asset = matName + " " + (model && model->Name() ? model->Name() : "");
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return HasAnyBinding("entity.sprite", asset);
+    g_replacedDrawSurfCache.emplace(cacheKey, replaced);
+    return replaced;
 }
 
 void QrayGameplayFx_ReloadConfig(void)
@@ -1532,6 +1730,10 @@ void QrayGameplayFx_ReloadConfig(void)
     std::lock_guard<std::mutex> lock(g_mutex);
     g_configLoaded = false;
     g_loadedLevelKey.clear();
+    g_modelIsPrtCache.clear();
+    g_particleModelCache.clear();
+    g_spriteEntityCache.clear();
+    g_replacedDrawSurfCache.clear();
 }
 
 void QrayGameplayFx_Reset(void)
@@ -1543,6 +1745,10 @@ void QrayGameplayFx_Reset(void)
     g_emitters.clear();
     g_spriteBurstSeen.clear();
     g_declCache.clear();
+    g_modelIsPrtCache.clear();
+    g_particleModelCache.clear();
+    g_spriteEntityCache.clear();
+    g_replacedDrawSurfCache.clear();
     g_presets.clear();
     g_presetIndex.clear();
     g_yamlBindings.clear();
