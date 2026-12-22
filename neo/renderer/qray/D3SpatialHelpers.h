@@ -470,3 +470,37 @@ inline void NudgeD3PointTowardCamera(const float point[3], const float vieworg[3
     outPoint[1] = point[1] + dy * step;
     outPoint[2] = point[2] + dz * step;
 }
+
+// Per-frame CPU budget helper for lazy PBR material creation so bursts of newly
+// revealed surfaces (e.g. behind an opening door) never stall a single frame.
+struct D3FrameMaterialBudget
+{
+    float budgetMs = 0.0f; // <= 0 means unlimited
+    uint32_t buildsThisFrame = 0u;
+    double elapsedMsThisFrame = 0.0;
+
+    void Reset(float maxMs)
+    {
+        budgetMs = maxMs;
+        buildsThisFrame = 0u;
+        elapsedMsThisFrame = 0.0;
+    }
+
+    bool CanBuildAnother() const
+    {
+        if (budgetMs <= 0.0f || buildsThisFrame == 0u)
+        {
+            return true;
+        }
+        return elapsedMsThisFrame < static_cast<double>(budgetMs);
+    }
+
+    void RecordBuild(double durationMs)
+    {
+        ++buildsThisFrame;
+        if (durationMs > 0.0)
+        {
+            elapsedMsThisFrame += durationMs;
+        }
+    }
+};

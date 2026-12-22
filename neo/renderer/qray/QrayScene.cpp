@@ -95,6 +95,7 @@ D3SurfaceOverrideIndex g_surfaceOverrideIndex;
 std::unordered_map<std::string, bool> g_authoredDtalCache;
 bool g_authoredDtalCacheTruelightActive = false;
 const idRenderWorldLocal *g_loadedWorld = nullptr;
+const idRenderWorldLocal *g_prewarmedWorld = nullptr;
 std::string g_loadedProcPath;
 QrInstance g_uploadedInstance = nullptr;
 QrCubemap g_skyCubemap = QR_NULL_HANDLE;
@@ -1161,6 +1162,7 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
     ClearFogVolumesResources(activeInst);
     g_uploadedInstance = nullptr;
     g_hasStaticScene = false;
+    g_prewarmedWorld = nullptr;
     g_activeMaterialsDoc = EditorMaterialsDocument{};
     g_surfaceOverrideIndex.clear();
     g_authoredDtalCache.clear();
@@ -1233,6 +1235,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     g_remappedSurfaceOverrides = 0;
     g_uploadedInstance = nullptr;
     g_loadedWorld = nullptr;
+    g_prewarmedWorld = nullptr;
     g_loadedProcPath.clear();
 }
 
@@ -1283,6 +1286,19 @@ const char *QrayScene_GetTonemapName(void)
     }
 }
 
+void QrayScene_OnEndLevelLoad(const idRenderWorldLocal *world)
+{
+    const idRenderWorldLocal *target = world ? world : g_loadedWorld;
+    QrayScene_EnsureGpuUploaded();
+    if (!target || !QrayBackend_GetInstance())
+    {
+        return;
+    }
+    QrayDynamics_PrewarmWorld(target);
+    QrayBackend_PrewarmCommonUiMaterials();
+    g_prewarmedWorld = target;
+}
+
 void QrayScene_EnsureGpuUploaded(void)
 {
     if (!g_hasStaticScene)
@@ -1317,6 +1333,7 @@ void QrayScene_DestroyGpuResources(void)
     DestroySkyCubemapResources(inst);
     ClearFogVolumesResources(inst);
     g_uploadedInstance = nullptr;
+    g_prewarmedWorld = nullptr;
 }
 
 void QrayScene_SyncSettings(void)

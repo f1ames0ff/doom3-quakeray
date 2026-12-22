@@ -6,9 +6,14 @@
 #include <stdint.h>
 #include <vector>
 
+class idCVar;
+class idRenderWorldLocal;
 struct D3CullingStats;
 struct EditorEmissiveLight;
 struct viewDef_s;
+
+extern idCVar r_qrayDynMatBudgetMs;
+extern idCVar r_qrayPrewarmDynamics;
 
 // Pure FX-01 helpers (engine-free; shared with D3ParityTests.cpp).
 // Rejects non-traced FX models: _beam, _sprite, _trail, _SmokeParticle_Snapshot_*, *.prt.
@@ -88,6 +93,7 @@ inline bool QrayDynamics_ShouldReceiveDecals(bool isDmStaticModel, bool isSkinne
 // distant offscreen entities/DTAL) into QuakeRay QR_GEOMETRY_TYPE_DYNAMIC batches.
 void QrayDynamics_PrepareOffscreenDynamicModels(struct viewDef_s *vd);
 void QrayDynamics_PrepareFirstPersonViewerModels(struct viewDef_s *vd);
+void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw);
 void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats = nullptr);
 const std::vector<EditorEmissiveLight> &QrayDynamics_GetEmissiveLights(void);
 void QrayDynamics_DestroyGpuResources(void);

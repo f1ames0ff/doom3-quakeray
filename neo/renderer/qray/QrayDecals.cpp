@@ -9,8 +9,10 @@
 #include "renderer/RenderWorld_local.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDecals.h"
+#include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorMaterial.h>
@@ -19,6 +21,7 @@
 #include <qray/qray.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -341,6 +344,8 @@ void DestroyCachedDecalMaterials(QrInstance instance)
     g_decalGpuMaterials.clear();
 }
 
+D3FrameMaterialBudget g_decalMatBudget;
+
 DecalGpuEntry GetOrCreateDecalGpuMaterial(QrInstance inst, const idMaterial *mat)
 {
     if (const auto it = g_decalGpuMaterials.find(mat); it != g_decalGpuMaterials.end())
@@ -362,6 +367,13 @@ DecalGpuEntry GetOrCreateDecalGpuMaterial(QrInstance inst, const idMaterial *mat
         g_decalGpuMaterials.emplace(mat, result);
         return result;
     }
+
+    if (!g_decalMatBudget.CanBuildAnother())
+    {
+        // Defer unseen decal material creation until a later frame without caching failure.
+        return result;
+    }
+    const auto tBuild0 = std::chrono::steady_clock::now();
 
     const std::string normName = NormalizeD3MaterialName(mat->GetName());
     EditorAssetSource &assets = QrayScene_GetAssets();
@@ -458,6 +470,9 @@ DecalGpuEntry GetOrCreateDecalGpuMaterial(QrInstance inst, const idMaterial *mat
     {
         qrMat = QR_NO_MATERIAL;
     }
+    const auto tBuild1 = std::chrono::steady_clock::now();
+    g_decalMatBudget.RecordBuild(
+        std::chrono::duration<double, std::milli>(tBuild1 - tBuild0).count());
     result.material = qrMat;
     result.valid = (qrMat != QR_NO_MATERIAL);
     result.managedRaster = result.valid;
@@ -738,6 +753,7 @@ void QrayDecals_UploadView(const viewDef_s *vd)
     {
         return;
     }
+    g_decalMatBudget.Reset(std::max(0.0f, r_qrayDynMatBudgetMs.GetFloat()));
 
     const int nowMs = vd->renderView.time;
     const idRenderWorldLocal *world = vd->renderWorld;

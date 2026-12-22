@@ -39,6 +39,7 @@ const char *QrayScene_GetTonemapName(void);
 // Static world scene bridge (shared EditorSceneRuntime static pipeline between dhewm3 and editor).
 void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFilename);
 void QrayScene_OnWorldFreed(const idRenderWorldLocal *world);
+void QrayScene_OnEndLevelLoad(const idRenderWorldLocal *world);
 void QrayScene_EnsureGpuUploaded(void);
 void QrayScene_DestroyGpuResources(void);
 void QrayScene_SyncSettings(void);

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -38,11 +39,17 @@ idCVar r_qrayDetailCullMaxRadius("r_qrayDetailCullMaxRadius", "48", CVAR_RENDERE
                                  "Maximum bound radius in Doom 3 units eligible for small dynamic detail culling");
 idCVar r_qrayOffscreenSkinDist("r_qrayOffscreenSkinDist", "1200", CVAR_RENDERER | CVAR_ARCHIVE,
                                "360-degree radial cull distance in Doom 3 units for offscreen MD5 skinning and smaller offscreen entities (0=disabled)");
+idCVar r_qrayDynMatBudgetMs("r_qrayDynMatBudgetMs", "3.0", CVAR_RENDERER | CVAR_ARCHIVE,
+                            "Max CPU milliseconds per frame spent decoding/creating uncached dynamic PBR materials (0=unlimited)");
+idCVar r_qrayPrewarmDynamics("r_qrayPrewarmDynamics", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+                             "Prewarm placed dynamic entity PBR materials and rigid local meshes during level load");
 
 namespace
 {
 
 constexpr uint32_t kMaxDynamicGeometriesPerFrame = 3800u;
+constexpr uint32_t kMaxPrewarmDynMaterials = 512u;
+D3FrameMaterialBudget g_dynMatBudget;
 constexpr float kDefaultDynamicGlassTransparency = 0.85f;
 constexpr float kDefaultDynamicGlassIor = 1.50f;
 uint32_t g_lastUploadedSurfaces = 0;
@@ -737,64 +744,97 @@ ResolvedDynamicMaterial ResolveMaterialForDynamicSurfaceUncached(
         }
 
         const std::string cacheKey = suppressColoredEmission ? (normName + "#off") : normName;
-        if (const auto it = g_dynPbrCache.find(cacheKey);
-            it != g_dynPbrCache.end() && it->second != QR_NO_MATERIAL)
+        bool pbrNegCached = false;
+        if (const auto it = g_dynPbrCache.find(cacheKey); it != g_dynPbrCache.end())
         {
-            out.material = it->second;
-            return out;
+            if (it->second != QR_NO_MATERIAL)
+            {
+                out.material = it->second;
+                return out;
+            }
+            pbrNegCached = true;
         }
 
-        D3MaterialDef implicitDef;
-        const D3MaterialDef *effectiveDef = def;
-        if (!effectiveDef && !normName.empty())
+        if (!pbrNegCached)
         {
-            if (const std::shared_ptr<const D3MaterialLibrary> matLib =
-                    GetCachedD3MaterialLibrary(&assets))
+            D3MaterialDef implicitDef;
+            const D3MaterialDef *effectiveDef = def;
+            if (!effectiveDef && !normName.empty())
             {
-                implicitDef = matLib->ResolveOrImplicit(normName);
-                if (!implicitDef.IsOverlayOnly() && !implicitDef.IsHelperNoDraw())
+                if (const std::shared_ptr<const D3MaterialLibrary> matLib =
+                        GetCachedD3MaterialLibrary(&assets))
                 {
-                    effectiveDef = &implicitDef;
+                    implicitDef = matLib->ResolveOrImplicit(normName);
+                    if (!implicitDef.IsOverlayOnly() && !implicitDef.IsHelperNoDraw())
+                    {
+                        effectiveDef = &implicitDef;
+                    }
                 }
             }
-        }
-        if (effectiveDef)
-        {
-            float glassTransparency = -1.0f;
-            if (out.hasEditorParams && out.editorParams.type == EditorMaterialType::Glass)
+            if (effectiveDef)
             {
-                glassTransparency = out.editorParams.transparency;
-            }
-            else if (effectiveDef->isGlass)
-            {
-                glassTransparency = kDefaultDynamicGlassTransparency;
-            }
+                if (!g_dynMatBudget.CanBuildAnother())
+                {
+                    const QrMaterial liveFallback = ResolveLiveStageFallbackMaterial(mat, shaderRegisters);
+                    out.material = (liveFallback != QR_NO_MATERIAL) ? liveFallback : fallbackMat;
+                    outCacheable = false;
+                    return out;
+                }
 
-            QrMaterial pbrMat = QR_NO_MATERIAL;
-            if (suppressColoredEmission)
-            {
-                D3MaterialDef offDef = *effectiveDef;
-                offDef.emissiveMap.clear();
-                offDef.emissiveScale = 0.0f;
-                pbrMat = CreateDynamicPbrMaterial(inst, assets, offDef, glassTransparency);
-            }
-            else
-            {
-                pbrMat = CreateDynamicPbrMaterial(inst, assets, *effectiveDef, glassTransparency);
-            }
-            if (pbrMat != QR_NO_MATERIAL)
-            {
+                float glassTransparency = -1.0f;
+                if (out.hasEditorParams && out.editorParams.type == EditorMaterialType::Glass)
+                {
+                    glassTransparency = out.editorParams.transparency;
+                }
+                else if (effectiveDef->isGlass)
+                {
+                    glassTransparency = kDefaultDynamicGlassTransparency;
+                }
+
+                const auto tBuild0 = std::chrono::steady_clock::now();
+                QrMaterial pbrMat = QR_NO_MATERIAL;
+                if (suppressColoredEmission)
+                {
+                    D3MaterialDef offDef = *effectiveDef;
+                    offDef.emissiveMap.clear();
+                    offDef.emissiveScale = 0.0f;
+                    pbrMat = CreateDynamicPbrMaterial(inst, assets, offDef, glassTransparency);
+                }
+                else
+                {
+                    pbrMat = CreateDynamicPbrMaterial(inst, assets, *effectiveDef, glassTransparency);
+                }
+                const auto tBuild1 = std::chrono::steady_clock::now();
+                g_dynMatBudget.RecordBuild(
+                    std::chrono::duration<double, std::milli>(tBuild1 - tBuild0).count());
+
+                // Always store negative result too so missing-albedo animated materials
+                // never re-open .pk4 archives on every frame.
                 g_dynPbrCache.emplace(cacheKey, pbrMat);
-                out.material = pbrMat;
-                return out;
+                if (pbrMat != QR_NO_MATERIAL)
+                {
+                    out.material = pbrMat;
+                    return out;
+                }
             }
         }
     }
 
     if (!normName.empty() && !suppressColoredEmission)
     {
+        if (!g_dynMatBudget.CanBuildAnother())
+        {
+            const QrMaterial liveFallback = ResolveLiveStageFallbackMaterial(mat, shaderRegisters);
+            out.material = (liveFallback != QR_NO_MATERIAL) ? liveFallback : fallbackMat;
+            outCacheable = false;
+            return out;
+        }
+        const auto tRes0 = std::chrono::steady_clock::now();
         const EditorDynamicMaterialResult dyn =
             runtime.ResolveDynamicMaterial(inst, assets, normName, activeDoc, nullptr);
+        const auto tRes1 = std::chrono::steady_clock::now();
+        g_dynMatBudget.RecordBuild(
+            std::chrono::duration<double, std::milli>(tRes1 - tRes0).count());
         if (dyn.hasAuthoredOverride && !out.hasEditorParams)
         {
             out.editorParams = dyn.params;
@@ -2291,8 +2331,124 @@ void QrayDynamics_PrepareFirstPersonViewerModels(struct viewDef_s *vd)
     QrayDynamics_PrepareOffscreenDynamicModels(vd);
 }
 
+void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw)
+{
+    QrInstance inst = QrayBackend_GetInstance();
+    if (!inst || !rw || !r_qrayPrewarmDynamics.GetBool())
+    {
+        return;
+    }
+
+    const auto tStart = std::chrono::steady_clock::now();
+    EditorSceneRuntime &runtime = QrayScene_GetRuntime();
+    EditorAssetSource &assets = QrayScene_GetAssets();
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
+    const QrMaterial fallbackMat = QrayBackend_GetWhiteMaterial();
+
+    // Unlimited budget during level load prewarm.
+    g_dynMatBudget.Reset(0.0f);
+
+    if (g_dynPbrInstance != inst)
+    {
+        g_dynPbrCache.clear();
+        g_dynResolvedMatCache.clear();
+        g_dynEyeballMatCache.clear();
+        g_dynPbrInstance = inst;
+    }
+
+    std::unordered_set<const idMaterial *> seenMats;
+    seenMats.reserve(256u);
+    uint32_t prewarmedMats = 0u;
+    uint32_t prewarmedMeshes = 0u;
+
+    for (int idx = 0; idx < rw->entityDefs.Num(); ++idx)
+    {
+        const idRenderEntityLocal *entDef = rw->entityDefs[idx];
+        if (!entDef || !entDef->parms.hModel)
+        {
+            continue;
+        }
+        const idRenderModel *model = entDef->parms.hModel;
+        if (model->IsStaticWorldModel() || QrayScene_IsBakedStaticEntity(entDef) ||
+            QrayDynamics_IsNonTracedFxModelName(model->Name()) ||
+            dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
+        {
+            continue;
+        }
+        const bool isDmStatic = (model->IsDynamicModel() == DM_STATIC) &&
+                                (entDef->parms.callback == nullptr);
+        const int numSurfs = model->NumSurfaces();
+        for (int s = 0; s < numSurfs; ++s)
+        {
+            const modelSurface_t *ms = model->Surface(s);
+            if (!ms || !ms->shader || !ms->geometry)
+            {
+                continue;
+            }
+            const idMaterial *mat = R_RemapShaderBySkin(
+                ms->shader, entDef->parms.customSkin, entDef->parms.customShader);
+            if (!mat || !mat->IsDrawn() || mat->IsFogLight() || mat->IsBlendLight() ||
+                mat->HasGui() || mat->Spectrum() != 0 ||
+                QrayDynamics_IsNonTracedFxDeform(static_cast<int>(mat->Deform())))
+            {
+                continue;
+            }
+            const DynMatMetaEntry &meta = GetOrBuildDynMatMeta(matLib.get(), mat);
+            if (meta.isToolNoDraw || (meta.d3Def && (meta.d3Def->IsOverlayOnly() || meta.d3Def->IsHelperNoDraw())))
+            {
+                continue;
+            }
+
+            if (isDmStatic && mat->Deform() == DFRM_NONE && ms->geometry->verts &&
+                ms->geometry->indexes && ms->geometry->numVerts > 0 && ms->geometry->numIndexes >= 3)
+            {
+                const bool useSmooth = (ms->geometry->dominantTris != nullptr);
+                const bool backSided = (mat->GetCullType() == CT_BACK_SIDED);
+                const bool twoSided = (mat->GetCullType() == CT_TWO_SIDED || mat->ShouldCreateBackSides());
+                const bool cutoutBias = (meta.d3Def && meta.d3Def->IsLitDiffuseCutoutDecal());
+                if (GetOrBuildRigidLocalMesh(ms->geometry, backSided, twoSided, cutoutBias, useSmooth))
+                {
+                    ++prewarmedMeshes;
+                }
+            }
+
+            if (prewarmedMats >= kMaxPrewarmDynMaterials || seenMats.count(mat) != 0u)
+            {
+                continue;
+            }
+            seenMats.insert(mat);
+
+            if (mat->Deform() == DFRM_EYEBALL)
+            {
+                continue;
+            }
+            if (!meta.normName.empty() && g_dynPbrCache.find(meta.normName) != g_dynPbrCache.end())
+            {
+                continue;
+            }
+            if (!meta.normName.empty() && runtime.materials.IndexOf(meta.normName) >= 0)
+            {
+                continue;
+            }
+
+            ResolveMaterialForDynamicSurface(inst, runtime, assets, meta.d3Def, mat,
+                                             meta.normName, entDef, nullptr, fallbackMat);
+            ++prewarmedMats;
+        }
+    }
+
+    const double elapsedMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
+    if (common && (prewarmedMats > 0u || prewarmedMeshes > 0u))
+    {
+        common->Printf("QuakeRay: prewarmed %u dynamic materials and %u rigid meshes in %.1f ms\n",
+                       prewarmedMats, prewarmedMeshes, elapsedMs);
+    }
+}
+
 void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
 {
+    g_dynMatBudget.Reset(std::max(0.0f, r_qrayDynMatBudgetMs.GetFloat()));
     g_lastUploadedSurfaces = 0;
     g_lastUploadedFpvSurfaces = 0;
     g_lastInstancedSurfaces = 0;
