@@ -9,6 +9,7 @@
 #include "D3Proc.h"
 #include "D3QrayParamRegistry.h"
 #include "D3RasterBatcher.h"
+#include "D3ScreenEffects.h"
 #include "D3SpatialHelpers.h"
 #include "D3WorkerPool.h"
 #include "QrayGpuContextCore.h"
@@ -9732,6 +9733,121 @@ void RunCpuMtWorkerAndAudioSchedulerTests()
     }
 }
 
+void RunScreenEffectsPrewarmAndPresetTests()
+{
+    std::cout << "\n=== Native Screen Effects, Material Budget & Quality Preset Tests ===\n";
+
+    // 1. Legacy RC_COPY_RENDER scratch target filtering
+    Expect(ShouldIgnoreQrayCopyRenderTarget(nullptr) &&
+               ShouldIgnoreQrayCopyRenderTarget("") &&
+               ShouldIgnoreQrayCopyRenderTarget("_scratch") &&
+               ShouldIgnoreQrayCopyRenderTarget("_SCRATCH") &&
+               ShouldIgnoreQrayCopyRenderTarget("_scratch2") &&
+               ShouldIgnoreQrayCopyRenderTarget("_currentRender") &&
+               ShouldIgnoreQrayCopyRenderTarget("_currentDepth") &&
+               ShouldIgnoreQrayCopyRenderTarget("_accum"),
+           "ShouldIgnoreQrayCopyRenderTarget skips empty and legacy GL scratch targets");
+    Expect(!ShouldIgnoreQrayCopyRenderTarget("maps/game/mars_city1/textures/objective1.tga") &&
+               !ShouldIgnoreQrayCopyRenderTarget("custom_capture_target"),
+           "ShouldIgnoreQrayCopyRenderTarget preserves explicit named capture targets");
+
+    // 2. Native RT screen effects -> SDK post-effect params
+    {
+        D3QrayScreenPostState zeroFx{};
+        QrPostEffectsGameplayFeedback fb{};
+        QrPostEffectColorTint tint{};
+        QrPostEffectWaves waves{};
+        QrPostEffectChromaticAberration opticalCa{};
+        QrDrawFramePostEffectsParams post{};
+        ApplyD3ScreenEffectsToPostParams(zeroFx, fb, tint, waves, &opticalCa, post);
+        Expect(post.pGameplayFeedback == nullptr && post.pColorTint == nullptr &&
+                   post.pWaves == nullptr && post.pChromaticAberration == nullptr,
+               "Zero D3QrayScreenPostState leaves optional SDK post-effects disabled");
+
+        D3QrayScreenPostState dmgFx{};
+        dmgFx.damageIntensity = 0.8f;
+        dmgFx.chromaticAberration = 0.5f;
+        dmgFx.suitIntensity = 0.2f;
+        ApplyD3ScreenEffectsToPostParams(dmgFx, fb, tint, waves, &opticalCa, post);
+        Expect(post.pGameplayFeedback == &fb &&
+                   std::fabs(fb.damage - 0.8f) < 1e-4f &&
+                   std::fabs(fb.aberration - 0.5f) < 1e-4f &&
+                   std::fabs(fb.suit - 0.2f) < 1e-4f &&
+                   post.pColorTint == nullptr && post.pWaves == nullptr,
+               "Damage screen effect enables SDK gameplayFeedback with radial chromatic aberration");
+
+        D3QrayScreenPostState berserkFx{};
+        berserkFx.chromaticAberration = 0.35f;
+        berserkFx.tintIntensity = 0.9f; // clamped to 0.6f
+        berserkFx.tintColor[0] = 1.0f;
+        berserkFx.tintColor[1] = 0.1f;
+        berserkFx.tintColor[2] = 0.05f;
+        berserkFx.waveIntensity = 0.3f;
+        opticalCa = QrPostEffectChromaticAberration{};
+        ApplyD3ScreenEffectsToPostParams(berserkFx, fb, tint, waves, &opticalCa, post);
+        Expect(post.pGameplayFeedback == nullptr &&
+                   post.pChromaticAberration == &opticalCa &&
+                   opticalCa.isActive == QR_TRUE &&
+                   std::fabs(opticalCa.intensity - 0.35f) < 1e-4f &&
+                   post.pColorTint == &tint && tint.isActive == QR_TRUE &&
+                   std::fabs(tint.intensity - 0.6f) < 1e-4f &&
+                   post.pWaves == &waves && waves.isActive == QR_TRUE,
+               "Berserk/influence screen effect drives optical CA, clamped color tint, and waves");
+    }
+
+    // 3. Per-frame dynamic PBR material budget
+    {
+        D3FrameMaterialBudget budget{};
+        budget.Reset(0.0f);
+        budget.RecordBuild(100.0);
+        Expect(budget.CanBuildAnother(), "Zero material budget allows unlimited builds");
+
+        budget.Reset(3.0f);
+        Expect(budget.CanBuildAnother(), "Positive material budget always allows first build");
+        budget.RecordBuild(5.0);
+        Expect(!budget.CanBuildAnother(), "Material budget stops further builds once elapsed >= budgetMs");
+
+        budget.Reset(3.0f);
+        budget.RecordBuild(1.2);
+        Expect(budget.CanBuildAnother(), "Material budget permits additional build while under budgetMs");
+    }
+
+    // 4. Runtime-only lighting quality presets
+    {
+        D3QualityPreset preset = D3QualityPreset::Custom;
+        Expect(ParseD3QualityPresetName("high", preset) && preset == D3QualityPreset::High &&
+                   ParseD3QualityPresetName("Balanced", preset) && preset == D3QualityPreset::Balanced &&
+                   ParseD3QualityPresetName("PERFORMANCE", preset) && preset == D3QualityPreset::Performance &&
+                   ParseD3QualityPresetName("perf", preset) && preset == D3QualityPreset::Performance &&
+                   ParseD3QualityPresetName("custom", preset) && preset == D3QualityPreset::Custom &&
+                   !ParseD3QualityPresetName("ultra_invalid", preset),
+               "ParseD3QualityPresetName parses valid preset names and rejects unknown values");
+
+        QrayRuntimeBridgeState st{};
+        Expect(ApplyD3LightingQualityPreset(D3QualityPreset::High, st) &&
+                   std::fabs(st.settings.restirCandidates - 16.0f) < 1e-4f &&
+                   st.settings.shadowRays == 2u && st.host.secondBounceOverride == -1,
+               "High preset applies 16 candidates, 2 shadow rays, auto second bounce");
+        Expect(ApplyD3LightingQualityPreset(D3QualityPreset::Balanced, st) &&
+                   std::fabs(st.settings.restirCandidates - 8.0f) < 1e-4f &&
+                   st.settings.shadowRays == 1u && st.host.secondBounceOverride == -1,
+               "Balanced preset applies 8 candidates, 1 shadow ray, auto second bounce");
+        Expect(ApplyD3LightingQualityPreset(D3QualityPreset::Performance, st) &&
+                   std::fabs(st.settings.restirCandidates - 6.0f) < 1e-4f &&
+                   st.settings.shadowRays == 1u && st.host.secondBounceOverride == 0,
+               "Performance preset applies 6 candidates, 1 shadow ray, second bounce off");
+        Expect(!ApplyD3LightingQualityPreset(D3QualityPreset::Custom, st),
+               "Custom preset is a no-op");
+        Expect(IsD3QualityPresetParamName("qray_restir_candidates") &&
+                   IsD3QualityPresetParamName("qray_shadowrays") &&
+                   IsD3QualityPresetParamName("qray_nee_samples") &&
+                   IsD3QualityPresetParamName("qray_restir_adaptive") &&
+                   IsD3QualityPresetParamName("qray_second_bounce") &&
+                   !IsD3QualityPresetParamName("qray_exposure_bias"),
+               "IsD3QualityPresetParamName matches preset-controlled parameters only");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -9768,6 +9884,7 @@ int main(int argc, char **argv)
     RunFlatBvhRayTests();
     RunCullingHelperTests();
     RunCpuMtWorkerAndAudioSchedulerTests();
+    RunScreenEffectsPrewarmAndPresetTests();
 
     if (gFailures == 0)
     {
