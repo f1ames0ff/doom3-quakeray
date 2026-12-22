@@ -10816,6 +10816,83 @@ void RunCpuMtWorkerAndAudioSchedulerTests()
                    merged[1].id == 11ull && std::fabs(merged[1].intensity - 2.0f) < 1e-5f &&
                    merged[2].id == 30ull && std::fabs(merged[2].intensity - 6.0f) < 1e-5f,
                "MergeD3BudgetedChunks preserves deterministic order and applies fade");
+
+        // 2b. MergeD3PrioritizedBudgetedChunks: near/visible indices beat distant earlier indices.
+        std::vector<size_t> order = { 2u, 0u, 1u };
+        int32_t prioBudget = 2;
+        std::vector<TestLight> prioMerged;
+        const uint32_t prioEmitted = MergeD3PrioritizedBudgetedChunks(
+            chunks, fades, order, prioBudget, prioMerged, [](TestLight &item, float fade) {
+                item.intensity *= fade;
+            });
+        Expect(prioEmitted == 2u && prioBudget == 0 && prioMerged.size() == 2u &&
+                   prioMerged[0].id == 30ull && prioMerged[1].id == 31ull,
+               "MergeD3PrioritizedBudgetedChunks prioritizes nearest/visible chunks over earlier distant indices");
+
+        // 2c. MergeCoplanarEmissiveFaces: 2 coplanar UV-continuous triangles -> 1 convex quad with 6 contiguous indices.
+        EditorScene mergeScene;
+        EditorTexture emTex;
+        emTex.name = "textures/test/light_quad";
+        emTex.isEmissiveShader = true;
+        mergeScene.textures.push_back(emTex);
+        EditorSurface emSurf;
+        emSurf.textureName = "textures/test/light_quad";
+        emSurf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+        EditorSurfaceFace f0;
+        f0.normal[2] = 1.0f;
+        f0.cluster = 5u;
+        f0.firstIndex = 0u;
+        f0.indexCount = 3u;
+        f0.positions = { { 0.0f, 0.0f, 0.0f }, { 16.0f, 0.0f, 0.0f }, { 16.0f, 16.0f, 0.0f } };
+        f0.texCoords = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f } };
+        EditorSurfaceFace f1;
+        f1.normal[2] = 1.0f;
+        f1.cluster = 5u;
+        f1.firstIndex = 3u;
+        f1.indexCount = 3u;
+        f1.positions = { { 0.0f, 0.0f, 0.0f }, { 16.0f, 16.0f, 0.0f }, { 0.0f, 16.0f, 0.0f } };
+        f1.texCoords = { { 0.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+        emSurf.faces = { f0, f1 };
+        mergeScene.surfaces.push_back(std::move(emSurf));
+        const size_t mergedPairs = MergeCoplanarEmissiveFaces(mergeScene);
+        Expect(mergedPairs == 1u && mergeScene.surfaces[0].faces.size() == 1u &&
+                   mergeScene.surfaces[0].faces[0].positions.size() == 4u &&
+                   mergeScene.surfaces[0].faces[0].firstIndex == 0u &&
+                   mergeScene.surfaces[0].faces[0].indexCount == 6u &&
+                   mergeScene.surfaces[0].indices.size() == 6u,
+               "MergeCoplanarEmissiveFaces merges 2 coplanar UV-continuous emissive triangles into 1 quad");
+
+        // 2d. MergeCoplanarEmissiveFaces: 4-triangle rectangle with T-junction -> 1 quad (4 verts);
+        // separate lamp 16u away stays distinct; non-blend-add surface also merges.
+        EditorScene tScene;
+        EditorSurface tSurf;
+        tSurf.textureName = "textures/test/non_add_yaml_light";
+        tSurf.indices = { 0u, 1u, 2u, 0u, 2u, 3u, 0u, 3u, 4u, 0u, 4u, 5u, 6u, 7u, 8u, 6u, 8u, 9u };
+        auto makeTri = [](float x0, float y0, float x1, float y1, float x2, float y2, uint32_t first) {
+            EditorSurfaceFace f;
+            f.normal[2] = 1.0f;
+            f.cluster = 5u;
+            f.firstIndex = first;
+            f.indexCount = 3u;
+            f.positions = { { x0, y0, 0.0f }, { x1, y1, 0.0f }, { x2, y2, 0.0f } };
+            f.texCoords = { { x0 / 16.0f, y0 / 16.0f }, { x1 / 16.0f, y1 / 16.0f }, { x2 / 16.0f, y2 / 16.0f } };
+            return f;
+        };
+        // Lamp 1: [0,16] x [0,16] split into 4 triangles with T-junction at (8,0) on bottom edge
+        tSurf.faces.push_back(makeTri(0.0f, 0.0f, 8.0f, 0.0f, 16.0f, 16.0f, 0u));
+        tSurf.faces.push_back(makeTri(8.0f, 0.0f, 16.0f, 0.0f, 16.0f, 16.0f, 3u));
+        tSurf.faces.push_back(makeTri(0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 16.0f, 6u));
+        // Lamp 2: separate rectangle [32,48] x [0,16] (16u gap -> must NOT merge with Lamp 1)
+        tSurf.faces.push_back(makeTri(32.0f, 0.0f, 48.0f, 0.0f, 48.0f, 16.0f, 9u));
+        tSurf.faces.push_back(makeTri(32.0f, 0.0f, 48.0f, 16.0f, 32.0f, 16.0f, 12u));
+        tScene.surfaces.push_back(std::move(tSurf));
+        const size_t tMerged = MergeCoplanarEmissiveFaces(tScene);
+        Expect(tMerged == 3u && tScene.surfaces[0].faces.size() == 2u &&
+                   tScene.surfaces[0].faces[0].positions.size() == 4u &&
+                   tScene.surfaces[0].faces[0].indexCount == 9u &&
+                   tScene.surfaces[0].faces[1].positions.size() == 4u &&
+                   tScene.surfaces[0].faces[1].indexCount == 6u,
+               "MergeCoplanarEmissiveFaces collapses T-junction rectangle to 4-vert quad, keeps 16u-separated lamps distinct, and handles non-add materials");
     }
 
     // 3. D3LatestJobWorker: coalescing & generation-guarded map-unload invalidation.
@@ -10933,16 +11010,26 @@ void RunScreenEffectsPrewarmAndPresetTests()
         QrayRuntimeBridgeState st{};
         Expect(ApplyD3LightingQualityPreset(D3QualityPreset::High, st) &&
                    std::fabs(st.settings.restirCandidates - 16.0f) < 1e-4f &&
-                   st.settings.shadowRays == 2u && st.host.secondBounceOverride == -1,
-               "High preset applies 16 candidates, 2 shadow rays, auto second bounce");
+                   st.settings.shadowRays == 2u && st.settings.neeSamples == 2.0f &&
+                   st.settings.finalGatherQuality == 0 && st.settings.ssdo &&
+                   st.settings.motionBlurEnabled && st.settings.dtalGroups == 0 &&
+                   st.host.secondBounceOverride == -1,
+               "High preset applies 16 candidates, 2 shadow rays, 2 NEE, half-res FG, ssdo=1, motionBlur=1, dtalGroups=0");
         Expect(ApplyD3LightingQualityPreset(D3QualityPreset::Balanced, st) &&
                    std::fabs(st.settings.restirCandidates - 8.0f) < 1e-4f &&
-                   st.settings.shadowRays == 1u && st.host.secondBounceOverride == -1,
-               "Balanced preset applies 8 candidates, 1 shadow ray, auto second bounce");
+                   st.settings.shadowRays == 1u && st.settings.neeSamples == 1.0f &&
+                   st.settings.finalGatherQuality == 1 && !st.settings.ssdo &&
+                   st.settings.lightShaftsResolution == 0 &&
+                   !st.settings.transparencyFroxel && st.settings.bloomQuality == 1 &&
+                   st.settings.motionBlurEnabled && !st.settings.causticsEnabled &&
+                   st.settings.dtalGroups == 0 && st.host.secondBounceOverride == 0,
+               "Balanced preset applies 4K 60 FPS settings (8 candidates, 1 shadow ray, quarter-res FG, ssdo=0, motionBlur=1, dtalGroups=0, secondBounce=0)");
         Expect(ApplyD3LightingQualityPreset(D3QualityPreset::Performance, st) &&
                    std::fabs(st.settings.restirCandidates - 6.0f) < 1e-4f &&
-                   st.settings.shadowRays == 1u && st.host.secondBounceOverride == 0,
-               "Performance preset applies 6 candidates, 1 shadow ray, second bounce off");
+                   st.settings.shadowRays == 1u && !st.settings.ssdo &&
+                   !st.settings.lightShafts && st.settings.motionBlurEnabled &&
+                   st.settings.dtalGroups == 0 && st.host.secondBounceOverride == 0,
+               "Performance preset applies 6 candidates, 1 shadow ray, ssdo/shafts off, motionBlur=1, dtalGroups=0");
         Expect(!ApplyD3LightingQualityPreset(D3QualityPreset::Custom, st),
                "Custom preset is a no-op");
         Expect(IsD3QualityPresetParamName("qray_restir_candidates") &&
@@ -11738,6 +11825,65 @@ void RunSpatialAudioComplianceTests()
     }
 }
 
+void RunOverlayAreaBucketTests()
+{
+    std::cout << "\n=== Area-Bucketed Static Overlay Tests ===\n";
+    const std::string procText = R"(mapProcFile003
+model {
+  "_area0" 1
+  {
+    "textures/decals/test_bucket" 3 3
+    ( 0 0 0 0 0 0 0 1 ) ( 64 0 0 1 0 0 0 1 ) ( 64 64 0 1 1 0 0 1 )
+    0 1 2
+  }
+}
+model {
+  "_area1" 1
+  {
+    "textures/decals/test_bucket" 3 3
+    ( 512 0 0 0 0 0 0 1 ) ( 576 0 0 1 0 0 0 1 ) ( 576 64 0 1 1 0 0 1 )
+    0 1 2
+  }
+}
+)";
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "d3_overlay_bucket_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    const std::string mtrText = R"(textures/decals/test_bucket
+{
+  decal_macro
+  translucent
+  {
+    blend filter
+    map textures/decals/test_bucket.tga
+  }
+}
+)";
+    WriteFileBytes(tmpDir / "materials/test_bucket.mtr", mtrText.data(), mtrText.size());
+    EditorAssetSource assets;
+    assets.AddDirectory(tmpDir.string());
+    EditorSceneLoadOptions opts;
+    opts.assets = &assets;
+    opts.parseBspLights = false;
+    std::vector<uint8_t> bytes(procText.begin(), procText.end());
+    EditorScene scene;
+    std::string err;
+    Expect(LoadD3ProcSceneMemory(bytes, "maps/test_bucket.proc", scene, err, opts),
+           "LoadD3ProcSceneMemory loads two-area overlay fixture");
+    size_t bucketCount = 0u;
+    for (const EditorOverlaySurface &ov : scene.overlaySurfaces)
+    {
+        if (ov.shaderName == "textures/decals/test_bucket")
+        {
+            ++bucketCount;
+        }
+    }
+    Expect(bucketCount == 2u,
+           "identical overlay material in _area0 and _area1 splits into 2 EditorOverlaySurface entries");
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -11776,6 +11922,7 @@ int main(int argc, char **argv)
     RunCullingHelperTests();
     RunCpuMtWorkerAndAudioSchedulerTests();
     RunScreenEffectsPrewarmAndPresetTests();
+    RunOverlayAreaBucketTests();
     RunQrayPhysicsHostTests();
     RunSpatialAudioComplianceTests();
 

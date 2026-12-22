@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/VertexCache.h"
 
 #include "renderer/GuiModel.h"
+#include "renderer/qray/QrayBackend.h"
 
 /*
 ================
@@ -180,12 +181,14 @@ void idGuiModel::EmitSurface( guiModelSurface_t *surf, float modelMatrix[16], fl
 	tri->verts = (idDrawVert *)R_FrameAlloc( tri->numVerts * sizeof( tri->verts[0] ) );
 	memcpy( tri->verts, &verts[surf->firstVert], tri->numVerts * sizeof( tri->verts[0] ) );
 
-	// move the verts to the vertex cache
-	tri->ambientCache = vertexCache.AllocFrameTemp( tri->verts, tri->numVerts * sizeof( tri->verts[0] ) );
+	// move the verts to the vertex cache (legacy GL only; QuakeRay reads CPU tri->verts directly)
+	if ( !R_UseQuakeRay() ) {
+		tri->ambientCache = vertexCache.AllocFrameTemp( tri->verts, tri->numVerts * sizeof( tri->verts[0] ) );
 
-	// if we are out of vertex cache, don't create the surface
-	if ( !tri->ambientCache ) {
-		return;
+		// if we are out of vertex cache, don't create the surface
+		if ( !tri->ambientCache ) {
+			return;
+		}
 	}
 
 	renderEntity_t renderEntity;

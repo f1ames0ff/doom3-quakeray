@@ -31,6 +31,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/VertexCache.h"
 
 #include "renderer/tr_local.h"
+#include "renderer/qray/QrayBackend.h"
 
 
 /*
@@ -1211,10 +1212,14 @@ static void R_ParticleDeform( drawSurf_t *surf, bool useArea ) {
 					indexes += 6;
 				}
 				tri->numIndexes = indexes;
-				tri->ambientCache = vertexCache.AllocFrameTemp( tri->verts, tri->numVerts * sizeof( idDrawVert ) );
-				if ( tri->ambientCache ) {
-					// add the drawsurf
+				if ( R_UseQuakeRay() ) {
 					R_AddDrawSurf( tri, surf->space, renderEntity, stage->material, surf->scissorRect );
+				} else {
+					tri->ambientCache = vertexCache.AllocFrameTemp( tri->verts, tri->numVerts * sizeof( idDrawVert ) );
+					if ( tri->ambientCache ) {
+						// add the drawsurf
+						R_AddDrawSurf( tri, surf->space, renderEntity, stage->material, surf->scissorRect );
+					}
 				}
 			}
 		}

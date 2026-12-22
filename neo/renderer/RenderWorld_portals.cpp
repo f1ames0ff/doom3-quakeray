@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
+#include "renderer/qray/QrayBackend.h"
 
 /*
 
@@ -606,8 +607,10 @@ void idRenderWorldLocal::AddAreaEntityRefs( int areaNum, const portalStack_t *ps
 			continue;
 		}
 
-		// remove decals that are completely faded away
-		R_FreeEntityDefFadedDecals( entity, tr.viewDef->renderView.time );
+		// remove decals that are completely faded away (once per entity per frame)
+		if ( entity->viewCount != tr.viewCount ) {
+			R_FreeEntityDefFadedDecals( entity, tr.viewDef->renderView.time );
+		}
 
 		// check for completely suppressing the model
 		if ( !r_skipSuppress.GetBool() ) {
@@ -649,11 +652,12 @@ bool idRenderWorldLocal::CullLightByPortals( const idRenderLightLocal *light, co
 	float			d;
 	idFixedWinding	w;		// we won't overflow because MAX_PORTAL_PLANES = 20
 
-	if ( r_useLightCulling.GetInteger() == 0 ) {
+	const int effectiveLightCull = R_UseQuakeRay() ? ( r_useLightCulling.GetInteger() > 0 ? 1 : 0 ) : r_useLightCulling.GetInteger();
+	if ( effectiveLightCull == 0 ) {
 		return false;
 	}
 
-	if ( r_useLightCulling.GetInteger() >= 2 ) {
+	if ( effectiveLightCull >= 2 ) {
 		// exact clip of light faces against all planes
 		for ( i = 0; i < 6; i++ ) {
 			// the light frustum planes face out from the light,

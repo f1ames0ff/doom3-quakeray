@@ -1146,7 +1146,22 @@ public:
 
         if (matDef.IsOverlayOnly())
         {
-            EditorOverlaySurface &ov = AcquireOverlaySurface(matDef);
+            std::string overlayKey = matDef.name;
+            if (knownAreaIndex >= 0)
+            {
+                overlayKey += '#';
+                overlayKey += std::to_string(knownAreaIndex);
+            }
+            else if (indexCount > 0 && indices[0] < vertCount)
+            {
+                const QrVertex v0 = xformVert(verts[indices[0]]);
+                const int gx = static_cast<int>(std::floor(v0.position[0] / 512.0f));
+                const int gy = static_cast<int>(std::floor(v0.position[1] / 512.0f));
+                const int gz = static_cast<int>(std::floor(v0.position[2] / 512.0f));
+                overlayKey += "@cell:" + std::to_string(gx) + "," + std::to_string(gy) + "," +
+                              std::to_string(gz);
+            }
+            EditorOverlaySurface &ov = AcquireOverlaySurface(matDef, overlayKey);
             EditorSurface &proxy = AcquireSceneSurface(matDef, true);
             const size_t copies = matDef.twoSided ? 2u : 1u;
             for (size_t pass = 0; pass < copies; ++pass)
@@ -1376,10 +1391,11 @@ private:
         return m_scene.surfaces[idx];
     }
 
-    EditorOverlaySurface &AcquireOverlaySurface(const D3MaterialDef &matDef)
+    EditorOverlaySurface &AcquireOverlaySurface(const D3MaterialDef &matDef,
+                                                const std::string &overlayKey)
     {
-        const auto it = m_overlayIndexByMat.find(matDef.name);
-        if (it != m_overlayIndexByMat.end())
+        const auto it = m_overlayIndexByKey.find(overlayKey);
+        if (it != m_overlayIndexByKey.end())
         {
             return m_scene.overlaySurfaces[it->second];
         }
@@ -1406,7 +1422,7 @@ private:
         ov.endOverlayStage = ov.stages.size();
         const size_t idx = m_scene.overlaySurfaces.size();
         m_scene.overlaySurfaces.push_back(std::move(ov));
-        m_overlayIndexByMat[matDef.name] = idx;
+        m_overlayIndexByKey[overlayKey] = idx;
         return m_scene.overlaySurfaces[idx];
     }
 
@@ -1431,7 +1447,7 @@ private:
     std::shared_ptr<const D3MaterialLibrary> m_matLib;
     std::unordered_map<std::string, int32_t> m_texIndexByMat;
     std::unordered_map<std::string, size_t> m_surfIndexByMat;
-    std::unordered_map<std::string, size_t> m_overlayIndexByMat;
+    std::unordered_map<std::string, size_t> m_overlayIndexByKey;
     std::vector<uint8_t> m_areaHasSky;
 };
 
@@ -2653,6 +2669,8 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
         error = "Doom 3 .proc scene produced no visible geometry";
         return false;
     }
+
+    MergeCoplanarEmissiveFaces(scene);
 
     if (!scene.hasCamera && scene.hasBounds)
     {
@@ -3918,4 +3936,743 @@ bool ExtractD3ProcFogVolumesMemory(const std::vector<uint8_t> &bytes,
 
     SelectTopD3FogVolumes(inputs, viewerPosUnits, outVolumes, maxCount);
     return true;
+}
+
+namespace
+{
+
+bool MatchProcFaceVertex(const QrFloat3D &p0, const QrFloat2D &uv0,
+                         const QrFloat3D &p1, const QrFloat2D &uv1)
+{
+    const float dx = p0.data[0] - p1.data[0];
+    const float dy = p0.data[1] - p1.data[1];
+    const float dz = p0.data[2] - p1.data[2];
+    if ((dx * dx + dy * dy + dz * dz) > (1.0e-2f * 1.0e-2f))
+    {
+        return false;
+    }
+    return std::fabs(uv0.data[0] - uv1.data[0]) <= 1.0e-4f &&
+           std::fabs(uv0.data[1] - uv1.data[1]) <= 1.0e-4f;
+}
+
+bool TryMergeEmissiveTrianglePair(const EditorSurfaceFace &a, const EditorSurfaceFace &b,
+                                  EditorSurfaceFace &outQuad)
+{
+    if (a.positions.size() != 3u || a.texCoords.size() != 3u || a.indexCount != 3u ||
+        b.positions.size() != 3u || b.texCoords.size() != 3u || b.indexCount != 3u)
+    {
+        return false;
+    }
+    if (a.cluster != b.cluster || a.aliasInstanceId != b.aliasInstanceId)
+    {
+        return false;
+    }
+    const float nDot =
+        a.normal[0] * b.normal[0] + a.normal[1] * b.normal[1] + a.normal[2] * b.normal[2];
+    if (nDot <= 0.999f)
+    {
+        return false;
+    }
+
+    int matchB[3] = { -1, -1, -1 };
+    int sharedCount = 0;
+    for (int ia = 0; ia < 3; ++ia)
+    {
+        for (int ib = 0; ib < 3; ++ib)
+        {
+            if (MatchProcFaceVertex(a.positions[ia], a.texCoords[ia],
+                                    b.positions[ib], b.texCoords[ib]))
+            {
+                matchB[ia] = ib;
+                ++sharedCount;
+                break;
+            }
+        }
+    }
+    if (sharedCount != 2)
+    {
+        return false;
+    }
+
+    int unsharedA = -1;
+    for (int ia = 0; ia < 3; ++ia)
+    {
+        if (matchB[ia] < 0)
+        {
+            unsharedA = ia;
+            break;
+        }
+    }
+    if (unsharedA < 0)
+    {
+        return false;
+    }
+    const int s0a = (unsharedA + 1) % 3;
+    const int s1a = (unsharedA + 2) % 3;
+    const int s0b = matchB[s0a];
+    const int s1b = matchB[s1a];
+    const int unsharedB = 3 - s0b - s1b;
+    // Shared edge must run in opposite winding order in b (s1b -> s0b) for consistent normal.
+    if ((s1b + 1) % 3 != s0b)
+    {
+        return false;
+    }
+
+    const QrFloat3D p[4] = {
+        a.positions[unsharedA], a.positions[s0a], b.positions[unsharedB], a.positions[s1a]
+    };
+    const QrFloat2D uv[4] = {
+        a.texCoords[unsharedA], a.texCoords[s0a], b.texCoords[unsharedB], a.texCoords[s1a]
+    };
+
+    // Strict convexity + winding check against triangle normal.
+    for (int k = 0; k < 4; ++k)
+    {
+        const QrFloat3D &prev = p[k];
+        const QrFloat3D &curr = p[(k + 1) & 3];
+        const QrFloat3D &next = p[(k + 2) & 3];
+        const float e1x = curr.data[0] - prev.data[0];
+        const float e1y = curr.data[1] - prev.data[1];
+        const float e1z = curr.data[2] - prev.data[2];
+        const float e2x = next.data[0] - curr.data[0];
+        const float e2y = next.data[1] - curr.data[1];
+        const float e2z = next.data[2] - curr.data[2];
+        const float cx = e1y * e2z - e1z * e2y;
+        const float cy = e1z * e2x - e1x * e2z;
+        const float cz = e1x * e2y - e1y * e2x;
+        const float turn = cx * a.normal[0] + cy * a.normal[1] + cz * a.normal[2];
+        if (!(turn > 1.0e-4f))
+        {
+            return false;
+        }
+    }
+
+    // Affine UV consistency check using the 2x2 Gram matrix of triangle a.
+    const float u1x = p[1].data[0] - p[0].data[0];
+    const float u1y = p[1].data[1] - p[0].data[1];
+    const float u1z = p[1].data[2] - p[0].data[2];
+    const float u2x = p[3].data[0] - p[0].data[0];
+    const float u2y = p[3].data[1] - p[0].data[1];
+    const float u2z = p[3].data[2] - p[0].data[2];
+    const float dx = p[2].data[0] - p[0].data[0];
+    const float dy = p[2].data[1] - p[0].data[1];
+    const float dz = p[2].data[2] - p[0].data[2];
+
+    const float g00 = u1x * u1x + u1y * u1y + u1z * u1z;
+    const float g01 = u1x * u2x + u1y * u2y + u1z * u2z;
+    const float g11 = u2x * u2x + u2y * u2y + u2z * u2z;
+    const float det = g00 * g11 - g01 * g01;
+    if (std::fabs(det) <= 1.0e-6f)
+    {
+        return false;
+    }
+    const float r0 = dx * u1x + dy * u1y + dz * u1z;
+    const float r1 = dx * u2x + dy * u2y + dz * u2z;
+    const float alpha = (g11 * r0 - g01 * r1) / det;
+    const float beta = (g00 * r1 - g01 * r0) / det;
+
+    const float predU =
+        uv[0].data[0] + alpha * (uv[1].data[0] - uv[0].data[0]) + beta * (uv[3].data[0] - uv[0].data[0]);
+    const float predV =
+        uv[0].data[1] + alpha * (uv[1].data[1] - uv[0].data[1]) + beta * (uv[3].data[1] - uv[0].data[1]);
+    if (std::fabs(predU - uv[2].data[0]) > 1.0e-3f || std::fabs(predV - uv[2].data[1]) > 1.0e-3f)
+    {
+        return false;
+    }
+
+    outQuad = EditorSurfaceFace{};
+    std::memcpy(outQuad.normal, a.normal, sizeof(float) * 3u);
+    outQuad.cluster = a.cluster;
+    outQuad.aliasInstanceId = a.aliasInstanceId;
+    outQuad.positions.assign(p, p + 4);
+    outQuad.texCoords.assign(uv, uv + 4);
+    return true;
+}
+
+struct ProcQuantPosKey
+{
+    int64_t x = 0;
+    int64_t y = 0;
+    int64_t z = 0;
+
+    bool operator==(const ProcQuantPosKey &o) const
+    {
+        return x == o.x && y == o.y && z == o.z;
+    }
+    bool operator<(const ProcQuantPosKey &o) const
+    {
+        if (x != o.x)
+        {
+            return x < o.x;
+        }
+        if (y != o.y)
+        {
+            return y < o.y;
+        }
+        return z < o.z;
+    }
+};
+
+ProcQuantPosKey MakeProcQuantPosKey(const QrFloat3D &p)
+{
+    return ProcQuantPosKey{
+        static_cast<int64_t>(std::llround(static_cast<double>(p.data[0]) * 100.0)),
+        static_cast<int64_t>(std::llround(static_cast<double>(p.data[1]) * 100.0)),
+        static_cast<int64_t>(std::llround(static_cast<double>(p.data[2]) * 100.0)),
+    };
+}
+
+struct ProcUndirectedEdgeKey
+{
+    ProcQuantPosKey a;
+    ProcQuantPosKey b;
+
+    bool operator==(const ProcUndirectedEdgeKey &o) const
+    {
+        return a == o.a && b == o.b;
+    }
+};
+
+struct ProcUndirectedEdgeHash
+{
+    size_t operator()(const ProcUndirectedEdgeKey &k) const noexcept
+    {
+        size_t h = 1469598103934665603ULL;
+        auto mix = [&](int64_t v) {
+            h ^= static_cast<size_t>(v);
+            h *= 1099511628211ULL;
+        };
+        mix(k.a.x);
+        mix(k.a.y);
+        mix(k.a.z);
+        mix(k.b.x);
+        mix(k.b.y);
+        mix(k.b.z);
+        return h;
+    }
+};
+
+ProcUndirectedEdgeKey MakeProcUndirectedEdgeKey(const ProcQuantPosKey &p0,
+                                                const ProcQuantPosKey &p1)
+{
+    return (p1 < p0) ? ProcUndirectedEdgeKey{ p1, p0 } : ProcUndirectedEdgeKey{ p0, p1 };
+}
+
+struct ProcFaceUvBasis
+{
+    QrFloat3D origin{};
+    QrFloat2D uvOrigin{};
+    float u1[3]{};
+    float u2[3]{};
+    float g00 = 0.0f;
+    float g01 = 0.0f;
+    float g11 = 0.0f;
+    float det = 0.0f;
+    float du1 = 0.0f;
+    float dv1 = 0.0f;
+    float du2 = 0.0f;
+    float dv2 = 0.0f;
+    bool valid = false;
+};
+
+ProcFaceUvBasis BuildProcFaceUvBasis(const EditorSurfaceFace &f)
+{
+    ProcFaceUvBasis b;
+    if (f.positions.size() != 3u || f.texCoords.size() != 3u)
+    {
+        return b;
+    }
+    b.origin = f.positions[0];
+    b.uvOrigin = f.texCoords[0];
+    for (int k = 0; k < 3; ++k)
+    {
+        b.u1[k] = f.positions[1].data[k] - b.origin.data[k];
+        b.u2[k] = f.positions[2].data[k] - b.origin.data[k];
+    }
+    b.g00 = b.u1[0] * b.u1[0] + b.u1[1] * b.u1[1] + b.u1[2] * b.u1[2];
+    b.g01 = b.u1[0] * b.u2[0] + b.u1[1] * b.u2[1] + b.u1[2] * b.u2[2];
+    b.g11 = b.u2[0] * b.u2[0] + b.u2[1] * b.u2[1] + b.u2[2] * b.u2[2];
+    b.det = b.g00 * b.g11 - b.g01 * b.g01;
+    if (std::fabs(b.det) <= 1.0e-6f)
+    {
+        return b;
+    }
+    b.du1 = f.texCoords[1].data[0] - b.uvOrigin.data[0];
+    b.dv1 = f.texCoords[1].data[1] - b.uvOrigin.data[1];
+    b.du2 = f.texCoords[2].data[0] - b.uvOrigin.data[0];
+    b.dv2 = f.texCoords[2].data[1] - b.uvOrigin.data[1];
+    b.valid = true;
+    return b;
+}
+
+bool MatchesProcUvBasis(const ProcFaceUvBasis &b, const QrFloat3D &p, const QrFloat2D &uv)
+{
+    if (!b.valid)
+    {
+        return false;
+    }
+    const float dx = p.data[0] - b.origin.data[0];
+    const float dy = p.data[1] - b.origin.data[1];
+    const float dz = p.data[2] - b.origin.data[2];
+    const float r0 = dx * b.u1[0] + dy * b.u1[1] + dz * b.u1[2];
+    const float r1 = dx * b.u2[0] + dy * b.u2[1] + dz * b.u2[2];
+    const float alpha = (b.g11 * r0 - b.g01 * r1) / b.det;
+    const float beta = (b.g00 * r1 - b.g01 * r0) / b.det;
+    const float predU = b.uvOrigin.data[0] + alpha * b.du1 + beta * b.du2;
+    const float predV = b.uvOrigin.data[1] + alpha * b.dv1 + beta * b.dv2;
+    return std::fabs(predU - uv.data[0]) <= 1.0e-3f &&
+           std::fabs(predV - uv.data[1]) <= 1.0e-3f;
+}
+
+bool FacesAreCoplanarUvNeighbors(const EditorSurfaceFace &seed, const ProcFaceUvBasis &basis,
+                                 const EditorSurfaceFace &cur, const EditorSurfaceFace &cand)
+{
+    if (cand.positions.size() != 3u || cand.texCoords.size() != 3u || cand.indexCount != 3u ||
+        cand.cluster != seed.cluster || cand.aliasInstanceId != seed.aliasInstanceId)
+    {
+        return false;
+    }
+    const float nDot =
+        seed.normal[0] * cand.normal[0] + seed.normal[1] * cand.normal[1] +
+        seed.normal[2] * cand.normal[2];
+    if (nDot <= 0.999f)
+    {
+        return false;
+    }
+    const float planeDist = std::fabs(
+        seed.normal[0] * (cand.positions[0].data[0] - seed.positions[0].data[0]) +
+        seed.normal[1] * (cand.positions[0].data[1] - seed.positions[0].data[1]) +
+        seed.normal[2] * (cand.positions[0].data[2] - seed.positions[0].data[2]));
+    if (planeDist > 0.05f)
+    {
+        return false;
+    }
+    int matchCand[3] = { -1, -1, -1 };
+    int shared = 0;
+    for (int ia = 0; ia < 3; ++ia)
+    {
+        for (int ib = 0; ib < 3; ++ib)
+        {
+            if (MatchProcFaceVertex(cur.positions[ia], cur.texCoords[ia],
+                                    cand.positions[ib], cand.texCoords[ib]))
+            {
+                matchCand[ia] = ib;
+                ++shared;
+                break;
+            }
+        }
+    }
+    if (shared != 2)
+    {
+        return false;
+    }
+    int unsharedCur = -1;
+    for (int ia = 0; ia < 3; ++ia)
+    {
+        if (matchCand[ia] < 0)
+        {
+            unsharedCur = ia;
+            break;
+        }
+    }
+    if (unsharedCur < 0)
+    {
+        return false;
+    }
+    const int s0b = matchCand[(unsharedCur + 1) % 3];
+    const int s1b = matchCand[(unsharedCur + 2) % 3];
+    if ((s1b + 1) % 3 != s0b)
+    {
+        return false;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        if (!MatchesProcUvBasis(basis, cand.positions[k], cand.texCoords[k]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TryBuildConvexFaceFromComponent(const std::vector<EditorSurfaceFace> &faces,
+                                     const std::vector<size_t> &comp,
+                                     EditorSurfaceFace &outPoly)
+{
+    if (comp.size() < 2u)
+    {
+        return false;
+    }
+
+    struct HalfEdge
+    {
+        ProcQuantPosKey k0;
+        ProcQuantPosKey k1;
+        QrFloat3D p0;
+        QrFloat2D uv0;
+        bool cancelled = false;
+    };
+    std::vector<HalfEdge> edges;
+    edges.reserve(comp.size() * 3u);
+    for (size_t fi : comp)
+    {
+        const EditorSurfaceFace &f = faces[fi];
+        for (int k = 0; k < 3; ++k)
+        {
+            const int kn = (k + 1) % 3;
+            edges.push_back(HalfEdge{
+                MakeProcQuantPosKey(f.positions[k]),
+                MakeProcQuantPosKey(f.positions[kn]),
+                f.positions[k],
+                f.texCoords[k],
+                false,
+            });
+        }
+    }
+
+    for (size_t i = 0; i < edges.size(); ++i)
+    {
+        if (edges[i].cancelled)
+        {
+            continue;
+        }
+        for (size_t j = i + 1u; j < edges.size(); ++j)
+        {
+            if (!edges[j].cancelled &&
+                edges[i].k0 == edges[j].k1 && edges[i].k1 == edges[j].k0)
+            {
+                edges[i].cancelled = true;
+                edges[j].cancelled = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<const HalfEdge *> boundary;
+    boundary.reserve(edges.size());
+    for (const HalfEdge &e : edges)
+    {
+        if (!e.cancelled)
+        {
+            boundary.push_back(&e);
+        }
+    }
+    if (boundary.size() < 3u)
+    {
+        return false;
+    }
+
+    std::vector<const HalfEdge *> loop;
+    loop.reserve(boundary.size());
+    std::vector<uint8_t> used(boundary.size(), 0u);
+    loop.push_back(boundary[0]);
+    used[0] = 1u;
+    while (loop.size() < boundary.size())
+    {
+        const ProcQuantPosKey &need = loop.back()->k1;
+        size_t matchIdx = boundary.size();
+        for (size_t j = 0; j < boundary.size(); ++j)
+        {
+            if (!used[j] && boundary[j]->k0 == need)
+            {
+                if (matchIdx != boundary.size())
+                {
+                    return false; // Branching boundary vertex
+                }
+                matchIdx = j;
+            }
+        }
+        if (matchIdx == boundary.size())
+        {
+            return false; // Disconnected loop / hole
+        }
+        used[matchIdx] = 1u;
+        loop.push_back(boundary[matchIdx]);
+    }
+    if (!(loop.back()->k1 == loop.front()->k0))
+    {
+        return false;
+    }
+
+    // Strip collinear intermediate vertices (dmap T-junctions) to recover minimal quad/polygon.
+    std::vector<QrFloat3D> pts;
+    std::vector<QrFloat2D> uvs;
+    pts.reserve(loop.size());
+    uvs.reserve(loop.size());
+    for (const HalfEdge *e : loop)
+    {
+        pts.push_back(e->p0);
+        uvs.push_back(e->uv0);
+    }
+
+    const float *n = faces[comp[0]].normal;
+    bool removedAny = true;
+    while (removedAny && pts.size() >= 4u)
+    {
+        removedAny = false;
+        for (size_t i = 0; i < pts.size(); ++i)
+        {
+            const size_t prev = (i + pts.size() - 1u) % pts.size();
+            const size_t next = (i + 1u) % pts.size();
+            const float e1[3] = {
+                pts[i].data[0] - pts[prev].data[0],
+                pts[i].data[1] - pts[prev].data[1],
+                pts[i].data[2] - pts[prev].data[2],
+            };
+            const float e2[3] = {
+                pts[next].data[0] - pts[i].data[0],
+                pts[next].data[1] - pts[i].data[1],
+                pts[next].data[2] - pts[i].data[2],
+            };
+            const float len1 = std::sqrt(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]);
+            const float len2 = std::sqrt(e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2]);
+            const float dot12 = e1[0] * e2[0] + e1[1] * e2[1] + e1[2] * e2[2];
+            const float c[3] = {
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            };
+            const float cLen = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+            if (len1 > 1.0e-5f && len2 > 1.0e-5f && dot12 > 0.0f &&
+                cLen <= 1.0e-4f * len1 * len2)
+            {
+                pts.erase(pts.begin() + static_cast<std::ptrdiff_t>(i));
+                uvs.erase(uvs.begin() + static_cast<std::ptrdiff_t>(i));
+                removedAny = true;
+                break;
+            }
+        }
+    }
+
+    if (pts.size() < 3u || pts.size() > 8u)
+    {
+        return false;
+    }
+
+    // Strict convexity + CCW check against component normal.
+    for (size_t k = 0; k < pts.size(); ++k)
+    {
+        const QrFloat3D &p0 = pts[k];
+        const QrFloat3D &p1 = pts[(k + 1u) % pts.size()];
+        const QrFloat3D &p2 = pts[(k + 2u) % pts.size()];
+        const float e1x = p1.data[0] - p0.data[0];
+        const float e1y = p1.data[1] - p0.data[1];
+        const float e1z = p1.data[2] - p0.data[2];
+        const float e2x = p2.data[0] - p1.data[0];
+        const float e2y = p2.data[1] - p1.data[1];
+        const float e2z = p2.data[2] - p1.data[2];
+        const float cx = e1y * e2z - e1z * e2y;
+        const float cy = e1z * e2x - e1x * e2z;
+        const float cz = e1x * e2y - e1y * e2x;
+        if (!((cx * n[0] + cy * n[1] + cz * n[2]) > 1.0e-4f))
+        {
+            return false;
+        }
+    }
+
+    outPoly = EditorSurfaceFace{};
+    std::memcpy(outPoly.normal, n, sizeof(float) * 3u);
+    outPoly.cluster = faces[comp[0]].cluster;
+    outPoly.aliasInstanceId = faces[comp[0]].aliasInstanceId;
+    outPoly.positions = std::move(pts);
+    outPoly.texCoords = std::move(uvs);
+    return true;
+}
+
+} // namespace
+
+size_t MergeCoplanarEmissiveFaces(EditorScene &scene)
+{
+    size_t totalMerged = 0u;
+    for (EditorSurface &surf : scene.surfaces)
+    {
+        if (surf.isOverlayOnly || surf.faces.size() < 2u || surf.indices.empty())
+        {
+            continue;
+        }
+
+        const size_t faceCount = surf.faces.size();
+        std::unordered_map<ProcUndirectedEdgeKey, std::vector<size_t>, ProcUndirectedEdgeHash>
+            edgeToFaces;
+        edgeToFaces.reserve(faceCount * 3u);
+        for (size_t fi = 0; fi < faceCount; ++fi)
+        {
+            const EditorSurfaceFace &f = surf.faces[fi];
+            if (f.positions.size() != 3u || f.indexCount != 3u)
+            {
+                continue;
+            }
+            const ProcQuantPosKey pk[3] = {
+                MakeProcQuantPosKey(f.positions[0]),
+                MakeProcQuantPosKey(f.positions[1]),
+                MakeProcQuantPosKey(f.positions[2]),
+            };
+            for (int k = 0; k < 3; ++k)
+            {
+                edgeToFaces[MakeProcUndirectedEdgeKey(pk[k], pk[(k + 1) % 3])].push_back(fi);
+            }
+        }
+
+        std::vector<uint8_t> visited(faceCount, 0u);
+        std::vector<uint32_t> newIndices;
+        newIndices.reserve(surf.indices.size());
+        std::vector<EditorSurfaceFace> newFaces;
+        newFaces.reserve(faceCount);
+        size_t surfReduction = 0u;
+
+        auto appendSingleFace = [&](const EditorSurfaceFace &srcFace) {
+            EditorSurfaceFace f = srcFace;
+            if (f.indexCount > 0u &&
+                static_cast<uint64_t>(f.firstIndex) + f.indexCount <= surf.indices.size())
+            {
+                const uint32_t newFirst = static_cast<uint32_t>(newIndices.size());
+                newIndices.insert(newIndices.end(),
+                                  surf.indices.begin() + f.firstIndex,
+                                  surf.indices.begin() + f.firstIndex + f.indexCount);
+                f.firstIndex = newFirst;
+            }
+            newFaces.push_back(std::move(f));
+        };
+
+        std::vector<size_t> comp;
+        for (size_t i = 0; i < faceCount; ++i)
+        {
+            if (visited[i])
+            {
+                continue;
+            }
+            visited[i] = 1u;
+            const EditorSurfaceFace &seed = surf.faces[i];
+            if (seed.positions.size() != 3u || seed.indexCount != 3u)
+            {
+                appendSingleFace(seed);
+                continue;
+            }
+            const ProcFaceUvBasis basis = BuildProcFaceUvBasis(seed);
+            if (!basis.valid)
+            {
+                appendSingleFace(seed);
+                continue;
+            }
+
+            comp.clear();
+            comp.push_back(i);
+            for (size_t q = 0; q < comp.size() && comp.size() < 64u; ++q)
+            {
+                const EditorSurfaceFace &cur = surf.faces[comp[q]];
+                const ProcQuantPosKey pk[3] = {
+                    MakeProcQuantPosKey(cur.positions[0]),
+                    MakeProcQuantPosKey(cur.positions[1]),
+                    MakeProcQuantPosKey(cur.positions[2]),
+                };
+                for (int k = 0; k < 3 && comp.size() < 64u; ++k)
+                {
+                    const auto it =
+                        edgeToFaces.find(MakeProcUndirectedEdgeKey(pk[k], pk[(k + 1) % 3]));
+                    if (it == edgeToFaces.end())
+                    {
+                        continue;
+                    }
+                    for (size_t nb : it->second)
+                    {
+                        if (!visited[nb] &&
+                            FacesAreCoplanarUvNeighbors(seed, basis, cur, surf.faces[nb]))
+                        {
+                            visited[nb] = 1u;
+                            comp.push_back(nb);
+                            if (comp.size() >= 64u)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (comp.size() == 1u)
+            {
+                appendSingleFace(seed);
+                continue;
+            }
+
+            EditorSurfaceFace mergedPoly;
+            bool indicesOk = true;
+            for (size_t fi : comp)
+            {
+                const EditorSurfaceFace &cf = surf.faces[fi];
+                if (static_cast<uint64_t>(cf.firstIndex) + cf.indexCount > surf.indices.size())
+                {
+                    indicesOk = false;
+                    break;
+                }
+            }
+
+            if (indicesOk && TryBuildConvexFaceFromComponent(surf.faces, comp, mergedPoly))
+            {
+                mergedPoly.firstIndex = static_cast<uint32_t>(newIndices.size());
+                mergedPoly.indexCount = 0u;
+                for (size_t fi : comp)
+                {
+                    const EditorSurfaceFace &cf = surf.faces[fi];
+                    newIndices.insert(newIndices.end(),
+                                      surf.indices.begin() + cf.firstIndex,
+                                      surf.indices.begin() + cf.firstIndex + cf.indexCount);
+                    mergedPoly.indexCount += cf.indexCount;
+                }
+                newFaces.push_back(std::move(mergedPoly));
+                surfReduction += comp.size() - 1u;
+                continue;
+            }
+
+            // Fallback for non-convex or >8-vert components: greedy pairwise quad merge.
+            std::vector<uint8_t> paired(comp.size(), 0u);
+            for (size_t aIdx = 0; aIdx < comp.size(); ++aIdx)
+            {
+                if (paired[aIdx])
+                {
+                    continue;
+                }
+                const EditorSurfaceFace &fa = surf.faces[comp[aIdx]];
+                bool didPair = false;
+                for (size_t bIdx = aIdx + 1u; bIdx < comp.size(); ++bIdx)
+                {
+                    if (paired[bIdx])
+                    {
+                        continue;
+                    }
+                    const EditorSurfaceFace &fb = surf.faces[comp[bIdx]];
+                    EditorSurfaceFace quad;
+                    if (indicesOk && TryMergeEmissiveTrianglePair(fa, fb, quad))
+                    {
+                        paired[aIdx] = 1u;
+                        paired[bIdx] = 1u;
+                        quad.firstIndex = static_cast<uint32_t>(newIndices.size());
+                        quad.indexCount = fa.indexCount + fb.indexCount;
+                        newIndices.insert(newIndices.end(),
+                                          surf.indices.begin() + fa.firstIndex,
+                                          surf.indices.begin() + fa.firstIndex + fa.indexCount);
+                        newIndices.insert(newIndices.end(),
+                                          surf.indices.begin() + fb.firstIndex,
+                                          surf.indices.begin() + fb.firstIndex + fb.indexCount);
+                        newFaces.push_back(std::move(quad));
+                        ++surfReduction;
+                        didPair = true;
+                        break;
+                    }
+                }
+                if (!didPair)
+                {
+                    appendSingleFace(fa);
+                }
+            }
+        }
+
+        if (surfReduction > 0u)
+        {
+            surf.indices.swap(newIndices);
+            surf.faces.swap(newFaces);
+            totalMerged += surfReduction;
+        }
+    }
+    return totalMerged;
 }

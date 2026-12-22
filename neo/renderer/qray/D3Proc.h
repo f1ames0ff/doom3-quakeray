@@ -190,3 +190,8 @@ bool ExtractD3ProcFogVolumesMemory(const std::vector<uint8_t> &bytes,
                                    const float viewerPosUnits[3],
                                    std::vector<QrFogVolume> &outVolumes,
                                    uint32_t maxCount = QR_MAX_FOG_VOLUMES);
+
+// Merges coplanar adjacent UV-continuous emissive triangle pairs into single 4-vertex quad
+// EditorSurfaceFaces while preserving contiguous surface.indices ranges.
+// Returns the number of triangle pairs merged.
+size_t MergeCoplanarEmissiveFaces(EditorScene &scene);

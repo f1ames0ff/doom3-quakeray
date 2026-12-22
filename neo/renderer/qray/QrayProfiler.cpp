@@ -144,17 +144,9 @@ void UpdateProfilerCounters(void)
     qrProfilerSetCounterValue(g_counterDynAreaLights,
                               static_cast<uint64_t>(QrayDynamics_GetEmissiveLights().size()));
     qrProfilerSetCounterValue(g_counterFxDraws, QrayEffects_GetLastUploadedEffects());
-
-    if (const QrInstance inst = QrayBackend_GetInstance())
-    {
-        QrLightGridStats lg{};
-        if (qrGetLightGridStats(inst, &lg) == QR_SUCCESS)
-        {
-            qrProfilerSetCounterValue(g_counterLightGridSources, lg.sources);
-            qrProfilerSetCounterValue(g_counterLightGridOccupied, lg.occupiedCells);
-            qrProfilerSetCounterValue(g_counterLightGridTail, lg.tailEntries);
-        }
-    }
+    // Do NOT call qrGetLightGridStats here: inside the SDK it lazily runs a single-threaded
+    // 32,768-cell CPU LightGrid::Build whenever light hashes change, stalling CPU FRAME by
+    // 16-20 ms per poll. LightGrid stats remain available on demand via qray_status.
 
     QrAudioEfxStatus ast{};
     QrayAudio_GetStatus(&ast);
@@ -260,12 +252,15 @@ void QrayProfiler_FrameEnd(void)
     {
         return;
     }
-    UpdateProfilerCounters();
+    const bool overlayOn = r_qrayProfiler.GetBool();
+    const bool recOn = qrProfilerRecordActive() == QR_TRUE;
+    if (overlayOn || recOn)
+    {
+        UpdateProfilerCounters();
+    }
     qrProfilerFrameEnd(nullptr, 0);
     qrProfilerTryPublish(QR_PROFILER_DEFAULT_WINDOW_SEC);
 
-    const bool overlayOn = r_qrayProfiler.GetBool();
-    const bool recOn = qrProfilerRecordActive() == QR_TRUE;
     const QrBool32 sampled = qrProfilerOverlayUpdate(
         QrayBackend_GetInstance(), (overlayOn || recOn) ? QR_TRUE : QR_FALSE,
         QR_PROFILER_DEFAULT_WINDOW_SEC);
