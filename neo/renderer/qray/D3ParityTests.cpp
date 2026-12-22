@@ -1,14 +1,19 @@
 #include "Assets.h"
+#include "D3Culling.h"
 #include "D3DynamicWinding.h"
 #include "D3EditorAdapter.h"
+#include "D3FrontendPolicy.h"
 #include "D3ImageDecoder.h"
 #include "D3Material.h"
 #include "D3Model.h"
 #include "D3Proc.h"
 #include "D3QrayParamRegistry.h"
+#include "D3RasterBatcher.h"
+#include "D3ScreenEffects.h"
 #include "QrayPhysicsPure.h"
 #include "framework/QrayGamePhysics.h"
 #include "D3SpatialHelpers.h"
+#include "D3WorkerPool.h"
 #include "QrayGpuContextCore.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
@@ -3422,7 +3427,14 @@ void RunRealDoom3Checks()
             if (std::string(mapRel) == "maps/game/mars_city1.proc")
             {
                 D3SceneRayAccelerator accel;
+                const auto bvhT0 = std::chrono::steady_clock::now();
                 BuildD3SceneRayAccelerator(scene, accel);
+                const auto bvhT1 = std::chrono::steady_clock::now();
+                const double bvhBuildMs =
+                    std::chrono::duration<double, std::milli>(bvhT1 - bvhT0).count();
+                Expect(accel.built && accel.nodes.size() > 16u && accel.triangles.size() > 1000u,
+                       "mars_city1 flat BVH built with >16 nodes and >1000 triangles");
+
                 D3SceneProbeHit fastDown;
                 const bool okFastDown = ProbeD3EditorSceneRayFast(
                     scene, accel, scene.cameraPosition, downDir, 32768.0f, fastDown, false);
@@ -3431,8 +3443,18 @@ void RunRealDoom3Checks()
                            fastDown.surfaceIndex == downHit.surfaceIndex,
                        "ProbeD3EditorSceneRayFast matches ProbeD3EditorSceneRay on mars_city1");
 
+                D3SceneProbeHit fastFwd;
+                const bool okFastFwd = ProbeD3EditorSceneRayFast(
+                    scene, accel, scene.cameraPosition, fwdDir, 32768.0f, fastFwd, false);
+                Expect(okFastFwd == okFwd &&
+                           (!okFwd || (std::fabs(fastFwd.distanceUnits - fwdHit.distanceUnits) < 1e-3f &&
+                                       fastFwd.surfaceIndex == fwdHit.surfaceIndex)),
+                       "ProbeD3EditorSceneRayFast forward matches ProbeD3EditorSceneRay on mars_city1");
+
                 float distsM[QR_AUDIO_PROBE_RAYS]{};
                 int isSky[QR_AUDIO_PROBE_RAYS]{};
+                bool allAudioRaysMatch = true;
+                const auto fastT0 = std::chrono::steady_clock::now();
                 for (int r = 0; r < QR_AUDIO_PROBE_RAYS; ++r)
                 {
                     float rdir[3]{};
@@ -3450,6 +3472,41 @@ void RunRealDoom3Checks()
                         isSky[r] = 0;
                     }
                 }
+                const auto fastT1 = std::chrono::steady_clock::now();
+                const double fastMs =
+                    std::chrono::duration<double, std::milli>(fastT1 - fastT0).count();
+
+                const auto slowT0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < QR_AUDIO_PROBE_RAYS; ++r)
+                {
+                    float rdir[3]{};
+                    qrAudioGetProbeRayDir(r, rdir);
+                    D3SceneProbeHit ahitFast;
+                    D3SceneProbeHit ahitSlow;
+                    const bool okFast = ProbeD3EditorSceneRayFast(
+                        scene, accel, scene.cameraPosition, rdir, 1040.0f, ahitFast, true);
+                    const bool okSlow = ProbeD3EditorSceneRay(
+                        scene, scene.cameraPosition, rdir, 1040.0f, ahitSlow);
+                    if (okFast != okSlow ||
+                        (okFast && (std::fabs(ahitFast.distanceUnits - ahitSlow.distanceUnits) >= 1e-3f ||
+                                    ahitFast.surfaceIndex != ahitSlow.surfaceIndex ||
+                                    ahitFast.isSky != ahitSlow.isSky)))
+                    {
+                        allAudioRaysMatch = false;
+                        break;
+                    }
+                }
+                const auto slowT1 = std::chrono::steady_clock::now();
+                const double slowMs =
+                    std::chrono::duration<double, std::milli>(slowT1 - slowT0).count();
+                std::cout << "  Flat BVH mars_city1: tris=" << accel.triangles.size()
+                          << " nodes=" << accel.nodes.size()
+                          << " build=" << bvhBuildMs << "ms"
+                          << " rays(" << QR_AUDIO_PROBE_RAYS << "): fast=" << fastMs
+                          << "ms vs brute=" << slowMs << "ms\n";
+                Expect(allAudioRaysMatch,
+                       "All QR_AUDIO_PROBE_RAYS flat BVH probes match brute-force on mars_city1");
+
                 QrAudioRoomProbe audioProbe{};
                 qrAudioCombineRoomHits(distsM, isSky, QR_AUDIO_PROBE_RAYS, &audioProbe);
                 Expect(audioProbe.valid == 1 && audioProbe.mean_dist_m > 0.0f,
@@ -5547,6 +5604,225 @@ void main()
            "editor includeInlineSubmodels=true behavior preserved");
 
     std::filesystem::remove_all(tmpDir, ec);
+
+    // Narrower .script filtering, #include recursion, comment skipping, and .map namespace matching
+    {
+        const std::filesystem::path tmpNarrow =
+            std::filesystem::temp_directory_path() / "d3_narrow_script_test";
+        std::filesystem::remove_all(tmpNarrow, ec);
+
+        WriteFileBytes(tmpNarrow / "textures/test/bake_common.tga", whiteTga.data(), whiteTga.size());
+        WriteFileBytes(tmpNarrow / "materials/narrow_bake.mtr", mtrText.data(), mtrText.size());
+
+        const std::string otherScript = "void main() { $other_map_prop.hide(); }\n";
+        WriteFileBytes(tmpNarrow / "script/map_other_level.script",
+                       otherScript.data(), otherScript.size());
+
+        const std::string incHelperScript = "void helper_fn() { $included_prop.hide(); }\n";
+        WriteFileBytes(tmpNarrow / "script/inc_helper.script",
+                       incHelperScript.data(), incHelperScript.size());
+
+        const std::string commentedIncScript = "void ignored_fn() { $commented_inc_prop.hide(); }\n";
+        WriteFileBytes(tmpNarrow / "script/commented_inc.script",
+                       commentedIncScript.data(), commentedIncScript.size());
+
+        const std::string compMapScript = R"(
+#include "script/inc_helper.script"
+// #include "script/commented_inc.script"
+/*
+#include "script/commented_inc.script"
+$commented_line_prop.hide();
+*/
+void main()
+{
+    // $commented_line_prop.hide();
+}
+)";
+        WriteFileBytes(tmpNarrow / "maps/test_narrow_bake.script",
+                       compMapScript.data(), compMapScript.size());
+
+        const std::string aliasScript = "namespace map_alias_ns { void setup() { $alias_ns_prop.hide(); } }\n";
+        WriteFileBytes(tmpNarrow / "script/map_alias_ns.script",
+                       aliasScript.data(), aliasScript.size());
+
+        const std::string aliasSubScript = "namespace map_alias_ns { void lift() { $alias_sub_prop.hide(); } }\n";
+        WriteFileBytes(tmpNarrow / "script/map_alias_ns_lift.script",
+                       aliasSubScript.data(), aliasSubScript.size());
+
+        const std::string aiMapScript = "void ai_fn() { $ai_npc_prop.hide(); }\n";
+        WriteFileBytes(tmpNarrow / "script/ai_test_narrow_bake_npc.script",
+                       aiMapScript.data(), aiMapScript.size());
+
+        const std::string aiMonsterScript = "void monster_fn() { $ai_imp_prop.hide(); }\n";
+        WriteFileBytes(tmpNarrow / "script/ai_monster_imp.script",
+                       aiMonsterScript.data(), aiMonsterScript.size());
+
+        const std::string mc1Script = "namespace map_marscity1 { void setup() { $mc1_prop.hide(); } }\n";
+        WriteFileBytes(tmpNarrow / "script/map_marscity1.script",
+                       mc1Script.data(), mc1Script.size());
+
+        const std::string mc2Script = "namespace map_marscity2 { void setup() { $mc2_prop.hide(); } }\n";
+        WriteFileBytes(tmpNarrow / "script/map_marscity2.script",
+                       mc2Script.data(), mc2Script.size());
+
+        std::string narrowProc = "mapProcFile003\n\n";
+        narrowProc += makeTriModel("_area0", "textures/test/mat_area", 0.0f);
+        narrowProc += makeTriModel("p_other", "textures/test/mat_inline", 4.0f);
+        narrowProc += makeTriModel("p_inc", "textures/test/mat_inline", 8.0f);
+        narrowProc += makeTriModel("p_cinc", "textures/test/mat_inline", 12.0f);
+        narrowProc += makeTriModel("p_cline", "textures/test/mat_inline", 16.0f);
+        narrowProc += makeTriModel("p_alias", "textures/test/mat_inline", 20.0f);
+        narrowProc += makeTriModel("p_aliassub", "textures/test/mat_inline", 24.0f);
+        narrowProc += makeTriModel("p_ainpc", "textures/test/mat_inline", 28.0f);
+        narrowProc += makeTriModel("p_aiimp", "textures/test/mat_inline", 32.0f);
+        narrowProc += "interAreaPortals { 1 0 }\n\nnodes { 1\n  ( 0 0 1 0 ) -1 0\n}\n";
+        WriteFileBytes(tmpNarrow / "maps/test_narrow_bake.proc",
+                       narrowProc.data(), narrowProc.size());
+
+        const std::string narrowMap = R"(
+{
+"classname" "worldspawn"
+}
+{
+"classname" "info_player_start"
+"origin" "8 8 0"
+}
+{
+"classname" "trigger_once"
+"name" "trig_alias"
+"call" "map_alias_ns::setup"
+}
+{
+"classname" "func_static"
+"name" "other_map_prop"
+"model" "p_other"
+"origin" "10 0 0"
+}
+{
+"classname" "func_static"
+"name" "included_prop"
+"model" "p_inc"
+"origin" "20 0 0"
+}
+{
+"classname" "func_static"
+"name" "commented_inc_prop"
+"model" "p_cinc"
+"origin" "30 0 0"
+}
+{
+"classname" "func_static"
+"name" "commented_line_prop"
+"model" "p_cline"
+"origin" "40 0 0"
+}
+{
+"classname" "func_static"
+"name" "alias_ns_prop"
+"model" "p_alias"
+"origin" "50 0 0"
+}
+{
+"classname" "func_static"
+"name" "alias_sub_prop"
+"model" "p_aliassub"
+"origin" "60 0 0"
+}
+{
+"classname" "func_static"
+"name" "ai_npc_prop"
+"model" "p_ainpc"
+"origin" "70 0 0"
+}
+{
+"classname" "func_static"
+"name" "ai_imp_prop"
+"model" "p_aiimp"
+"origin" "80 0 0"
+}
+)";
+        WriteFileBytes(tmpNarrow / "maps/test_narrow_bake.map",
+                       narrowMap.data(), narrowMap.size());
+
+        std::string compactProc = "mapProcFile003\n\n";
+        compactProc += makeTriModel("_area0", "textures/test/mat_area", 0.0f);
+        compactProc += makeTriModel("p_mc1", "textures/test/mat_inline", 4.0f);
+        compactProc += makeTriModel("p_mc2", "textures/test/mat_inline", 8.0f);
+        compactProc += "interAreaPortals { 1 0 }\n\nnodes { 1\n  ( 0 0 1 0 ) -1 0\n}\n";
+        WriteFileBytes(tmpNarrow / "maps/mars_city1.proc",
+                       compactProc.data(), compactProc.size());
+
+        const std::string compactMap = R"(
+{
+"classname" "worldspawn"
+}
+{
+"classname" "func_static"
+"name" "mc1_prop"
+"model" "p_mc1"
+"origin" "10 0 0"
+}
+{
+"classname" "func_static"
+"name" "mc2_prop"
+"model" "p_mc2"
+"origin" "20 0 0"
+}
+)";
+        WriteFileBytes(tmpNarrow / "maps/mars_city1.map",
+                       compactMap.data(), compactMap.size());
+
+        EditorAssetSource narrowAssets;
+        MountEditorGameDirectory(narrowAssets, tmpNarrow.string());
+
+        EditorSceneLoadOptions narrowOpts;
+        narrowOpts.assets = &narrowAssets;
+        narrowOpts.includeInlineSubmodels = false;
+        narrowOpts.parseBspLights = false;
+
+        std::vector<uint8_t> narrowProcBytes;
+        Expect(narrowAssets.ReadFile("maps/test_narrow_bake.proc", narrowProcBytes),
+               "read synthetic test_narrow_bake.proc");
+        std::vector<D3BakedStaticEntity> narrowBaked;
+        Expect(ExtractD3ImmutableStaticEntitiesMemory(
+                   narrowProcBytes, "maps/test_narrow_bake.proc", narrowOpts, narrowBaked),
+               "ExtractD3ImmutableStaticEntitiesMemory succeeds for narrow script test");
+
+        auto hasModel = [](const std::vector<D3BakedStaticEntity> &list, const char *m) -> bool {
+            for (const D3BakedStaticEntity &b : list)
+            {
+                if (b.normalizedModel == m)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+        Expect(hasModel(narrowBaked, "p_other") &&
+                   hasModel(narrowBaked, "p_cinc") &&
+                   hasModel(narrowBaked, "p_cline") &&
+                   hasModel(narrowBaked, "p_aiimp") &&
+                   narrowBaked.size() == 4u,
+               "unrelated map script, commented #include/token, and monster script do not block baking");
+        Expect(!hasModel(narrowBaked, "p_inc") &&
+                   !hasModel(narrowBaked, "p_alias") &&
+                   !hasModel(narrowBaked, "p_aliassub") &&
+                   !hasModel(narrowBaked, "p_ainpc"),
+               "companion #include, .map call namespace, namespace_sub, and map AI script block baking");
+
+        std::vector<uint8_t> compactProcBytes;
+        Expect(narrowAssets.ReadFile("maps/mars_city1.proc", compactProcBytes),
+               "read synthetic compact stem mars_city1.proc");
+        std::vector<D3BakedStaticEntity> compactBaked;
+        Expect(ExtractD3ImmutableStaticEntitiesMemory(
+                   compactProcBytes, "maps/mars_city1.proc", narrowOpts, compactBaked) &&
+                   compactBaked.size() == 1u &&
+                   hasModel(compactBaked, "p_mc2") &&
+                   !hasModel(compactBaked, "p_mc1"),
+               "compact stem matches script/map_marscity1.script and ignores script/map_marscity2.script");
+
+        std::filesystem::remove_all(tmpNarrow, ec);
+    }
 
     // Optional read-only check against real Doom 3 mars_city1 if installed.
     const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
@@ -8471,6 +8747,11 @@ void RunSpatialContractTests()
                    ShouldCullD3EffectTriangle(a, b, cm, camFront, -1.0f, false, true) &&
                    !ShouldCullD3EffectTriangle(a, b, cm, camBack, -1.0f, false, true),
                "ShouldCullD3EffectTriangle keeps front/back culling consistent across det > 0 and det < 0");
+        Expect(!ShouldApplyD3EffectFaceCull(true, true, false, false, false, false, false) &&
+                   !ShouldApplyD3EffectFaceCull(true, true, false, false, false, true, false) &&
+                   ShouldApplyD3EffectFaceCull(true, false, false, false, false, true, false) &&
+                   !ShouldApplyD3EffectFaceCull(false, false, false, false, false, true, false),
+               "ShouldApplyD3EffectFaceCull skips 3D GUI surfaces so negative-det guiModelMatrix never culls front-facing screens");
     }
 
     // 9. qray_smoke_wind registry round-trip
@@ -9851,6 +10132,749 @@ void RunGpuContextContractTests()
     }
 }
 
+void RunFrontendPolicyTests()
+{
+    std::cout << "\n=== OpenGL Frontend Skip Policy Tests ===\n";
+    const D3GlFrontendPolicy qrayPolicy = ResolveD3GlFrontendPolicy(true);
+    Expect(!qrayPolicy.runLightScissorsAndInteractions &&
+               !qrayPolicy.runModelInteractions &&
+               !qrayPolicy.runRemoveUnnecessaryViewLights &&
+               !qrayPolicy.runSubViews &&
+               !qrayPolicy.runGenerateAllInteractions &&
+               !qrayPolicy.uploadAmbientAndIndexCache,
+           "QuakeRay frontend policy disables all 6 legacy OpenGL interaction/subview/cache paths");
+
+    const D3GlFrontendPolicy glPolicy = ResolveD3GlFrontendPolicy(false);
+    Expect(glPolicy.runLightScissorsAndInteractions &&
+               glPolicy.runModelInteractions &&
+               glPolicy.runRemoveUnnecessaryViewLights &&
+               glPolicy.runSubViews &&
+               glPolicy.runGenerateAllInteractions &&
+               glPolicy.uploadAmbientAndIndexCache,
+           "Legacy OpenGL frontend policy keeps all 6 paths enabled");
+
+    const D3QrayAmbientPrep regularMesh = ResolveD3QrayAmbientPrep(false, false, true, false);
+    Expect(!regularMesh.deriveTangentsNoPlanes && !regularMesh.touchFallbackAmbientCache,
+           "Normal mesh skips deform tangents and fallback ambientCache touch");
+
+    const D3QrayAmbientPrep deformNeedsTangents = ResolveD3QrayAmbientPrep(true, false, true, false);
+    Expect(deformNeedsTangents.deriveTangentsNoPlanes && !deformNeedsTangents.touchFallbackAmbientCache,
+           "Deform mesh with uncomputed tangents requests plane-free tangent derivation");
+
+    const D3QrayAmbientPrep deformAlreadyReady = ResolveD3QrayAmbientPrep(true, true, true, true);
+    Expect(!deformAlreadyReady.deriveTangentsNoPlanes && !deformAlreadyReady.touchFallbackAmbientCache,
+           "Deform mesh with cached tangents and verts skips both tangent derivation and cache touch");
+
+    const D3QrayAmbientPrep fallbackCacheOnly = ResolveD3QrayAmbientPrep(false, false, false, true);
+    Expect(!fallbackCacheOnly.deriveTangentsNoPlanes && fallbackCacheOnly.touchFallbackAmbientCache,
+           "Vertexless ambientCache surface keeps ambientCache alive without deriving tangents");
+
+    const D3QrayAmbientPrep vertexlessDeform = ResolveD3QrayAmbientPrep(true, false, false, true);
+    Expect(!vertexlessDeform.deriveTangentsNoPlanes && vertexlessDeform.touchFallbackAmbientCache,
+           "Vertexless deform touches ambientCache and safely skips tangent derivation");
+
+    const D3QrayAmbientPrep emptyGeom = ResolveD3QrayAmbientPrep(false, false, false, false);
+    Expect(!emptyGeom.deriveTangentsNoPlanes && !emptyGeom.touchFallbackAmbientCache,
+           "Vertexless geometry without ambientCache requests neither tangents nor touch");
+}
+
+void RunRasterBatcherTests()
+{
+    std::cout << "\n=== Raster Effect Batcher Tests ===\n";
+
+    auto makeQuad = [](float cx, float cy, float cz, float hw, float hh, uint32_t packedColor,
+                       std::vector<QrVertex> &outVerts, std::vector<uint32_t> &outIdx,
+                       std::vector<std::array<float, 3>> &outPts) {
+        outVerts.resize(4u);
+        outPts.resize(4u);
+        const float coords[4][2] = {
+            { cx - hw, cy - hh },
+            { cx + hw, cy - hh },
+            { cx + hw, cy + hh },
+            { cx - hw, cy + hh },
+        };
+        for (size_t i = 0; i < 4u; ++i)
+        {
+            outVerts[i] = QrVertex{};
+            outVerts[i].position[0] = cz;
+            outVerts[i].position[1] = -coords[i][0];
+            outVerts[i].position[2] = coords[i][1];
+            outVerts[i].normal[2] = 1.0f;
+            outVerts[i].packedColor = packedColor;
+            outPts[i] = { cz, -coords[i][0], coords[i][1] };
+        }
+        outIdx = { 0u, 1u, 2u, 0u, 2u, 3u };
+    };
+
+    const float camOrigin[3] = { 0.0f, 0.0f, 0.0f };
+    const float camForward[3] = { 1.0f, 0.0f, 0.0f };
+    const float camRight[3] = { 0.0f, -1.0f, 0.0f };
+    const float camUp[3] = { 0.0f, 0.0f, 1.0f };
+    const float whiteColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    const QrRasterizedGeometryStateFlags alphaBlendState =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE;
+    const QrRasterizedGeometryStateFlags additiveState = alphaBlendState;
+
+    // 1. Consecutive identical-key draws merge and rebase indices
+    {
+        D3RasterBatcher batcher;
+        const D3RasterBatchKey key = MakeD3RasterBatchKey(
+            10u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        std::vector<QrVertex> verts;
+        std::vector<uint32_t> idx;
+        std::vector<std::array<float, 3>> pts;
+        for (int q = 0; q < 3; ++q)
+        {
+            makeQuad(static_cast<float>(q) * 2.0f, 0.0f, 10.0f, 0.5f, 0.5f, 0xFFFFFFFFu, verts, idx, pts);
+            const D3ScreenRect r = ComputeD3ProjectedScreenRect(
+                camOrigin, camForward, camRight, camUp, pts, idx);
+            batcher.Submit(key, whiteColor, r, verts.data(), 4u, idx.data(), 6u);
+        }
+        std::vector<D3RasterBatch> flushed;
+        batcher.Flush([&](const D3RasterBatch &b) { flushed.push_back(b); });
+        Expect(flushed.size() == 1u && flushed[0].vertices.size() == 12u &&
+                   flushed[0].indices.size() == 18u && flushed[0].indices[6] == 4u &&
+                   flushed[0].indices[12] == 8u,
+               "Consecutive identical-key draws merge into 1 batch with rebased indices");
+    }
+
+    // 2. Multi-panel 3D GUI batching collapses 12 disjoint panels x 6 layers (72 draws) -> 5 batches
+    //    while strictly preserving layer painter's order (bg < logo < font12 < highlight < scanline).
+    {
+        D3RasterBatcher batcher;
+        const D3RasterBatchKey kBg = MakeD3RasterBatchKey(
+            1u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        const D3RasterBatchKey kLogo = MakeD3RasterBatchKey(
+            2u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        const D3RasterBatchKey kFont = MakeD3RasterBatchKey(
+            3u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        const D3RasterBatchKey kScan = MakeD3RasterBatchKey(
+            4u, additiveState, QR_BLEND_FACTOR_ONE, QR_BLEND_FACTOR_ONE, whiteColor);
+
+        std::vector<QrVertex> verts;
+        std::vector<uint32_t> idx;
+        std::vector<std::array<float, 3>> pts;
+        auto submitLayer = [&](const D3RasterBatchKey &k, float cx, float cy, float hw, float hh,
+                               uint32_t packedColor) {
+            makeQuad(cx, cy, 10.0f, hw, hh, packedColor, verts, idx, pts);
+            const D3ScreenRect r = ComputeD3ProjectedScreenRect(
+                camOrigin, camForward, camRight, camUp, pts, idx);
+            batcher.Submit(k, whiteColor, r, verts.data(), 4u, idx.data(), 6u);
+        };
+
+        for (int p = 0; p < 12; ++p)
+        {
+            const float px = static_cast<float>(p % 4) * 6.0f - 9.0f;
+            const float py = static_cast<float>(p / 4) * 6.0f - 6.0f;
+            submitLayer(kBg, px, py, 2.0f, 2.0f, 0xFF202020u);
+            submitLayer(kLogo, px - 1.0f, py + 1.0f, 0.5f, 0.5f, 0xFFFFFFFFu);
+            submitLayer(kFont, px + 0.5f, py + 0.4f, 0.8f, 0.25f, 0xFF0000FFu);
+            submitLayer(kFont, px + 0.5f, py - 0.4f, 0.8f, 0.25f, 0xFF00FF00u);
+            submitLayer(kBg, px + 0.5f, py, 1.0f, 0.8f, 0x80FFFFFFu);
+            submitLayer(kScan, px, py, 2.0f, 2.0f, 0xFF404040u);
+        }
+
+        std::vector<QrMaterial> order;
+        batcher.Flush([&](const D3RasterBatch &b) { order.push_back(b.key.material); });
+        Expect(batcher.GetActiveBatchCount() == 0u && order.size() == 5u &&
+                   order[0] == 1u && order[1] == 2u && order[2] == 3u &&
+                   order[3] == 1u && order[4] == 4u,
+               "12 disjoint 3D GUI panels x 6 draws (72 raw) collapse to 5 ordered batches");
+    }
+
+    // 3. Overlapping screen rect blocks unsafe merging to preserve painter's order
+    {
+        D3RasterBatcher batcher;
+        const D3RasterBatchKey kWall = MakeD3RasterBatchKey(
+            1u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        const D3RasterBatchKey kHolo = MakeD3RasterBatchKey(
+            2u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        std::vector<QrVertex> verts;
+        std::vector<uint32_t> idx;
+        std::vector<std::array<float, 3>> pts;
+
+        makeQuad(0.0f, 0.0f, 10.0f, 2.0f, 2.0f, 0xFFFFFFFFu, verts, idx, pts);
+        batcher.Submit(kWall, whiteColor,
+                       ComputeD3ProjectedScreenRect(camOrigin, camForward, camRight, camUp, pts, idx),
+                       verts.data(), 4u, idx.data(), 6u);
+        makeQuad(0.0f, 0.0f, 8.0f, 1.5f, 1.5f, 0x80FFFFFFu, verts, idx, pts);
+        batcher.Submit(kHolo, whiteColor,
+                       ComputeD3ProjectedScreenRect(camOrigin, camForward, camRight, camUp, pts, idx),
+                       verts.data(), 4u, idx.data(), 6u);
+        makeQuad(0.0f, 0.0f, 6.0f, 1.0f, 1.0f, 0xFFFFFFFFu, verts, idx, pts);
+        batcher.Submit(kWall, whiteColor,
+                       ComputeD3ProjectedScreenRect(camOrigin, camForward, camRight, camUp, pts, idx),
+                       verts.data(), 4u, idx.data(), 6u);
+
+        std::vector<QrMaterial> order;
+        batcher.Flush([&](const D3RasterBatch &b) { order.push_back(b.key.material); });
+        Expect(order.size() == 3u && order[0] == 1u && order[1] == 2u && order[2] == 1u,
+               "Overlapping alpha-blended barrier preserves exact painter's order");
+    }
+
+    // 4. Additive & multiplicative commutativity and DEPTH_WRITE barrier
+    {
+        D3RasterBatcher batcher;
+        const D3RasterBatchKey kAddA = MakeD3RasterBatchKey(
+            10u, additiveState, QR_BLEND_FACTOR_ONE, QR_BLEND_FACTOR_ONE, whiteColor);
+        const D3RasterBatchKey kAddB = MakeD3RasterBatchKey(
+            11u, additiveState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE, whiteColor);
+        const D3RasterBatchKey kAlpha = MakeD3RasterBatchKey(
+            12u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        const D3ScreenRect sameRect{ -0.2f, -0.2f, 0.2f, 0.2f, false, false };
+
+        std::vector<QrVertex> verts;
+        std::vector<uint32_t> idx;
+        std::vector<std::array<float, 3>> pts;
+        makeQuad(0.0f, 0.0f, 10.0f, 1.0f, 1.0f, 0xFFFFFFFFu, verts, idx, pts);
+
+        batcher.Submit(kAddA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kAddB, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kAddA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        std::vector<QrMaterial> addOrder;
+        batcher.Flush([&](const D3RasterBatch &b) { addOrder.push_back(b.key.material); });
+        Expect(addOrder.size() == 2u && addOrder[0] == 10u && addOrder[1] == 11u,
+               "Overlapping additive draws commute and merge across different additive textures");
+
+        batcher.Submit(kAddA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kAlpha, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kAddA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        std::vector<QrMaterial> barrierOrder;
+        batcher.Flush([&](const D3RasterBatch &b) { barrierOrder.push_back(b.key.material); });
+        Expect(barrierOrder.size() == 3u && barrierOrder[0] == 10u &&
+                   barrierOrder[1] == 12u && barrierOrder[2] == 10u,
+               "Overlapping non-commutative alpha draw blocks additive reordering");
+
+        const D3RasterBatchKey kMulA = MakeD3RasterBatchKey(
+            20u, alphaBlendState, QR_BLEND_FACTOR_DST_COLOR, QR_BLEND_FACTOR_ZERO, whiteColor);
+        const D3RasterBatchKey kMulB = MakeD3RasterBatchKey(
+            21u, alphaBlendState, QR_BLEND_FACTOR_ZERO, QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+            whiteColor);
+        batcher.Submit(kMulA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kMulB, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kMulA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        std::vector<QrMaterial> mulOrder;
+        batcher.Flush([&](const D3RasterBatch &b) { mulOrder.push_back(b.key.material); });
+        Expect(mulOrder.size() == 2u && mulOrder[0] == 20u && mulOrder[1] == 21u,
+               "Overlapping multiplicative darken draws commute and merge");
+
+        batcher.Submit(kMulA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kAddA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        batcher.Submit(kMulA, whiteColor, sameRect, verts.data(), 4u, idx.data(), 6u);
+        std::vector<QrMaterial> mixOrder;
+        batcher.Flush([&](const D3RasterBatch &b) { mixOrder.push_back(b.key.material); });
+        Expect(mixOrder.size() == 3u,
+               "Additive draw acts as barrier for multiplicative draw");
+
+        const QrRasterizedGeometryStateFlags depthWriteAdd =
+            additiveState | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+        Expect(ClassifyD3BlendCommutativity(depthWriteAdd, QR_BLEND_FACTOR_ONE,
+                                            QR_BLEND_FACTOR_ONE) == D3BlendCommute::None,
+               "DEPTH_WRITE flag disables blend commutativity");
+    }
+
+    // 5. Projection behind/near-plane and batch capacity splitting
+    {
+        std::vector<std::array<float, 3>> behindPts = {
+            { -5.0f, 1.0f, 0.0f }, { -5.0f, -1.0f, 0.0f }, { -5.0f, 0.0f, 1.0f }
+        };
+        std::vector<uint32_t> triIdx = { 0u, 1u, 2u };
+        const D3ScreenRect rBehind = ComputeD3ProjectedScreenRect(
+            camOrigin, camForward, camRight, camUp, behindPts, triIdx);
+        Expect(rBehind.isEmpty, "Geometry strictly behind camera projects to empty screen rect");
+
+        std::vector<std::array<float, 3>> straddlePts = {
+            { -1.0f, 1.0f, 0.0f }, { 5.0f, -1.0f, 0.0f }, { 5.0f, 0.0f, 1.0f }
+        };
+        const D3ScreenRect rStraddle = ComputeD3ProjectedScreenRect(
+            camOrigin, camForward, camRight, camUp, straddlePts, triIdx);
+        Expect(!rStraddle.isEmpty && rStraddle.isFullScreen,
+               "Geometry straddling near plane produces conservative full-screen barrier");
+
+        D3RasterBatcher batcher;
+        const D3RasterBatchKey kCap = MakeD3RasterBatchKey(
+            30u, alphaBlendState, QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            whiteColor);
+        std::vector<QrVertex> verts(102u);
+        std::vector<uint32_t> idx(300u);
+        for (uint32_t i = 0u; i < 300u; ++i)
+        {
+            idx[i] = i % 102u;
+        }
+        const D3ScreenRect unitRect{ -0.1f, -0.1f, 0.1f, 0.1f, false, false };
+        for (int n = 0; n < 200; ++n)
+        {
+            batcher.Submit(kCap, whiteColor, unitRect, verts.data(), 102u, idx.data(), 300u);
+        }
+        size_t batchCount = 0u;
+        size_t totalIndices = 0u;
+        bool withinCap = true;
+        batcher.Flush([&](const D3RasterBatch &b) {
+            ++batchCount;
+            totalIndices += b.indices.size();
+            if (b.indices.size() > D3RasterBatcher::kMaxBatchIndices ||
+                b.vertices.size() > D3RasterBatcher::kMaxBatchVertices)
+            {
+                withinCap = false;
+            }
+        });
+        Expect(batchCount == 2u && totalIndices == 60000u && withinCap,
+               "Capacity limit splits 60000 indices into 2 valid batches with zero drops");
+
+        std::vector<uint32_t> hugeIdx(50000u, 0u);
+        batcher.Submit(kCap, whiteColor, unitRect, verts.data(), 102u, hugeIdx.data(), 50000u);
+        size_t hugeCount = 0u;
+        size_t hugeIndices = 0u;
+        batcher.Flush([&](const D3RasterBatch &b) {
+            ++hugeCount;
+            hugeIndices += b.indices.size();
+        });
+        Expect(hugeCount == 1u && hugeIndices == 50000u,
+               "Single oversized draw still flushes intact without truncation");
+    }
+}
+
+void RunFlatBvhRayTests()
+{
+    std::cout << "\n=== Flat Static BVH Ray Tests ===\n";
+
+    EditorScene scene;
+    auto makeVert = [](float x, float y, float z) -> QrVertex {
+        QrVertex v{};
+        v.position[0] = x;
+        v.position[1] = y;
+        v.position[2] = z;
+        v.normal[2] = 1.0f;
+        return v;
+    };
+    auto addQuadSurface = [&](const char *tex, EditorSurfaceKind kind, bool overlayOnly,
+                              std::array<float, 3> p0, std::array<float, 3> p1,
+                              std::array<float, 3> p2, std::array<float, 3> p3) {
+        EditorSurface surf;
+        surf.textureName = tex;
+        surf.kind = kind;
+        surf.isOverlayOnly = overlayOnly;
+        surf.vertices = {
+            makeVert(p0[0], p0[1], p0[2]),
+            makeVert(p1[0], p1[1], p1[2]),
+            makeVert(p2[0], p2[1], p2[2]),
+            makeVert(p3[0], p3[1], p3[2]),
+        };
+        surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+        scene.surfaces.push_back(std::move(surf));
+    };
+
+    // Room box [-200..200] x [-200..200] x [0..160] + slanted ramp + overlay-only proxy + degenerate tri
+    addQuadSurface("textures/test/floor", EditorSurfaceKind::Opaque, false,
+                   { -200, -200, 0 }, { 200, -200, 0 }, { 200, 200, 0 }, { -200, 200, 0 });
+    addQuadSurface("textures/test/ceil", EditorSurfaceKind::Sky, false,
+                   { -200, -200, 160 }, { -200, 200, 160 }, { 200, 200, 160 }, { 200, -200, 160 });
+    addQuadSurface("textures/test/wall_px", EditorSurfaceKind::Opaque, false,
+                   { 200, -200, 0 }, { 200, -200, 160 }, { 200, 200, 160 }, { 200, 200, 0 });
+    addQuadSurface("textures/test/wall_nx", EditorSurfaceKind::Opaque, false,
+                   { -200, -200, 0 }, { -200, 200, 0 }, { -200, 200, 160 }, { -200, -200, 160 });
+    addQuadSurface("textures/test/wall_py", EditorSurfaceKind::Opaque, false,
+                   { -200, 200, 0 }, { 200, 200, 0 }, { 200, 200, 160 }, { -200, 200, 160 });
+    addQuadSurface("textures/test/wall_ny", EditorSurfaceKind::Opaque, false,
+                   { -200, -200, 0 }, { -200, -200, 160 }, { 200, -200, 160 }, { 200, -200, 0 });
+    addQuadSurface("textures/test/ramp", EditorSurfaceKind::Fence, false,
+                   { 40, -60, 0 }, { 120, -60, 80 }, { 120, 60, 80 }, { 40, 60, 0 });
+    addQuadSurface("textures/decals/ignored_overlay", EditorSurfaceKind::Opaque, true,
+                   { 199, -100, 0 }, { 199, -100, 120 }, { 199, 100, 120 }, { 199, 100, 0 });
+    {
+        EditorSurface deg;
+        deg.textureName = "textures/test/degenerate";
+        deg.vertices = { makeVert(0, 0, 50), makeVert(0, 0, 50), makeVert(10, 0, 50) };
+        deg.indices = { 0u, 1u, 2u };
+        scene.surfaces.push_back(std::move(deg));
+    }
+
+    D3SceneRayAccelerator unbuilt;
+    {
+        const float org[3] = { 0, 0, 80 };
+        const float dir[3] = { 1, 0, 0 };
+        D3SceneProbeHit hSlow, hUnbuilt;
+        const bool s = ProbeD3EditorSceneRay(scene, org, dir, 1000.0f, hSlow);
+        const bool f = ProbeD3EditorSceneRayFast(scene, unbuilt, org, dir, 1000.0f, hUnbuilt, true);
+        Expect(s && f && std::fabs(hSlow.distanceUnits - hUnbuilt.distanceUnits) < 1e-4f,
+               "Unbuilt accelerator safely falls back to exact brute-force probe");
+    }
+
+    D3SceneRayAccelerator accel;
+    BuildD3SceneRayAccelerator(scene, accel);
+    Expect(accel.built && !accel.nodes.empty() && accel.triangles.size() == 15u,
+           "BuildD3SceneRayAccelerator populates flat BVH nodes and skips overlayOnly");
+
+    std::vector<std::array<float, 3>> dirs = {
+        { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 },
+    };
+    for (int r = 0; r < QR_AUDIO_PROBE_RAYS; ++r)
+    {
+        std::array<float, 3> d{};
+        qrAudioGetProbeRayDir(r, d.data());
+        dirs.push_back(d);
+    }
+
+    const float origins[3][3] = {
+        { 0.0f, 0.0f, 80.0f },
+        { -100.0f, 50.0f, 40.0f },
+        { 500.0f, 0.0f, 80.0f }, // outside box -> misses
+    };
+    bool allMatch = true;
+    for (const auto &org : origins)
+    {
+        for (const auto &dir : dirs)
+        {
+            for (float maxDist : { 50.0f, 1024.0f })
+            {
+                D3SceneProbeHit hSlow, hFast;
+                const bool s = ProbeD3EditorSceneRay(scene, org, dir.data(), maxDist, hSlow);
+                const bool f = ProbeD3EditorSceneRayFast(scene, accel, org, dir.data(), maxDist,
+                                                         hFast, false);
+                if (s != f ||
+                    (s && (std::fabs(hSlow.distanceUnits - hFast.distanceUnits) >= 1e-3f ||
+                           hSlow.surfaceIndex != hFast.surfaceIndex ||
+                           hSlow.textureName != hFast.textureName ||
+                           hSlow.isSky != hFast.isSky)))
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+        }
+    }
+    Expect(allMatch, "Flat BVH matches brute-force across 420+ axis/spherical/miss/cutoff rays");
+
+    // Empty / overlay-only scene with built accelerator
+    EditorScene emptyScene;
+    D3SceneRayAccelerator emptyAccel;
+    BuildD3SceneRayAccelerator(emptyScene, emptyAccel);
+    D3SceneProbeHit emptyHit;
+    const float org0[3] = { 0, 0, 0 };
+    const float dir0[3] = { 1, 0, 0 };
+    Expect(!ProbeD3EditorSceneRayFast(emptyScene, emptyAccel, org0, dir0, 100.0f, emptyHit, true),
+           "Built BVH on empty scene cleanly reports miss");
+}
+
+void RunCullingHelperTests()
+{
+    std::cout << "\n=== Portal & Radial Distance Culling Helper Tests ===\n";
+
+    // ComputeD3RadialFade: disabled, NaN, plateau, outer cutoff, boundRadius shift.
+    Expect(ComputeD3RadialFade(5000.0f, 0.0f, 0.0f) == 1.0f,
+           "ComputeD3RadialFade returns 1.0 when maxDist <= 0");
+    Expect(ComputeD3RadialFade(std::numeric_limits<float>::quiet_NaN(), 0.0f, 1200.0f) == 1.0f,
+           "ComputeD3RadialFade fails open on NaN distance");
+    Expect(ComputeD3RadialFade(900.0f, 0.0f, 1200.0f) == 1.0f,
+           "ComputeD3RadialFade keeps exact 1.0 inside inner 75% plateau");
+    Expect(ComputeD3RadialFade(1200.0f, 0.0f, 1200.0f) == 0.0f,
+           "ComputeD3RadialFade returns 0.0 at maxDist");
+    Expect(ComputeD3RadialFade(1350.0f, 200.0f, 1200.0f) == 1.0f ? false : true,
+           "ComputeD3RadialFade fades wide panels using distance minus boundRadius");
+    Expect(ComputeD3RadialFade(1100.0f, 200.0f, 1200.0f) == 1.0f,
+           "ComputeD3RadialFade keeps wide panel at 1.0 when effDist <= 0.75 * maxDist");
+    Expect(ComputeD3RadialFade(1400.0f, 200.0f, 1200.0f) == 0.0f,
+           "ComputeD3RadialFade returns 0.0 at maxDist + boundRadius");
+
+    // Monotonicity and quantized step stability across fade band [900, 1200].
+    bool monotonic = true;
+    float prevFade = 1.0f;
+    for (int d = 900; d <= 1200; ++d)
+    {
+        const float f = ComputeD3RadialFade(static_cast<float>(d), 0.0f, 1200.0f);
+        if (f > prevFade + 1e-6f)
+        {
+            monotonic = false;
+        }
+        prevFade = f;
+    }
+    Expect(monotonic, "ComputeD3RadialFade is monotonically non-increasing across fade band");
+
+    // Within a single quantization bin around t=0.5 (d=1050, bin width = 300/16 = 18.75), fade is constant.
+    const float fMidA = ComputeD3RadialFade(1048.0f, 0.0f, 1200.0f);
+    const float fMidB = ComputeD3RadialFade(1052.0f, 0.0f, 1200.0f);
+    Expect(fMidA == fMidB, "ComputeD3RadialFade is quantized constant within a bin");
+
+    // Final nonzero step (t = 1/16) keeps power delta < 0.25 even for a power-20 light.
+    const float fLastStep = ComputeD3RadialFade(1200.0f - (300.0f / 16.0f), 0.0f, 1200.0f);
+    Expect(fLastStep > 0.0f && fLastStep < 0.012f && (20.0f * fLastStep < 0.25f),
+           "ComputeD3RadialFade final nonzero step stays below DirtyLightPolicy cutoff threshold");
+
+    // D3CachedPortalAreas tests.
+    D3CachedPortalAreas emptyAreas;
+    const bool conn[4] = { true, false, true, false };
+    Expect(emptyAreas.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas fails open when empty");
+    D3CachedPortalAreas singleArea;
+    singleArea.AddUnique(1);
+    Expect(singleArea.TouchesConnectedAreas(nullptr, 4),
+           "D3CachedPortalAreas fails open when connectedAreas is null");
+    Expect(singleArea.TouchesConnectedAreas(conn, 0),
+           "D3CachedPortalAreas fails open when numPortalAreas <= 0");
+    Expect(!singleArea.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas culls disconnected area");
+    D3CachedPortalAreas multiArea;
+    multiArea.AddUnique(1);
+    multiArea.AddUnique(1); // duplicate ignored
+    multiArea.AddUnique(2);
+    Expect(multiArea.count == 2u && multiArea.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas deduplicates and passes if any area is connected");
+    D3CachedPortalAreas oobArea;
+    oobArea.AddUnique(99);
+    Expect(!oobArea.TouchesConnectedAreas(conn, 4),
+           "D3CachedPortalAreas safely ignores out-of-bounds area index");
+
+    // ShouldCullD3SmallDetail protects large dynamic movers/doors/monsters.
+    Expect(!ShouldCullD3SmallDetail(10000.0f, 48.0f, 1200.0f, 48.0f),
+           "ShouldCullD3SmallDetail never culls entities with radius >= maxDetailRadius");
+    Expect(ShouldCullD3SmallDetail(1300.0f, 16.0f, 1200.0f, 48.0f),
+           "ShouldCullD3SmallDetail culls small detail beyond maxDist");
+    Expect(!ShouldCullD3SmallDetail(1210.0f, 16.0f, 1200.0f, 48.0f),
+           "ShouldCullD3SmallDetail keeps small detail within maxDist + boundRadius");
+    Expect(!ShouldCullD3SmallDetail(5000.0f, 16.0f, 0.0f, 48.0f),
+           "ShouldCullD3SmallDetail disabled when maxDist <= 0");
+
+    // DTAL natural reach estimation and capping (never inflates dim lights).
+    const float brightColor[3] = { 100.0f, 100.0f, 100.0f };
+    const float brightNatural = EstimateD3TexturedAreaNaturalReachMeters(brightColor, 1600.0f, 2.0f, 40.0f, 40.0f);
+    Expect(std::fabs(brightNatural - 64.0f) < 1e-3f,
+           "EstimateD3TexturedAreaNaturalReachMeters clamps bright panel naturally to 64m");
+    Expect(std::fabs(ComputeD3CappedLightReachMeters(brightNatural, 14.0f) - 14.0f) < 1e-3f,
+           "ComputeD3CappedLightReachMeters caps 64m DTAL reach down to 14m");
+    Expect(std::fabs(ComputeD3CappedLightReachMeters(brightNatural, 0.0f) - 64.0f) < 1e-3f,
+           "ComputeD3CappedLightReachMeters leaves reach untouched when cap <= 0");
+
+    // Dim light: area=1600u^2 (1m^2), radius=20u (0.5m), lum=0.025 -> power=0.025 -> sqrt(25)+0.5 = 5.5m.
+    const float dimColor[3] = { 0.025f, 0.025f, 0.025f };
+    const float dimNatural = EstimateD3TexturedAreaNaturalReachMeters(dimColor, 1600.0f, 1.0f, 20.0f, 40.0f);
+    Expect(std::fabs(dimNatural - 5.5f) < 1e-2f,
+           "EstimateD3TexturedAreaNaturalReachMeters matches SDK formula on dim DTAL panel");
+    Expect(std::fabs(ComputeD3CappedLightReachMeters(dimNatural, 14.0f) - dimNatural) < 1e-3f,
+           "ComputeD3CappedLightReachMeters never inflates dim DTAL panel reach");
+}
+
+void RunCpuMtWorkerAndAudioSchedulerTests()
+{
+    std::cout << "\n=== CPU Multithreaded Worker Pool & Audio Probe Scheduler Tests ===\n";
+
+    // 1. D3ParallelWorkerPool: inline fallback, parallel execution, deterministic worker indices.
+    {
+        D3ParallelWorkerPool pool;
+        Expect(!pool.IsRunning(), "D3ParallelWorkerPool starts stopped");
+        std::vector<int> inlineOut(8, 0);
+        pool.ParallelFor(inlineOut.size(), [&](size_t w, size_t i) {
+            inlineOut[i] = static_cast<int>(w + i + 1);
+        });
+        Expect(inlineOut[0] == 1 && inlineOut[7] == 8,
+               "Unstarted D3ParallelWorkerPool executes ParallelFor inline on worker 0");
+
+        pool.Start(4);
+        Expect(pool.IsRunning() && pool.WorkerCount() == 4u,
+               "D3ParallelWorkerPool starts with 4 workers");
+
+        constexpr size_t kItems = 64u;
+        std::vector<int> parOut(kItems, 0);
+        std::atomic<uint32_t> workerMask{ 0u };
+        std::atomic<bool> workerIndicesValid{ true };
+        pool.ParallelFor(
+            kItems,
+            [&](size_t w, size_t i) {
+                if (w >= 4u)
+                {
+                    workerIndicesValid.store(false, std::memory_order_relaxed);
+                }
+                workerMask.fetch_or(1u << w, std::memory_order_relaxed);
+                parOut[i] = static_cast<int>(i * 3u + 1u);
+            },
+            2u);
+        Expect(workerIndicesValid.load(std::memory_order_acquire),
+               "All worker indices stay within [0, WorkerCount)");
+        bool allExact = true;
+        for (size_t i = 0; i < kItems; ++i)
+        {
+            if (parOut[i] != static_cast<int>(i * 3u + 1u))
+            {
+                allExact = false;
+                break;
+            }
+        }
+        Expect(allExact && workerMask.load() != 0u,
+               "D3ParallelWorkerPool completes all 64 items across workers");
+        pool.Stop();
+        Expect(!pool.IsRunning(), "D3ParallelWorkerPool stops cleanly");
+    }
+
+    // 2. MergeD3BudgetedChunks: deterministic task-order merge + budget clamp + fade scaling.
+    {
+        struct TestLight
+        {
+            uint64_t id = 0;
+            float intensity = 1.0f;
+        };
+        std::vector<std::vector<TestLight>> chunks = {
+            { { 10ull, 2.0f }, { 11ull, 4.0f } },
+            { { 20ull, 10.0f } },
+            { { 30ull, 6.0f }, { 31ull, 8.0f } },
+        };
+        std::vector<float> fades = { 0.5f, 0.0f, 1.0f };
+        int32_t budget = 3;
+        std::vector<TestLight> merged;
+        const uint32_t emitted = MergeD3BudgetedChunks(
+            chunks, fades, budget, merged, [](TestLight &item, float fade) {
+                item.intensity *= fade;
+            });
+        Expect(emitted == 3u && budget == 0 && merged.size() == 3u,
+               "MergeD3BudgetedChunks respects budget and skips zero-fade chunks");
+        Expect(merged[0].id == 10ull && std::fabs(merged[0].intensity - 1.0f) < 1e-5f &&
+                   merged[1].id == 11ull && std::fabs(merged[1].intensity - 2.0f) < 1e-5f &&
+                   merged[2].id == 30ull && std::fabs(merged[2].intensity - 6.0f) < 1e-5f,
+               "MergeD3BudgetedChunks preserves deterministic order and applies fade");
+    }
+
+    // 3. D3LatestJobWorker: coalescing & generation-guarded map-unload invalidation.
+    {
+        D3LatestJobWorker worker;
+        std::atomic<int> completed{ 0 };
+        std::atomic<uint64_t> lastGen{ 0u };
+        worker.Start([&](uint64_t gen) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            lastGen.store(gen, std::memory_order_release);
+            completed.fetch_add(1, std::memory_order_acq_rel);
+        });
+        Expect(worker.IsRunning(), "D3LatestJobWorker starts cleanly");
+        worker.Request();
+        worker.Request();
+        worker.Request();
+        const uint64_t nextGen = worker.InvalidateAndWait();
+        Expect(nextGen > lastGen.load(std::memory_order_acquire),
+               "InvalidateAndWait bumps generation after draining in-flight probe");
+        worker.Stop();
+        Expect(!worker.IsRunning(), "D3LatestJobWorker stops cleanly");
+    }
+}
+
+void RunScreenEffectsPrewarmAndPresetTests()
+{
+    std::cout << "\n=== Native Screen Effects, Material Budget & Quality Preset Tests ===\n";
+
+    // 1. Legacy RC_COPY_RENDER scratch target filtering
+    Expect(ShouldIgnoreQrayCopyRenderTarget(nullptr) &&
+               ShouldIgnoreQrayCopyRenderTarget("") &&
+               ShouldIgnoreQrayCopyRenderTarget("_scratch") &&
+               ShouldIgnoreQrayCopyRenderTarget("_SCRATCH") &&
+               ShouldIgnoreQrayCopyRenderTarget("_scratch2") &&
+               ShouldIgnoreQrayCopyRenderTarget("_currentRender") &&
+               ShouldIgnoreQrayCopyRenderTarget("_currentDepth") &&
+               ShouldIgnoreQrayCopyRenderTarget("_accum"),
+           "ShouldIgnoreQrayCopyRenderTarget skips empty and legacy GL scratch targets");
+    Expect(!ShouldIgnoreQrayCopyRenderTarget("maps/game/mars_city1/textures/objective1.tga") &&
+               !ShouldIgnoreQrayCopyRenderTarget("custom_capture_target"),
+           "ShouldIgnoreQrayCopyRenderTarget preserves explicit named capture targets");
+
+    // 2. Native RT screen effects -> SDK post-effect params
+    {
+        D3QrayScreenPostState zeroFx{};
+        QrPostEffectsGameplayFeedback fb{};
+        QrPostEffectColorTint tint{};
+        QrPostEffectWaves waves{};
+        QrPostEffectChromaticAberration opticalCa{};
+        QrDrawFramePostEffectsParams post{};
+        ApplyD3ScreenEffectsToPostParams(zeroFx, fb, tint, waves, &opticalCa, post);
+        Expect(post.pGameplayFeedback == nullptr && post.pColorTint == nullptr &&
+                   post.pWaves == nullptr && post.pChromaticAberration == nullptr,
+               "Zero D3QrayScreenPostState leaves optional SDK post-effects disabled");
+
+        D3QrayScreenPostState dmgFx{};
+        dmgFx.damageIntensity = 0.8f;
+        dmgFx.chromaticAberration = 0.5f;
+        dmgFx.suitIntensity = 0.2f;
+        ApplyD3ScreenEffectsToPostParams(dmgFx, fb, tint, waves, &opticalCa, post);
+        Expect(post.pGameplayFeedback == &fb &&
+                   std::fabs(fb.damage - 0.8f) < 1e-4f &&
+                   std::fabs(fb.aberration - 0.5f) < 1e-4f &&
+                   std::fabs(fb.suit - 0.2f) < 1e-4f &&
+                   post.pColorTint == nullptr && post.pWaves == nullptr,
+               "Damage screen effect enables SDK gameplayFeedback with radial chromatic aberration");
+
+        D3QrayScreenPostState berserkFx{};
+        berserkFx.chromaticAberration = 0.35f;
+        berserkFx.tintIntensity = 0.9f; // clamped to 0.6f
+        berserkFx.tintColor[0] = 1.0f;
+        berserkFx.tintColor[1] = 0.1f;
+        berserkFx.tintColor[2] = 0.05f;
+        berserkFx.waveIntensity = 0.3f;
+        opticalCa = QrPostEffectChromaticAberration{};
+        ApplyD3ScreenEffectsToPostParams(berserkFx, fb, tint, waves, &opticalCa, post);
+        Expect(post.pGameplayFeedback == nullptr &&
+                   post.pChromaticAberration == &opticalCa &&
+                   opticalCa.isActive == QR_TRUE &&
+                   std::fabs(opticalCa.intensity - 0.35f) < 1e-4f &&
+                   post.pColorTint == &tint && tint.isActive == QR_TRUE &&
+                   std::fabs(tint.intensity - 0.6f) < 1e-4f &&
+                   post.pWaves == &waves && waves.isActive == QR_TRUE,
+               "Berserk/influence screen effect drives optical CA, clamped color tint, and waves");
+    }
+
+    // 3. Per-frame dynamic PBR material budget
+    {
+        D3FrameMaterialBudget budget{};
+        budget.Reset(0.0f);
+        budget.RecordBuild(100.0);
+        Expect(budget.CanBuildAnother(), "Zero material budget allows unlimited builds");
+
+        budget.Reset(3.0f);
+        Expect(budget.CanBuildAnother(), "Positive material budget always allows first build");
+        budget.RecordBuild(5.0);
+        Expect(!budget.CanBuildAnother(), "Material budget stops further builds once elapsed >= budgetMs");
+
+        budget.Reset(3.0f);
+        budget.RecordBuild(1.2);
+        Expect(budget.CanBuildAnother(), "Material budget permits additional build while under budgetMs");
+    }
+
+    // 4. Runtime-only lighting quality presets
+    {
+        D3QualityPreset preset = D3QualityPreset::Custom;
+        Expect(ParseD3QualityPresetName("high", preset) && preset == D3QualityPreset::High &&
+                   ParseD3QualityPresetName("Balanced", preset) && preset == D3QualityPreset::Balanced &&
+                   ParseD3QualityPresetName("PERFORMANCE", preset) && preset == D3QualityPreset::Performance &&
+                   ParseD3QualityPresetName("perf", preset) && preset == D3QualityPreset::Performance &&
+                   ParseD3QualityPresetName("custom", preset) && preset == D3QualityPreset::Custom &&
+                   !ParseD3QualityPresetName("ultra_invalid", preset),
+               "ParseD3QualityPresetName parses valid preset names and rejects unknown values");
+
+        QrayRuntimeBridgeState st{};
+        Expect(ApplyD3LightingQualityPreset(D3QualityPreset::High, st) &&
+                   std::fabs(st.settings.restirCandidates - 16.0f) < 1e-4f &&
+                   st.settings.shadowRays == 2u && st.host.secondBounceOverride == -1,
+               "High preset applies 16 candidates, 2 shadow rays, auto second bounce");
+        Expect(ApplyD3LightingQualityPreset(D3QualityPreset::Balanced, st) &&
+                   std::fabs(st.settings.restirCandidates - 8.0f) < 1e-4f &&
+                   st.settings.shadowRays == 1u && st.host.secondBounceOverride == -1,
+               "Balanced preset applies 8 candidates, 1 shadow ray, auto second bounce");
+        Expect(ApplyD3LightingQualityPreset(D3QualityPreset::Performance, st) &&
+                   std::fabs(st.settings.restirCandidates - 6.0f) < 1e-4f &&
+                   st.settings.shadowRays == 1u && st.host.secondBounceOverride == 0,
+               "Performance preset applies 6 candidates, 1 shadow ray, second bounce off");
+        Expect(!ApplyD3LightingQualityPreset(D3QualityPreset::Custom, st),
+               "Custom preset is a no-op");
+        Expect(IsD3QualityPresetParamName("qray_restir_candidates") &&
+                   IsD3QualityPresetParamName("qray_shadowrays") &&
+                   IsD3QualityPresetParamName("qray_nee_samples") &&
+                   IsD3QualityPresetParamName("qray_restir_adaptive") &&
+                   IsD3QualityPresetParamName("qray_second_bounce") &&
+                   !IsD3QualityPresetParamName("qray_exposure_bias"),
+               "IsD3QualityPresetParamName matches preset-controlled parameters only");
+    }
+}
+
 void WriteSyntheticAutoLightTestMaps(const std::filesystem::path &tmpDir,
                                      std::string &outProcText)
 {
@@ -10075,6 +11099,12 @@ int main(int argc, char **argv)
     RunSingleSlotWorkerTests();
     RunSpatialContractTests();
     RunGpuContextContractTests();
+    RunFrontendPolicyTests();
+    RunRasterBatcherTests();
+    RunFlatBvhRayTests();
+    RunCullingHelperTests();
+    RunCpuMtWorkerAndAudioSchedulerTests();
+    RunScreenEffectsPrewarmAndPresetTests();
     RunQrayPhysicsHostTests();
 
     if (gFailures == 0)

@@ -704,9 +704,66 @@ idPlayerView::RenderPlayerView
 */
 void idPlayerView::RenderPlayerView( idUserInterface *hud ) {
 	const renderView_t *view = player->GetRenderView();
+	const bool isQray = ( idStr::Icmp( cvarSystem->GetCVarString( "r_backend" ), "opengl" ) != 0 );
 
 	if ( g_skipViewEffects.GetBool() ) {
+		if ( isQray ) {
+			qrayScreenEffects_t zeroFx = {};
+			renderSystem->SetQrayScreenEffects( zeroFx );
+		}
 		SingleView( hud, view );
+	} else if ( isQray ) {
+		qrayScreenEffects_t fx = {};
+		fx.tintColor[0] = 1.0f;
+		fx.tintColor[1] = 1.0f;
+		fx.tintColor[2] = 1.0f;
+
+		if ( g_doubleVision.GetBool() && gameLocal.time < dvFinishTime ) {
+			const float dvStrength = idMath::ClampFloat( 0.0f, 1.0f, ( dvFinishTime - gameLocal.time ) / 500.0f );
+			fx.damageIntensity = Max( fx.damageIntensity, dvStrength );
+			fx.chromaticAberration = Max( fx.chromaticAberration, 0.45f * dvStrength + 0.15f );
+		}
+		if ( lastDamageTime > 0.0f ) {
+			const float sinceDmg = MS2SEC( gameLocal.time ) - lastDamageTime;
+			if ( sinceDmg >= 0.0f && sinceDmg < 0.6f ) {
+				const float pulse = 1.0f - ( sinceDmg / 0.6f );
+				fx.damageIntensity = Max( fx.damageIntensity, 0.65f * pulse );
+				fx.chromaticAberration = Max( fx.chromaticAberration, 0.40f * pulse );
+			}
+		}
+		if ( player->PowerUpActive( BERSERK ) ) {
+			const int berserkTime = player->inventory.powerupEndTime[ BERSERK ] - gameLocal.time;
+			if ( berserkTime > 0 ) {
+				const float alpha = ( berserkTime < 10000 ) ? (float)berserkTime / 10000.0f : 1.0f;
+				fx.tintIntensity = Max( fx.tintIntensity, 0.25f * alpha );
+				fx.tintColor[0] = 1.0f;
+				fx.tintColor[1] = 0.12f;
+				fx.tintColor[2] = 0.08f;
+				fx.chromaticAberration = Max( fx.chromaticAberration, 0.35f * alpha );
+				fx.waveIntensity = Max( fx.waveIntensity, 0.25f * alpha );
+			}
+		}
+		if ( player->GetInfluenceMaterial() || player->GetInfluenceEntity() ) {
+			float pct = 1.0f;
+			if ( player->GetInfluenceEntity() ) {
+				const float distance = ( player->GetInfluenceEntity()->GetPhysics()->GetOrigin() - player->GetPhysics()->GetOrigin() ).Length();
+				if ( player->GetInfluenceRadius() != 0.0f && distance < player->GetInfluenceRadius() ) {
+					pct = 1.0f - idMath::ClampFloat( 0.0f, 1.0f, distance / player->GetInfluenceRadius() );
+				}
+			}
+			fx.chromaticAberration = Max( fx.chromaticAberration, 0.45f * pct );
+			fx.waveIntensity = Max( fx.waveIntensity, 0.40f * pct );
+			if ( fx.tintIntensity <= 0.0f ) {
+				fx.tintIntensity = 0.18f * pct;
+				fx.tintColor[0] = 0.9f;
+				fx.tintColor[1] = 0.45f;
+				fx.tintColor[2] = 0.3f;
+			}
+		}
+
+		renderSystem->SetQrayScreenEffects( fx );
+		SingleView( hud, view );
+		ScreenFade();
 	} else {
 		if ( player->GetInfluenceMaterial() || player->GetInfluenceEntity() ) {
 			InfluenceVision( hud, view );

@@ -5,9 +5,11 @@
 #include "framework/FileSystem.h"
 #include "renderer/tr_local.h"
 #include "renderer/RenderWorld_local.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
 #include "renderer/qray/D3QrayParamRegistry.h"
+#include "renderer/qray/QrayAudio.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayConsole.h"
 #include "renderer/qray/QrayDecals.h"
@@ -19,9 +21,12 @@
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorDecorations.h>
+#include <EditorDtalPipeline.h>
 #include <EditorOverlayPipeline.h>
 #include <EditorSceneRuntime.h>
 #include <EditorSession.h>
+#include <EditorSettings.h>
+#include <EditorSpatial.h>
 #include <qray/effects_policy.h>
 #include <qray/qray.h>
 
@@ -47,6 +52,16 @@ idCVar r_qrayEmissionBoost("r_qrayEmissionBoost", "2.5", CVAR_RENDERER | CVAR_AR
                            "QuakeRay emissive map boost");
 idCVar r_qrayTruelight("r_qrayTruelight", "0", CVAR_RENDERER | CVAR_ARCHIVE,
                        "QuakeRay truelight emissive DTAL mode (0=Doom3 lights, 1=truelight)");
+idCVar r_qrayPortalCullStatic("r_qrayPortalCullStatic", "1", CVAR_RENDERER | CVAR_ARCHIVE,
+                              "Portal-area culling for static DTAL, authored lights, and static overlays (0=off, 1=on)");
+idCVar r_qrayDtalCullDist("r_qrayDtalCullDist", "1200", CVAR_RENDERER | CVAR_ARCHIVE,
+                          "360-degree radial cull distance in Doom 3 units for static/dynamic DTAL lights (0=unlimited)");
+idCVar r_qrayDtalMaxReach("r_qrayDtalMaxReach", "14.0", CVAR_RENDERER | CVAR_ARCHIVE,
+                          "Maximum DTAL LightGrid reach cap in meters (0=SDK default 64m)");
+idCVar r_qrayLightCullDist("r_qrayLightCullDist", "1600", CVAR_RENDERER | CVAR_ARCHIVE,
+                           "360-degree radial cull distance in Doom 3 units for Doom 3 and authored lights (0=unlimited)");
+idCVar r_qrayOverlayCullDist("r_qrayOverlayCullDist", "1400", CVAR_RENDERER | CVAR_ARCHIVE,
+                             "360-degree radial cull distance in Doom 3 units for static overlays and authored decals (0=unlimited)");
 idCVar r_qrayMaterialsPath("r_qrayMaterialsPath", "", CVAR_RENDERER,
                            "Optional override path to qray.materials.yaml");
 idCVar r_qrayLightsPath("r_qrayLightsPath", "", CVAR_RENDERER,
@@ -83,6 +98,7 @@ D3SurfaceOverrideIndex g_surfaceOverrideIndex;
 std::unordered_map<std::string, bool> g_authoredDtalCache;
 bool g_authoredDtalCacheTruelightActive = false;
 const idRenderWorldLocal *g_loadedWorld = nullptr;
+const idRenderWorldLocal *g_prewarmedWorld = nullptr;
 std::string g_loadedProcPath;
 QrInstance g_uploadedInstance = nullptr;
 QrCubemap g_skyCubemap = QR_NULL_HANDLE;
@@ -153,6 +169,312 @@ void ClearFogVolumesResources(QrInstance inst)
         qrSetFogVolumes(inst, 0u, nullptr);
     }
     QrayLights_Reset();
+}
+
+uint64_t g_spatialCacheGen = 1ull;
+
+struct StaticSpatialEntry
+{
+    D3CachedPortalAreas areas;
+    float center[3] = { 0.0f, 0.0f, 0.0f };
+    float radiusUnits = 0.0f;
+};
+
+struct StaticSpatialCache
+{
+    const idRenderWorldLocal *world = nullptr;
+    uint64_t gen = 0ull;
+    std::vector<StaticSpatialEntry> entries;
+};
+
+StaticSpatialCache g_staticDtalSpatialCache;
+StaticSpatialCache g_sceneLightSpatialCache;
+StaticSpatialCache g_customLightSpatialCache;
+StaticSpatialCache g_staticOverlaySpatialCache;
+StaticSpatialCache g_authoredDecalSpatialCache;
+
+void InvalidateStaticSpatialCaches()
+{
+    ++g_spatialCacheGen;
+    g_staticDtalSpatialCache.entries.clear();
+    g_sceneLightSpatialCache.entries.clear();
+    g_customLightSpatialCache.entries.clear();
+    g_staticOverlaySpatialCache.entries.clear();
+    g_authoredDecalSpatialCache.entries.clear();
+}
+
+float ComputeDistance3(const float a[3], const float b[3])
+{
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+void PopulateCachedPortalAreasFromBounds(const idRenderWorldLocal *rw, const idBounds &bounds,
+                                         const float *fallbackPos, const float *fallbackNormal,
+                                         D3CachedPortalAreas &out)
+{
+    out.Clear();
+    if (!rw || bounds.IsCleared())
+    {
+        return;
+    }
+    int areaBuf[kD3MaxCachedPortalAreas]{};
+    const int numFound = rw->BoundsInAreas(bounds, areaBuf, static_cast<int>(kD3MaxCachedPortalAreas));
+    for (int i = 0; i < numFound && i < static_cast<int>(kD3MaxCachedPortalAreas); ++i)
+    {
+        out.AddUnique(areaBuf[i]);
+    }
+    if (out.count == 0u && fallbackPos != nullptr)
+    {
+        if (fallbackNormal != nullptr)
+        {
+            const float nLenSq = fallbackNormal[0] * fallbackNormal[0] +
+                                 fallbackNormal[1] * fallbackNormal[1] +
+                                 fallbackNormal[2] * fallbackNormal[2];
+            if (nLenSq > 1e-6f && std::isfinite(nLenSq))
+            {
+                const float invLen = 1.0f / std::sqrt(nLenSq);
+                const float nx = fallbackNormal[0] * invLen;
+                const float ny = fallbackNormal[1] * invLen;
+                const float nz = fallbackNormal[2] * invLen;
+                const int p4 = rw->PointInArea(idVec3(fallbackPos[0] + nx * 4.0f,
+                                                      fallbackPos[1] + ny * 4.0f,
+                                                      fallbackPos[2] + nz * 4.0f));
+                if (p4 >= 0)
+                {
+                    out.AddUnique(p4);
+                    return;
+                }
+                const int p12 = rw->PointInArea(idVec3(fallbackPos[0] + nx * 12.0f,
+                                                       fallbackPos[1] + ny * 12.0f,
+                                                       fallbackPos[2] + nz * 12.0f));
+                if (p12 >= 0)
+                {
+                    out.AddUnique(p12);
+                    return;
+                }
+            }
+        }
+        const int p0 = rw->PointInArea(idVec3(fallbackPos[0], fallbackPos[1], fallbackPos[2]));
+        if (p0 >= 0)
+        {
+            out.AddUnique(p0);
+        }
+    }
+}
+
+void ComputeAreaLightCenterAndRadiusUnits(const QrTexturedAreaLightUploadInfo &info,
+                                          float outCenter[3], float &outRadiusUnits,
+                                          idBounds *outBounds)
+{
+    const int numVerts = std::clamp(info.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+    if (outBounds)
+    {
+        outBounds->Clear();
+    }
+    if (numVerts <= 0)
+    {
+        outCenter[0] = info.C.data[0];
+        outCenter[1] = info.C.data[1];
+        outCenter[2] = info.C.data[2];
+        constexpr float kPi = 3.14159265358979323846f;
+        outRadiusUnits = std::sqrt(std::max(SafePositiveD3Float(info.area) / kPi, 0.0f));
+        if (outBounds)
+        {
+            outBounds->AddPoint(idVec3(outCenter[0], outCenter[1], outCenter[2]));
+        }
+        return;
+    }
+
+    float uvCenter[2] = { 0.0f, 0.0f };
+    for (int i = 0; i < numVerts; ++i)
+    {
+        uvCenter[0] += info.uvVerts[i].data[0];
+        uvCenter[1] += info.uvVerts[i].data[1];
+    }
+    uvCenter[0] /= static_cast<float>(numVerts);
+    uvCenter[1] /= static_cast<float>(numVerts);
+    for (int a = 0; a < 3; ++a)
+    {
+        outCenter[a] = info.C.data[a] + info.A.data[a] * uvCenter[0] + info.B.data[a] * uvCenter[1];
+    }
+
+    float maxDistSq = 0.0f;
+    for (int i = 0; i < numVerts; ++i)
+    {
+        const float u = info.uvVerts[i].data[0];
+        const float v = info.uvVerts[i].data[1];
+        const float px = info.C.data[0] + info.A.data[0] * u + info.B.data[0] * v;
+        const float py = info.C.data[1] + info.A.data[1] * u + info.B.data[1] * v;
+        const float pz = info.C.data[2] + info.A.data[2] * u + info.B.data[2] * v;
+        if (outBounds)
+        {
+            outBounds->AddPoint(idVec3(px, py, pz));
+        }
+        const float dx = px - outCenter[0];
+        const float dy = py - outCenter[1];
+        const float dz = pz - outCenter[2];
+        maxDistSq = std::max(maxDistSq, dx * dx + dy * dy + dz * dz);
+    }
+    outRadiusUnits = std::sqrt(maxDistSq);
+}
+
+void EnsureStaticDtalSpatialCache(const idRenderWorldLocal *rw)
+{
+    const auto &lights = g_runtime.emissiveLights;
+    if (g_staticDtalSpatialCache.world == rw && g_staticDtalSpatialCache.gen == g_spatialCacheGen &&
+        g_staticDtalSpatialCache.entries.size() == lights.size())
+    {
+        return;
+    }
+    g_staticDtalSpatialCache.world = rw;
+    g_staticDtalSpatialCache.gen = g_spatialCacheGen;
+    g_staticDtalSpatialCache.entries.assign(lights.size(), StaticSpatialEntry{});
+    for (size_t i = 0; i < lights.size(); ++i)
+    {
+        const EditorEmissiveLight &entry = lights[i];
+        StaticSpatialEntry &sp = g_staticDtalSpatialCache.entries[i];
+        idBounds bounds;
+        ComputeAreaLightCenterAndRadiusUnits(entry.info, sp.center, sp.radiusUnits, &bounds);
+        if (entry.info.numVerts <= 0)
+        {
+            sp.center[0] = entry.center[0];
+            sp.center[1] = entry.center[1];
+            sp.center[2] = entry.center[2];
+            bounds.Clear();
+            bounds.AddPoint(idVec3(sp.center[0], sp.center[1], sp.center[2]));
+        }
+        const idVec3 nOffset(entry.info.normal.data[0] * 4.0f,
+                             entry.info.normal.data[1] * 4.0f,
+                             entry.info.normal.data[2] * 4.0f);
+        bounds.AddPoint(idVec3(sp.center[0], sp.center[1], sp.center[2]) + nOffset);
+        bounds.ExpandSelf(4.0f);
+        PopulateCachedPortalAreasFromBounds(rw, bounds, sp.center, entry.info.normal.data, sp.areas);
+    }
+}
+
+void EnsureEditorLightSpatialCache(const idRenderWorldLocal *rw,
+                                   const std::vector<EditorLight> &lights,
+                                   StaticSpatialCache &cache)
+{
+    if (cache.world == rw && cache.gen == g_spatialCacheGen &&
+        cache.entries.size() == lights.size())
+    {
+        return;
+    }
+    cache.world = rw;
+    cache.gen = g_spatialCacheGen;
+    cache.entries.assign(lights.size(), StaticSpatialEntry{});
+    for (size_t i = 0; i < lights.size(); ++i)
+    {
+        const EditorLight &l = lights[i];
+        StaticSpatialEntry &sp = cache.entries[i];
+        sp.center[0] = l.position[0] + (l.hasOffset ? l.offset[0] : 0.0f);
+        sp.center[1] = l.position[1] + (l.hasOffset ? l.offset[1] : 0.0f);
+        sp.center[2] = l.position[2] + (l.hasOffset ? l.offset[2] : 0.0f);
+        sp.radiusUnits = std::max(0.0f, l.radius);
+        idBounds bounds(idVec3(sp.center[0] - 8.0f, sp.center[1] - 8.0f, sp.center[2] - 8.0f),
+                        idVec3(sp.center[0] + 8.0f, sp.center[1] + 8.0f, sp.center[2] + 8.0f));
+        PopulateCachedPortalAreasFromBounds(rw, bounds, sp.center, nullptr, sp.areas);
+    }
+}
+
+void EnsureStaticOverlaySpatialCache(const idRenderWorldLocal *rw)
+{
+    const auto &overlays = g_runtime.scene.overlaySurfaces;
+    if (g_staticOverlaySpatialCache.world == rw &&
+        g_staticOverlaySpatialCache.gen == g_spatialCacheGen &&
+        g_staticOverlaySpatialCache.entries.size() == overlays.size())
+    {
+        return;
+    }
+    g_staticOverlaySpatialCache.world = rw;
+    g_staticOverlaySpatialCache.gen = g_spatialCacheGen;
+    g_staticOverlaySpatialCache.entries.assign(overlays.size(), StaticSpatialEntry{});
+    for (size_t i = 0; i < overlays.size(); ++i)
+    {
+        const EditorOverlaySurface &surf = overlays[i];
+        StaticSpatialEntry &sp = g_staticOverlaySpatialCache.entries[i];
+        idBounds bounds;
+        bounds.Clear();
+        if (surf.hasBounds)
+        {
+            bounds.AddPoint(idVec3(surf.boundsMin[0], surf.boundsMin[1], surf.boundsMin[2]));
+            bounds.AddPoint(idVec3(surf.boundsMax[0], surf.boundsMax[1], surf.boundsMax[2]));
+        }
+        else
+        {
+            for (const QrVertex &v : surf.vertices)
+            {
+                bounds.AddPoint(idVec3(v.position[0], v.position[1], v.position[2]));
+            }
+        }
+        if (bounds.IsCleared())
+        {
+            continue;
+        }
+        const idVec3 c = bounds.GetCenter();
+        sp.center[0] = c.x;
+        sp.center[1] = c.y;
+        sp.center[2] = c.z;
+        sp.radiusUnits = bounds.GetRadius();
+        bounds.ExpandSelf(4.0f);
+        PopulateCachedPortalAreasFromBounds(rw, bounds, sp.center, nullptr, sp.areas);
+    }
+}
+
+void EnsureAuthoredDecalSpatialCache(const idRenderWorldLocal *rw)
+{
+    const auto &meshes = g_runtime.authoredDecalMeshes;
+    if (g_authoredDecalSpatialCache.world == rw &&
+        g_authoredDecalSpatialCache.gen == g_spatialCacheGen &&
+        g_authoredDecalSpatialCache.entries.size() == meshes.size())
+    {
+        return;
+    }
+    g_authoredDecalSpatialCache.world = rw;
+    g_authoredDecalSpatialCache.gen = g_spatialCacheGen;
+    g_authoredDecalSpatialCache.entries.assign(meshes.size(), StaticSpatialEntry{});
+    for (size_t i = 0; i < meshes.size(); ++i)
+    {
+        const EditorAuthoredDecalMesh &mesh = meshes[i];
+        if (!mesh.valid)
+        {
+            continue;
+        }
+        StaticSpatialEntry &sp = g_authoredDecalSpatialCache.entries[i];
+        idBounds bounds(idVec3(mesh.boundsMin[0], mesh.boundsMin[1], mesh.boundsMin[2]),
+                        idVec3(mesh.boundsMax[0], mesh.boundsMax[1], mesh.boundsMax[2]));
+        const idVec3 c = bounds.GetCenter();
+        sp.center[0] = c.x;
+        sp.center[1] = c.y;
+        sp.center[2] = c.z;
+        sp.radiusUnits = bounds.GetRadius();
+        bounds.ExpandSelf(4.0f);
+        PopulateCachedPortalAreasFromBounds(rw, bounds, sp.center, nullptr, sp.areas);
+    }
+}
+
+bool ShouldKeepStaticPortalEntry(const viewDef_t *vd, const StaticSpatialEntry &sp, bool portalCull)
+{
+    if (!portalCull || !vd || !vd->connectedAreas || !vd->renderWorld || vd->areaNum < 0)
+    {
+        return true;
+    }
+    return sp.areas.TouchesConnectedAreas(vd->connectedAreas, vd->renderWorld->numPortalAreas);
+}
+
+void AppendDtalReachOverride(const EditorEmissiveLight &entry, float radiusUnits, float maxReachM,
+                             std::vector<uint64_t> &outReachIds,
+                             std::vector<float> &outReachMeters)
+{
+    const float naturalM = EstimateD3TexturedAreaNaturalReachMeters(
+        entry.info.color.data, entry.info.area, entry.info.meanEmiss, radiusUnits,
+        kEditorUnitsPerMeter);
+    outReachIds.push_back(entry.info.uniqueID);
+    outReachMeters.push_back(ComputeD3CappedLightReachMeters(naturalM, maxReachM));
 }
 
 QrTonemapMode ResolveTonemapMode()
@@ -809,6 +1131,7 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
     {
         return;
     }
+    QrayAudio_OnMapUnload();
 
     const std::string normPath = NormalizeEditorAssetPath(procFilename);
     QrInstance activeInst = QrayBackend_GetInstance();
@@ -842,10 +1165,12 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
     ClearFogVolumesResources(activeInst);
     g_uploadedInstance = nullptr;
     g_hasStaticScene = false;
+    g_prewarmedWorld = nullptr;
     g_activeMaterialsDoc = EditorMaterialsDocument{};
     g_surfaceOverrideIndex.clear();
     g_authoredDtalCache.clear();
     g_authoredDtalCacheTruelightActive = false;
+    InvalidateStaticSpatialCaches();
     g_loadedWorld = world;
     g_loadedProcPath = normPath;
 
@@ -868,6 +1193,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     {
         return;
     }
+    QrayAudio_OnMapUnload();
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
@@ -900,6 +1226,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     g_surfaceOverrideIndex.clear();
     g_authoredDtalCache.clear();
     g_authoredDtalCacheTruelightActive = false;
+    InvalidateStaticSpatialCaches();
     g_activeMaterialsDoc = EditorMaterialsDocument{};
     g_hasStaticScene = false;
     g_hasAuthoredSky = false;
@@ -912,6 +1239,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     g_remappedSurfaceOverrides = 0;
     g_uploadedInstance = nullptr;
     g_loadedWorld = nullptr;
+    g_prewarmedWorld = nullptr;
     g_loadedProcPath.clear();
 }
 
@@ -962,6 +1290,19 @@ const char *QrayScene_GetTonemapName(void)
     }
 }
 
+void QrayScene_OnEndLevelLoad(const idRenderWorldLocal *world)
+{
+    const idRenderWorldLocal *target = world ? world : g_loadedWorld;
+    QrayScene_EnsureGpuUploaded();
+    if (!target || !QrayBackend_GetInstance())
+    {
+        return;
+    }
+    QrayDynamics_PrewarmWorld(target);
+    QrayBackend_PrewarmCommonUiMaterials();
+    g_prewarmedWorld = target;
+}
+
 void QrayScene_EnsureGpuUploaded(void)
 {
     if (!g_hasStaticScene)
@@ -996,6 +1337,7 @@ void QrayScene_DestroyGpuResources(void)
     DestroySkyCubemapResources(inst);
     ClearFogVolumesResources(inst);
     g_uploadedInstance = nullptr;
+    g_prewarmedWorld = nullptr;
 }
 
 void QrayScene_SyncSettings(void)
@@ -1175,6 +1517,7 @@ void QrayScene_RebuildDtalAndLights(bool rebuildStaticGeometry)
     }
     g_runtime.BuildEmissiveLights(inst, g_assets, fallbackMat, QraySceneLog);
     g_runtime.ReapplyGeneratedLights();
+    InvalidateStaticSpatialCaches();
 }
 
 void QrayScene_ReloadConfigAndSkyFromDisk(void)
@@ -1240,6 +1583,325 @@ void QrayScene_ReloadConfigAndSkyFromDisk(void)
         g_runtime.hasSavedLocalVolumes = !g_runtime.localLightVolumes.empty();
     }
     QrayScene_RebuildDtalAndLights(true);
+    InvalidateStaticSpatialCaches();
+}
+
+void QrayScene_UploadWorldOverlays(QrInstance inst, const struct viewDef_s *vd,
+                                   const EditorCameraBasis &cam, float timeSeconds,
+                                   D3CullingStats *stats)
+{
+    if (!inst)
+    {
+        return;
+    }
+    if (g_runtime.scene.overlaySurfaces.empty() && g_runtime.overlayState.authoredDecals.empty())
+    {
+        g_runtime.UploadWorldOverlays(inst, g_assets, cam, timeSeconds);
+        return;
+    }
+
+    if (g_runtime.authoredDecalMeshes.size() != g_runtime.overlayState.authoredDecals.size())
+    {
+        g_runtime.RebuildAuthoredDecalCache();
+        InvalidateStaticSpatialCaches();
+    }
+
+    const idRenderWorldLocal *rw = vd ? vd->renderWorld : nullptr;
+    const bool portalCull = r_qrayPortalCullStatic.GetBool();
+    const float maxOverlayDist = std::max(0.0f, r_qrayOverlayCullDist.GetFloat());
+    const bool doCull = (rw != nullptr) && (portalCull || maxOverlayDist > 0.0f);
+
+    struct SwappedIndices
+    {
+        size_t idx = 0u;
+        std::vector<uint32_t> saved;
+    };
+    struct SavedDecalValid
+    {
+        size_t idx = 0u;
+        bool prevValid = false;
+    };
+    struct OverlayRestoreGuard
+    {
+        std::vector<SwappedIndices> &swapped;
+        std::vector<SavedDecalValid> &decalSaved;
+        ~OverlayRestoreGuard()
+        {
+            for (SwappedIndices &item : swapped)
+            {
+                g_runtime.scene.overlaySurfaces[item.idx].indices.swap(item.saved);
+            }
+            swapped.clear();
+            for (SavedDecalValid &item : decalSaved)
+            {
+                g_runtime.authoredDecalMeshes[item.idx].valid = item.prevValid;
+            }
+            decalSaved.clear();
+        }
+    };
+
+    static std::vector<SwappedIndices> s_swappedIndices;
+    static std::vector<SavedDecalValid> s_savedDecalValid;
+    s_swappedIndices.clear();
+    s_savedDecalValid.clear();
+    OverlayRestoreGuard restoreGuard{ s_swappedIndices, s_savedDecalValid };
+
+    if (doCull)
+    {
+        if (!g_runtime.scene.overlaySurfaces.empty())
+        {
+            EnsureStaticOverlaySpatialCache(rw);
+            for (size_t i = 0; i < g_runtime.scene.overlaySurfaces.size(); ++i)
+            {
+                EditorOverlaySurface &surf = g_runtime.scene.overlaySurfaces[i];
+                if (surf.indices.empty())
+                {
+                    continue;
+                }
+                if (stats)
+                {
+                    ++stats->totalStaticOverlays;
+                }
+                const StaticSpatialEntry &sp = g_staticOverlaySpatialCache.entries[i];
+                const float dist = ComputeDistance3(cam.origin, sp.center);
+                if (!ShouldKeepStaticPortalEntry(vd, sp, portalCull) ||
+                    ShouldCullD3Distance(dist, sp.radiusUnits, maxOverlayDist))
+                {
+                    SwappedIndices sw;
+                    sw.idx = i;
+                    sw.saved.swap(surf.indices);
+                    s_swappedIndices.push_back(std::move(sw));
+                    continue;
+                }
+                if (stats)
+                {
+                    ++stats->keptStaticOverlays;
+                }
+            }
+        }
+
+        if (!g_runtime.authoredDecalMeshes.empty())
+        {
+            EnsureAuthoredDecalSpatialCache(rw);
+            for (size_t i = 0; i < g_runtime.authoredDecalMeshes.size(); ++i)
+            {
+                EditorAuthoredDecalMesh &mesh = g_runtime.authoredDecalMeshes[i];
+                if (!mesh.valid)
+                {
+                    continue;
+                }
+                if (stats)
+                {
+                    ++stats->totalStaticOverlays;
+                }
+                const StaticSpatialEntry &sp = g_authoredDecalSpatialCache.entries[i];
+                const float dist = ComputeDistance3(cam.origin, sp.center);
+                if (!ShouldKeepStaticPortalEntry(vd, sp, portalCull) ||
+                    ShouldCullD3Distance(dist, sp.radiusUnits, maxOverlayDist))
+                {
+                    s_savedDecalValid.push_back({ i, mesh.valid });
+                    mesh.valid = false;
+                    continue;
+                }
+                if (stats)
+                {
+                    ++stats->keptStaticOverlays;
+                }
+            }
+        }
+    }
+    else if (stats)
+    {
+        for (const EditorOverlaySurface &surf : g_runtime.scene.overlaySurfaces)
+        {
+            if (!surf.indices.empty())
+            {
+                ++stats->totalStaticOverlays;
+                ++stats->keptStaticOverlays;
+            }
+        }
+        for (const EditorAuthoredDecalMesh &mesh : g_runtime.authoredDecalMeshes)
+        {
+            if (mesh.valid)
+            {
+                ++stats->totalStaticOverlays;
+                ++stats->keptStaticOverlays;
+            }
+        }
+    }
+
+    g_runtime.UploadWorldOverlays(inst, g_assets, cam, timeSeconds);
+}
+
+void QrayScene_UploadAuthoredLights(QrInstance inst, const struct viewDef_s *vd,
+                                    double timeSeconds, bool animateLightStyles,
+                                    std::vector<uint64_t> &,
+                                    std::vector<float> &,
+                                    D3CullingStats *stats)
+{
+    if (!inst)
+    {
+        return;
+    }
+
+    const idRenderWorldLocal *rw = vd ? vd->renderWorld : nullptr;
+    const bool portalCull = r_qrayPortalCullStatic.GetBool();
+    const float maxLightDist = std::max(0.0f, r_qrayLightCullDist.GetFloat());
+    const float camOrg[3] = {
+        vd ? vd->renderView.vieworg.x : 0.0f,
+        vd ? vd->renderView.vieworg.y : 0.0f,
+        vd ? vd->renderView.vieworg.z : 0.0f,
+    };
+    const float globalScale = ComputeEditorGlobalLightScale(g_runtime.settings);
+
+    auto uploadGroup = [&](const std::vector<EditorLight> &lights, StaticSpatialCache &cache,
+                           bool isCustom) {
+        if (lights.empty())
+        {
+            return;
+        }
+        if (rw)
+        {
+            EnsureEditorLightSpatialCache(rw, lights, cache);
+        }
+        for (size_t i = 0; i < lights.size(); ++i)
+        {
+            const EditorLight &light = lights[i];
+            if (!light.enabled)
+            {
+                continue;
+            }
+            if (stats)
+            {
+                ++stats->totalAuthoredLights;
+            }
+            float fade = 1.0f;
+            if (rw && i < cache.entries.size())
+            {
+                const StaticSpatialEntry &sp = cache.entries[i];
+                if (!ShouldKeepStaticPortalEntry(vd, sp, portalCull))
+                {
+                    continue;
+                }
+                const float dist = ComputeDistance3(camOrg, sp.center);
+                fade = ComputeD3RadialFade(dist, sp.radiusUnits, maxLightDist);
+                if (fade <= 0.0f)
+                {
+                    continue;
+                }
+            }
+            const float style = (animateLightStyles && light.hasStyle && light.style > 0)
+                                    ? EvaluateEditorLightStyle(light.style, timeSeconds)
+                                    : 1.0f;
+            const uint64_t uid = isCustom ? EditorCustomLightUniqueID(i) : EditorLightUniqueID(i);
+            const QrResult res = EditorSceneRuntime::UploadSingleLight(
+                inst, light, uid, style * globalScale * fade);
+            if (res == QR_SUCCESS && stats)
+            {
+                ++stats->keptAuthoredLights;
+            }
+        }
+    };
+
+    uploadGroup(g_runtime.scene.lights, g_sceneLightSpatialCache, false);
+    uploadGroup(g_runtime.customLights, g_customLightSpatialCache, true);
+}
+
+void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
+                                    float timeSeconds,
+                                    const std::vector<EditorEmissiveLight> *dynLights,
+                                    std::vector<uint64_t> &outReachIds,
+                                    std::vector<float> &outReachMeters,
+                                    D3CullingStats *stats)
+{
+    if (!inst)
+    {
+        return;
+    }
+
+    const idRenderWorldLocal *rw = vd ? vd->renderWorld : nullptr;
+    const bool portalCull = r_qrayPortalCullStatic.GetBool();
+    const float maxDtalDist = std::max(0.0f, r_qrayDtalCullDist.GetFloat());
+    const float maxReachM = std::max(0.0f, r_qrayDtalMaxReach.GetFloat());
+    const float camOrg[3] = {
+        vd ? vd->renderView.vieworg.x : 0.0f,
+        vd ? vd->renderView.vieworg.y : 0.0f,
+        vd ? vd->renderView.vieworg.z : 0.0f,
+    };
+
+    static std::vector<EditorEmissiveLight> s_filteredStatic;
+    s_filteredStatic.clear();
+    const auto &staticLights = g_runtime.emissiveLights;
+    if (!staticLights.empty())
+    {
+        if (rw)
+        {
+            EnsureStaticDtalSpatialCache(rw);
+        }
+        s_filteredStatic.reserve(staticLights.size());
+        for (size_t i = 0; i < staticLights.size(); ++i)
+        {
+            if (stats)
+            {
+                ++stats->totalStaticDtal;
+            }
+            float fade = 1.0f;
+            float radiusUnits = 0.0f;
+            if (rw && i < g_staticDtalSpatialCache.entries.size())
+            {
+                const StaticSpatialEntry &sp = g_staticDtalSpatialCache.entries[i];
+                radiusUnits = sp.radiusUnits;
+                if (!ShouldKeepStaticPortalEntry(vd, sp, portalCull))
+                {
+                    continue;
+                }
+                const float dist = ComputeDistance3(camOrg, sp.center);
+                fade = ComputeD3RadialFade(dist, sp.radiusUnits, maxDtalDist);
+                if (fade <= 0.0f)
+                {
+                    continue;
+                }
+            }
+            EditorEmissiveLight copy = staticLights[i];
+            if (fade < 1.0f)
+            {
+                copy.info.color.data[0] *= fade;
+                copy.info.color.data[1] *= fade;
+                copy.info.color.data[2] *= fade;
+            }
+            if (maxReachM > 0.0f)
+            {
+                if (radiusUnits <= 0.0f)
+                {
+                    float dummyCenter[3]{};
+                    ComputeAreaLightCenterAndRadiusUnits(copy.info, dummyCenter, radiusUnits, nullptr);
+                }
+                AppendDtalReachOverride(copy, radiusUnits, maxReachM, outReachIds, outReachMeters);
+            }
+            s_filteredStatic.push_back(std::move(copy));
+            if (stats)
+            {
+                ++stats->keptStaticDtal;
+            }
+        }
+    }
+
+    if (maxReachM > 0.0f && dynLights != nullptr)
+    {
+        for (const EditorEmissiveLight &dyn : *dynLights)
+        {
+            float dummyCenter[3]{};
+            float radiusUnits = 0.0f;
+            ComputeAreaLightCenterAndRadiusUnits(dyn.info, dummyCenter, radiusUnits, nullptr);
+            AppendDtalReachOverride(dyn, radiusUnits, maxReachM, outReachIds, outReachMeters);
+        }
+    }
+
+    if (!s_filteredStatic.empty() || (dynLights != nullptr && !dynLights->empty()))
+    {
+        UploadEditorEmissiveLights(inst, g_runtime.scene, g_runtime.materials,
+                                   s_filteredStatic, timeSeconds, dynLights);
+    }
 }
 
 bool QrayScene_CreateSkyCubemap(QrInstance inst)

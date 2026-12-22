@@ -175,6 +175,15 @@ const int SCREEN_HEIGHT			= 480;
 class idRenderWorld;
 
 
+struct qrayScreenEffects_t {
+	float damageIntensity;      // [0..1] drives SDK gameplayFeedback.damage + radial chromatic aberration
+	float chromaticAberration;  // [0..1] drives SDK gameplayFeedback.aberration (0.3 = canonical 1x)
+	float tintIntensity;        // [0..1] drives SDK pColorTint (berserk / influence / helltime)
+	float tintColor[3];         // linear RGB tint color
+	float suitIntensity;        // [0..1] drives SDK gameplayFeedback.suit (d3xp envirosuit)
+	float waveIntensity;        // [0..1] optional subtle wave distortion (influence / berserk / helltime)
+};
+
 class idRenderSystem {
 public:
 
@@ -278,6 +287,11 @@ public:
 	// texture filter / mipmapping / repeat won't be modified by the upload
 	// returns false if the image wasn't found
 	virtual bool			UploadImage( const char *imageName, const byte *data, int width, int height ) = 0;
+
+	// Passes per-frame gameplay screen feedback (damage vignette, chromatic aberration, tint,
+	// envirosuit, wave distortion) directly to the QuakeRay GPU post-effect pipeline without
+	// legacy framebuffer readbacks (no-op on OpenGL).
+	virtual void			SetQrayScreenEffects( const qrayScreenEffects_t &effects ) = 0;
 };
 
 extern idRenderSystem *			renderSystem;

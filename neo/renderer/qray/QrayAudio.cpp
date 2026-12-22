@@ -3,6 +3,7 @@
 #include "framework/Common.h"
 #include "framework/CVarSystem.h"
 #include "renderer/qray/D3Proc.h"
+#include "renderer/qray/D3WorkerPool.h"
 #include "renderer/qray/QrayAudio.h"
 #include "renderer/qray/QrayScene.h"
 
@@ -46,8 +47,85 @@ bool g_hasLastProbe = false;
 float g_lastProbePos[3] = {};
 float g_lastProbeTime = -1000.0f;
 
-// Cached AABB acceleration over static EditorScene::surfaces (guarded by g_traceMutex).
+std::mutex g_probeRequestMutex;
+float g_pendingProbeOrigin[3] = {};
+D3LatestJobWorker g_audioProbeWorker;
+
+// Cached BVH acceleration over static EditorScene::surfaces (guarded by g_traceMutex
+// because both RunRoomProbeJob on the probe worker and QrayAudio_QueryWallOcclusion use it).
 D3SceneRayAccelerator g_audioAccel;
+
+void RunRoomProbeJob(uint64_t generation)
+{
+    if (!s_qrayAudio.GetBool() || s_qrayAcousticsMode.GetInteger() <= 0 ||
+        !QrayScene_HasLoadedWorld())
+    {
+        return;
+    }
+
+    const EditorSceneRuntime &rt = QrayScene_GetRuntime();
+    if (rt.scene.surfaces.empty())
+    {
+        return;
+    }
+
+    float originQu[3]{};
+    {
+        std::lock_guard<std::mutex> lock(g_probeRequestMutex);
+        std::memcpy(originQu, g_pendingProbeOrigin, sizeof(originQu));
+    }
+
+    float distsM[QR_AUDIO_PROBE_RAYS]{};
+    int   isSky[QR_AUDIO_PROBE_RAYS]{};
+    constexpr float kProbeMaxDistQu = 26.0f * kEditorUnitsPerMeter; // 1040 Quake units (>24m clamp)
+
+    {
+        std::lock_guard<std::mutex> traceLock(g_traceMutex);
+        if (g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
+            g_audioAccel.surfaceCount != rt.scene.surfaces.size())
+        {
+            BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
+        }
+
+        for (int i = 0; i < QR_AUDIO_PROBE_RAYS; ++i)
+        {
+            float dir[3]{};
+            qrAudioGetProbeRayDir(i, dir);
+            D3SceneProbeHit hit;
+            if (ProbeD3EditorSceneRayFast(rt.scene, g_audioAccel, originQu, dir,
+                                          kProbeMaxDistQu, hit, true))
+            {
+                distsM[i] = hit.distanceUnits / kEditorUnitsPerMeter;
+                isSky[i] = (hit.isSky || qrAudioGetProbeSkyWeight(i) > 0.0f) ? 1 : 0;
+            }
+            else
+            {
+                distsM[i] = 24.0f;
+                isSky[i] = (qrAudioGetProbeSkyWeight(i) > 0.0f) ? 1 : 0;
+            }
+        }
+    }
+
+    const int mediaType = QrayScene_QueryCameraMediaType(originQu);
+    QrAudioRoomProbe probe{};
+    qrAudioCombineRoomHits(distsM, isSky, QR_AUDIO_PROBE_RAYS, &probe);
+    probe.underwater = (mediaType != static_cast<int>(QR_MEDIA_TYPE_VACUUM)) ? 1 : 0;
+
+    if (generation != g_audioProbeWorker.CurrentGeneration())
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_probeMutex);
+    g_latestProbe = probe;
+}
+
+void EnsureAudioProbeWorkerStarted()
+{
+    if (!g_audioProbeWorker.IsRunning())
+    {
+        g_audioProbeWorker.Start([](uint64_t gen) { RunRoomProbeJob(gen); });
+    }
+}
 
 void Cmd_QrayAudioStatus_f(const idCmdArgs &)
 {
@@ -212,11 +290,13 @@ void QrayAudio_InitContext(ALCdevice *device, int maxSources)
 
 void QrayAudio_Shutdown(void)
 {
+    g_audioProbeWorker.Stop();
     {
         std::lock_guard<std::mutex> lock(g_probeMutex);
         g_latestProbe = QrAudioRoomProbe{};
         g_hasLastProbe = false;
     }
+    g_audioAccel = D3SceneRayAccelerator{};
     if (g_efx.available)
     {
         qrAudioEfxShutdown(&g_efx);
@@ -228,12 +308,13 @@ void QrayAudio_Shutdown(void)
 
 void QrayAudio_OnMapUnload(void)
 {
+    g_audioProbeWorker.InvalidateAndWait();
     {
         std::lock_guard<std::mutex> lock(g_probeMutex);
         g_latestProbe = QrAudioRoomProbe{};
-        g_hasLastProbe = false;
-        g_lastProbeTime = -1000.0f;
     }
+    g_hasLastProbe = false;
+    g_lastProbeTime = -1000.0f;
     {
         std::lock_guard<std::mutex> traceLock(g_traceMutex);
         g_audioAccel = D3SceneRayAccelerator{};
@@ -273,9 +354,11 @@ void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float 
     if (!listenerOriginQu || !s_qrayAudio.GetBool() ||
         s_qrayAcousticsMode.GetInteger() <= 0 || !QrayScene_HasLoadedWorld())
     {
+        g_audioProbeWorker.InvalidateAndWait();
         std::lock_guard<std::mutex> lock(g_probeMutex);
         g_latestProbe.valid = 0;
         g_latestProbe.underwater = 0;
+        g_hasLastProbe = false;
         return;
     }
 
@@ -290,8 +373,10 @@ void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float 
     const EditorSceneRuntime &rt = QrayScene_GetRuntime();
     if (rt.scene.surfaces.empty())
     {
+        g_audioProbeWorker.InvalidateAndWait();
         std::lock_guard<std::mutex> lock(g_probeMutex);
         g_latestProbe.valid = 0;
+        g_hasLastProbe = false;
         return;
     }
 
@@ -305,47 +390,16 @@ void QrayAudio_UpdateRoomProbeMainThread(const float listenerOriginQu[3], float 
         return;
     }
 
-    float distsM[QR_AUDIO_PROBE_RAYS]{};
-    int   isSky[QR_AUDIO_PROBE_RAYS]{};
-    constexpr float kProbeMaxDistQu = 26.0f * kEditorUnitsPerMeter; // 1040 Quake units (>24m clamp)
-
-    {
-        std::lock_guard<std::mutex> traceLock(g_traceMutex);
-        if (g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
-            g_audioAccel.surfaceCount != rt.scene.surfaces.size())
-        {
-            BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
-        }
-
-        for (int i = 0; i < QR_AUDIO_PROBE_RAYS; ++i)
-        {
-            float dir[3]{};
-            qrAudioGetProbeRayDir(i, dir);
-            D3SceneProbeHit hit;
-            if (ProbeD3EditorSceneRayFast(rt.scene, g_audioAccel, listenerOriginQu, dir,
-                                          kProbeMaxDistQu, hit, true))
-            {
-                distsM[i] = hit.distanceUnits / kEditorUnitsPerMeter;
-                isSky[i] = (hit.isSky || qrAudioGetProbeSkyWeight(i) > 0.0f) ? 1 : 0;
-            }
-            else
-            {
-                distsM[i] = 24.0f;
-                isSky[i] = (qrAudioGetProbeSkyWeight(i) > 0.0f) ? 1 : 0;
-            }
-        }
-    }
-
-    QrAudioRoomProbe probe{};
-    qrAudioCombineRoomHits(distsM, isSky, QR_AUDIO_PROBE_RAYS, &probe);
-    probe.underwater = underwaterNow;
-
     std::memcpy(g_lastProbePos, listenerOriginQu, sizeof(g_lastProbePos));
     g_lastProbeTime = floatTimeSec;
     g_hasLastProbe = true;
 
-    std::lock_guard<std::mutex> lock(g_probeMutex);
-    g_latestProbe = probe;
+    {
+        std::lock_guard<std::mutex> lock(g_probeRequestMutex);
+        std::memcpy(g_pendingProbeOrigin, listenerOriginQu, sizeof(g_pendingProbeOrigin));
+    }
+    EnsureAudioProbeWorkerStarted();
+    g_audioProbeWorker.Request();
 }
 
 bool ContainsIgnoreCase(const char *haystack, const char *needle)

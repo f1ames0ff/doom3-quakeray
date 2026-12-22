@@ -34,6 +34,8 @@ If you have questions concerning this license or the applicable additional terms
 #include "ui/Window.h"
 
 #include "renderer/tr_local.h"
+#include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/D3FrontendPolicy.h"
 
 #include "Model_local.h"
 
@@ -968,6 +970,12 @@ void R_AddLightSurfaces( void ) {
 			}
 		}
 
+		if ( !ResolveD3GlFrontendPolicy( R_UseQuakeRay() ).runLightScissorsAndInteractions ) {
+			ptr = &vLight->next;
+			tr.pc.c_viewLights++;
+			continue;
+		}
+
 		if ( r_useLightScissors.GetBool() ) {
 			// calculate the screen area covered by the light frustum
 			// which will be used to crop the stencil cull
@@ -1427,19 +1435,31 @@ static void R_AddAmbientDrawsurfs( viewEntity_t *vEntity ) {
 
 			def->visibleCount = tr.viewCount;
 
-			// make sure we have an ambient cache
-			if ( !R_CreateAmbientCache( tri, shader->ReceivesLighting() ) ) {
-				// don't add anything if the vertex cache was too full to give us an ambient cache
-				return;
-			}
-			// touch it so it won't get purged
-			vertexCache.Touch( tri->ambientCache );
+			if ( ResolveD3GlFrontendPolicy( R_UseQuakeRay() ).uploadAmbientAndIndexCache ) {
+				// make sure we have an ambient cache
+				if ( !R_CreateAmbientCache( tri, shader->ReceivesLighting() ) ) {
+					// don't add anything if the vertex cache was too full to give us an ambient cache
+					return;
+				}
+				// touch it so it won't get purged
+				vertexCache.Touch( tri->ambientCache );
 
-			if ( r_useIndexBuffers.GetBool() && !tri->indexCache ) {
-				vertexCache.Alloc( tri->indexes, tri->numIndexes * sizeof( tri->indexes[0] ), &tri->indexCache, true );
-			}
-			if ( tri->indexCache ) {
-				vertexCache.Touch( tri->indexCache );
+				if ( r_useIndexBuffers.GetBool() && !tri->indexCache ) {
+					vertexCache.Alloc( tri->indexes, tri->numIndexes * sizeof( tri->indexes[0] ), &tri->indexCache, true );
+				}
+				if ( tri->indexCache ) {
+					vertexCache.Touch( tri->indexCache );
+				}
+			} else {
+				const D3QrayAmbientPrep prep = ResolveD3QrayAmbientPrep(
+					shader->Deform() != DFRM_NONE, tri->tangentsCalculated,
+					tri->verts != NULL, tri->ambientCache != NULL );
+				if ( prep.deriveTangentsNoPlanes ) {
+					R_DeriveTangents( tri, false );
+				}
+				if ( prep.touchFallbackAmbientCache ) {
+					vertexCache.Touch( tri->ambientCache );
+				}
 			}
 
 			// Soft Particles -- SteveL #3878
@@ -1574,29 +1594,31 @@ void R_AddModelSurfaces( void ) {
 		//
 		// for all the entity / light interactions on this entity, add them to the view
 		//
-		if ( tr.viewDef->isXraySubview ) {
-			if ( vEntity->entityDef->parms.xrayIndex == 2 ) {
+		if ( ResolveD3GlFrontendPolicy( R_UseQuakeRay() ).runModelInteractions ) {
+			if ( tr.viewDef->isXraySubview ) {
+				if ( vEntity->entityDef->parms.xrayIndex == 2 ) {
+					for ( inter = vEntity->entityDef->firstInteraction; inter != NULL && !inter->IsEmpty(); inter = next ) {
+						next = inter->entityNext;
+						if ( inter->lightDef->viewCount != tr.viewCount ) {
+							continue;
+						}
+						inter->AddActiveInteraction();
+					}
+				}
+			} else {
+				// all empty interactions are at the end of the list so once the
+				// first is encountered all the remaining interactions are empty
 				for ( inter = vEntity->entityDef->firstInteraction; inter != NULL && !inter->IsEmpty(); inter = next ) {
 					next = inter->entityNext;
+
+					// skip any lights that aren't currently visible
+					// this is run after any lights that are turned off have already
+					// been removed from the viewLights list, and had their viewCount cleared
 					if ( inter->lightDef->viewCount != tr.viewCount ) {
 						continue;
 					}
 					inter->AddActiveInteraction();
 				}
-			}
-		} else {
-			// all empty interactions are at the end of the list so once the
-			// first is encountered all the remaining interactions are empty
-			for ( inter = vEntity->entityDef->firstInteraction; inter != NULL && !inter->IsEmpty(); inter = next ) {
-				next = inter->entityNext;
-
-				// skip any lights that aren't currently visible
-				// this is run after any lights that are turned off have already
-				// been removed from the viewLights list, and had their viewCount cleared
-				if ( inter->lightDef->viewCount != tr.viewCount ) {
-					continue;
-				}
-				inter->AddActiveInteraction();
 			}
 		}
 

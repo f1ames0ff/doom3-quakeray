@@ -33,8 +33,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
-#ifdef D3_QUAKERAY
+#include "renderer/qray/D3FrontendPolicy.h"
 #include "renderer/qray/QrayBackend.h"
+#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayScene.h"
@@ -1520,6 +1521,11 @@ use it as an oportunity to size the interactionTable
 */
 void idRenderWorldLocal::GenerateAllInteractions() {
 	if ( !glConfig.isInitialized ) {
+		return;
+	}
+
+	if ( !ResolveD3GlFrontendPolicy( R_UseQuakeRay() ).runGenerateAllInteractions ) {
+		generateAllInteractionsCalled = true;
 		return;
 	}
 

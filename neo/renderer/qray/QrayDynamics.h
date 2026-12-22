@@ -6,8 +6,14 @@
 #include <stdint.h>
 #include <vector>
 
+class idCVar;
+class idRenderWorldLocal;
+struct D3CullingStats;
 struct EditorEmissiveLight;
 struct viewDef_s;
+
+extern idCVar r_qrayDynMatBudgetMs;
+extern idCVar r_qrayPrewarmDynamics;
 
 // Pure FX-01 helpers (engine-free; shared with D3ParityTests.cpp).
 // Rejects non-traced FX models: _beam, _sprite, _trail, _SmokeParticle_Snapshot_*, *.prt.
@@ -89,11 +95,13 @@ inline float QrayDynamics_MakeWetMeatCapRoughness(float rawRoughness)
     return 0.10f + f * 0.18f;
 }
 
-// Translates all active Doom 3 dynamic entities (doors, movers, crates, MD5 NPCs, player/weapon)
-// across 360 degrees (no frustum or portal culling) into QuakeRay QR_GEOMETRY_TYPE_DYNAMIC batches.
+// Translates active Doom 3 dynamic entities (doors, movers, crates, MD5 NPCs, player/weapon)
+// across 360 degrees (portal-connected, with optional radial culling for small details and
+// distant offscreen entities/DTAL) into QuakeRay QR_GEOMETRY_TYPE_DYNAMIC batches.
 void QrayDynamics_PrepareOffscreenDynamicModels(struct viewDef_s *vd);
 void QrayDynamics_PrepareFirstPersonViewerModels(struct viewDef_s *vd);
-void QrayDynamics_UploadView(const struct viewDef_s *vd);
+void QrayDynamics_PrewarmWorld(const idRenderWorldLocal *rw);
+void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats = nullptr);
 const std::vector<EditorEmissiveLight> &QrayDynamics_GetEmissiveLights(void);
 void QrayDynamics_DestroyGpuResources(void);
 void QrayDynamics_InvalidateDtalCache(void);
