@@ -35,9 +35,11 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "renderer/tr_local.h"
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/D3FrontendPolicy.h"
+#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
-#include "renderer/qray/D3FrontendPolicy.h"
+#endif
 
 #include "Model_local.h"
 
@@ -1491,6 +1493,7 @@ static void R_AddAmbientDrawsurfs( viewEntity_t *vEntity ) {
 				}
 			}
 
+#ifdef D3_QUAKERAY
 			// QrayEffects skips all opaque static world and baked func_static surfaces (they are
 			// already ray-traced from static BLAS). Skip emitting dead drawSurf_t entries & qsort work.
 			if ( R_UseQuakeRay() &&
@@ -1501,6 +1504,7 @@ static void R_AddAmbientDrawsurfs( viewEntity_t *vEntity ) {
 			     shader->Coverage() == MC_OPAQUE && shader->GetSort() == SS_OPAQUE ) {
 				continue;
 			}
+#endif
 
 			// add the surface for drawing
 			R_AddDrawSurf( tri, vEntity, &vEntity->entityDef->parms, shader, vEntity->scissorRect, particle_radius );
@@ -1603,6 +1607,7 @@ void R_AddModelSurfaces( void ) {
 
 		// add the ambient surface if it has a visible rectangle
 		if ( !vEntity->scissorRect.IsEmpty() ) {
+#ifdef D3_QUAKERAY
 			if ( R_UseQuakeRay() && QrayPhysics_IsEntityRagdoll( vEntity->entityDef->parms.entityNum ) ) {
 				if ( vEntity->entityDef->parms.timeGroup ) {
 					tr.viewDef->floatTime = oldFloatTime;
@@ -1610,6 +1615,7 @@ void R_AddModelSurfaces( void ) {
 				}
 				continue;
 			}
+#endif
 			model = R_EntityDefDynamicModel( vEntity->entityDef );
 			if ( model == NULL || model->NumSurfaces() <= 0 ) {
 				if ( vEntity->entityDef->parms.timeGroup ) {
