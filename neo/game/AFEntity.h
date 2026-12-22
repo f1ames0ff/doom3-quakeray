@@ -165,11 +165,14 @@ public:
 	virtual void			AddForce( idEntity *ent, int id, const idVec3 &point, const idVec3 &force );
 	virtual bool			Collide( const trace_t &collision, const idVec3 &velocity );
 	virtual bool			GetPhysicsToVisualTransform( idVec3 &origin, idMat3 &axis );
+	virtual void			AddDamageEffect( const trace_t &collision, const idVec3 &velocity, const char *damageDefName );
 	virtual bool			UpdateAnimationControllers( void );
 	virtual void			FreeModelDef( void );
 
 	virtual bool			LoadAF( void );
 	bool					IsActiveAF( void ) const { return af.IsActive(); }
+	bool					IsQrayRagdollActive( void ) const { return af.IsQrayActive(); }
+	void					MarkQrayFullDismembered( void ) { af.MarkQrayFullDismembered(); }
 	const char *			GetAFName( void ) const { return af.GetName(); }
 	idPhysics_AF *			GetAFPhysics( void ) { return af.GetPhysics(); }
 
@@ -227,11 +230,17 @@ public:
 	virtual void			Present( void );
 	virtual	void			Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir, const char *damageDefName, const float damageScale, const int location );
 	virtual void			SpawnGibs( const idVec3 &dir, const char *damageDefName );
+	void					SetQrayPendingImpact( const idVec3 &point, bool isDirectHit );
 
 protected:
 	idRenderModel *			skeletonModel;
 	int						skeletonModelDefHandle;
 	bool					gibbed;
+	idVec3					qrayPendingImpactPos;
+	int						qrayPendingImpactTime;
+	bool					qrayPendingDirectHit;
+	int						qrayAccumTime;
+	float					qrayAccumDamage;
 
 	virtual void			Gib( const idVec3 &dir, const char *damageDefName );
 	void					InitSkeletonModel( void );
@@ -296,6 +305,7 @@ public:
 	virtual void			Hide( void );
 	virtual void			Show( void );
 	virtual void			ProjectOverlay( const idVec3 &origin, const idVec3 &dir, float size, const char *material );
+	virtual void			ClearQrayCorpseOverlays( void );
 
 	virtual void			LinkCombat( void );
 	virtual void			UnlinkCombat( void );

@@ -33,6 +33,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "idlib/Dict.h"
 #include "idlib/containers/StrList.h"
 #include "framework/UsercmdGen.h"
+#include "framework/QrayGamePhysics.h"
 #include "renderer/RenderWorld.h"
 #include "sound/sound.h"
 
@@ -381,6 +382,7 @@ typedef struct {
 	idDeclManager *				declManager;			// declaration manager
 	idAASFileManager *			AASFileManager;			// AAS file manager
 	idCollisionModelManager *	collisionModelManager;	// collision model manager
+	const qrayGamePhysics_t *	qrayPhysics;			// QuakeRay Jolt physics bridge (NULL when unavailable)
 
 } gameImport_t;
 

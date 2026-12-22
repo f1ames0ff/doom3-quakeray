@@ -179,6 +179,10 @@ const idEventDef AI_StopEmitter( "stopEmitter", "s" );
 CLASS_DECLARATION( idActor, idAI )
 	EVENT( EV_Activate,							idAI::Event_Activate )
 	EVENT( EV_Touch,							idAI::Event_Touch )
+	EVENT( EV_Remove,							idAI::Event_Remove )
+	EVENT( EV_StartSound,						idAI::Event_StartSound )
+	EVENT( EV_GetFloatKey,						idAI::Event_GetFloatKey )
+	EVENT( EV_SetShaderParm,					idAI::Event_SetShaderParm )
 	EVENT( AI_FindEnemy,						idAI::Event_FindEnemy )
 	EVENT( AI_FindEnemyAI,						idAI::Event_FindEnemyAI )
 	EVENT( AI_FindEnemyInCombatNodes,			idAI::Event_FindEnemyInCombatNodes )
@@ -1953,29 +1957,80 @@ idAI::Event_Shrivel
 =====================
 */
 void idAI::Event_Shrivel( float shrivel_time ) {
-	float t;
-
+	// Doom 3 monster shrivel/burnaway is disabled.
+	( void )shrivel_time;
 	if ( idThread::BeginMultiFrameEvent( this, &AI_Shrivel ) ) {
-		if ( shrivel_time <= 0.0f ) {
-			idThread::EndMultiFrameEvent( this, &AI_Shrivel );
-			return;
-		}
-
-		shrivel_rate = 0.001f / shrivel_time;
-		shrivel_start = gameLocal.time;
-	}
-
-	t = ( gameLocal.time - shrivel_start ) * shrivel_rate;
-	if ( t > 0.25f ) {
-		renderEntity.noShadow = true;
-	}
-	if ( t > 1.0f ) {
-		t = 1.0f;
 		idThread::EndMultiFrameEvent( this, &AI_Shrivel );
 	}
+}
 
-	renderEntity.shaderParms[ SHADERPARM_MD5_SKINSCALE ] = 1.0f - t * 0.5f;
-	UpdateVisuals();
+/*
+=====================
+idAI::Event_Remove
+=====================
+*/
+void idAI::Event_Remove( void ) {
+	// Never remove dead characters/monsters in Doom 3 state_Dead or active Jolt ragdolls;
+	// explicit helper objects (boss spawners, dummy targets, cutscene swaps) still remove normally.
+	const bool inStateDead = ( state != NULL && state->Name() != NULL &&
+							   idStr::Icmp( state->Name(), "state_Dead" ) == 0 );
+	if ( af.IsQrayActive() || ( inStateDead && ( AI_DEAD || health <= 0 ) ) ) {
+		BecomeInactive( TH_THINK );
+		idThread *thread = idThread::CurrentThread();
+		if ( thread ) {
+			thread->DoneProcessing();
+		}
+		if ( af.IsQrayActive() && !af.IsQrayFullDismembered() ) {
+			BecomeActive( TH_UPDATEVISUALS );
+		}
+		return;
+	}
+	idClass::Event_Remove();
+}
+
+/*
+=====================
+idAI::Event_GetFloatKey
+=====================
+*/
+void idAI::Event_GetFloatKey( const char *key ) {
+	// Disable Doom 3 monster/character burnaway timers and the remove() that follows them.
+	if ( key && idStr::Icmp( key, "burnaway" ) == 0 ) {
+		idThread::ReturnFloat( 0.0f );
+		return;
+	}
+	float value;
+	spawnArgs.GetFloat( key, "0", value );
+	idThread::ReturnFloat( value );
+}
+
+/*
+=====================
+idAI::Event_StartSound
+=====================
+*/
+void idAI::Event_StartSound( const char *soundName, int channel, int netSync ) {
+	if ( soundName && idStr::Icmp( soundName, "snd_burn" ) == 0 ) {
+		idThread::ReturnFloat( 0.0f );
+		return;
+	}
+	int time;
+	StartSound( soundName, ( s_channelType )channel, 0, ( netSync != 0 ), &time );
+	idThread::ReturnFloat( MS2SEC( time ) );
+}
+
+/*
+=====================
+idAI::Event_SetShaderParm
+=====================
+*/
+void idAI::Event_SetShaderParm( int parmnum, float value ) {
+	// Doom 3 burnaway drives SHADERPARM_TIME_OF_DEATH on dead monsters; keep corpses intact.
+	// Living monsters (e.g. wraith invisibility fade) still use it.
+	if ( parmnum == SHADERPARM_TIME_OF_DEATH && ( AI_DEAD || health <= 0 ) ) {
+		return;
+	}
+	SetShaderParm( parmnum, value );
 }
 
 /*
@@ -1984,12 +2039,14 @@ idAI::Event_PreBurn
 =====================
 */
 void idAI::Event_PreBurn( void ) {
+	// No grabbing after the burn has started; do not disable shadows on dead burning monsters.
+	if ( AI_DEAD || health <= 0 ) {
+		return;
+	}
 #ifdef _D3XP
-	// No grabbing after the burn has started!
 	noGrab = true;
 #endif
-
-	// for now this just turns shadows off
+	// wraith invisibility while alive still uses preBurn
 	renderEntity.noShadow = true;
 }
 
@@ -1999,6 +2056,10 @@ idAI::Event_Burn
 =====================
 */
 void idAI::Event_Burn( void ) {
+	// Doom 3 demon burnaway is disabled; corpses stay intact.
+	if ( AI_DEAD || health <= 0 ) {
+		return;
+	}
 	renderEntity.shaderParms[ SHADERPARM_TIME_OF_DEATH ] = gameLocal.time * 0.001f;
 	SpawnParticles( "smoke_burnParticleSystem" );
 	UpdateVisuals();

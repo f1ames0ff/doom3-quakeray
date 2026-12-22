@@ -16,6 +16,7 @@
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayGameplayFx.h"
+#include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
 
 #if defined(__has_include)
@@ -1745,6 +1746,13 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
         if (ds->space->entityDef == nullptr || HasCinematicStage(mat))
         {
             g_frameState.passGuisAndCinematics.push_back(i);
+            continue;
+        }
+
+        // Jolt ragdolls replace the Doom 3 skinned skeleton with simulated bodies; suppress
+        // stale T-posed wound overlays, blood decals and burnaway FX draw surfs for that entity.
+        if (QrayPhysics_IsEntityRagdoll(ds->space->entityDef->parms.entityNum))
+        {
             continue;
         }
 

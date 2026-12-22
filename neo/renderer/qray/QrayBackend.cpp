@@ -1654,15 +1654,15 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
 
+                    QrayPhysics_StepAndUpload(frameDt);
+                    const auto t2 = std::chrono::steady_clock::now();
+
                     QrayDynamics_UploadView(vd);
                     const std::vector<EditorEmissiveLight> &dynEmissiveLights =
                         QrayDynamics_GetEmissiveLights();
                     runtime.UploadEmissiveLights(
                         g_instance, vd->floatTime,
                         dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights);
-                    const auto t2 = std::chrono::steady_clock::now();
-
-                    QrayPhysics_StepAndUpload(frameDt);
                     const auto t3 = std::chrono::steady_clock::now();
 
                     QrayLights_UploadView(vd);
@@ -1691,8 +1691,8 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const auto t6 = std::chrono::steady_clock::now();
 
                     g_cpuStageTimings.sceneMs = ElapsedMs(t0, t1);
-                    g_cpuStageTimings.dynMs = ElapsedMs(t1, t2);
-                    g_cpuStageTimings.physMs = ElapsedMs(t2, t3);
+                    g_cpuStageTimings.physMs = ElapsedMs(t1, t2);
+                    g_cpuStageTimings.dynMs = ElapsedMs(t2, t3);
                     g_cpuStageTimings.lightsMs = ElapsedMs(t3, t4);
                     g_cpuStageTimings.fxMs = ElapsedMs(t4, t5);
                     g_cpuStageTimings.audioMs = ElapsedMs(t5, t6);

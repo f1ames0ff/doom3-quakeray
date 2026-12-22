@@ -82,6 +82,13 @@ inline bool QrayDynamics_ShouldReceiveDecals(bool isDmStaticModel, bool isSkinne
            !weaponDepthHack;
 }
 
+// Wet raw-flesh cut surface: maps specular-derived roughness into a glossy wet-flesh range.
+inline float QrayDynamics_MakeWetMeatCapRoughness(float rawRoughness)
+{
+    const float f = rawRoughness < 0.0f ? 0.0f : (rawRoughness > 1.0f ? 1.0f : rawRoughness);
+    return 0.10f + f * 0.18f;
+}
+
 // Translates all active Doom 3 dynamic entities (doors, movers, crates, MD5 NPCs, player/weapon)
 // across 360 degrees (no frustum or portal culling) into QuakeRay QR_GEOMETRY_TYPE_DYNAMIC batches.
 void QrayDynamics_PrepareOffscreenDynamicModels(struct viewDef_s *vd);

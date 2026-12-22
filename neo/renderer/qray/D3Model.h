@@ -85,6 +85,13 @@ bool LoadD3Md5MeshMemory(const char *data, size_t size, const std::string &path,
 
 qr_rig_t *BuildD3Md5QrRig(const D3ParsedMd5Rig &md5);
 
+// Builds a 2-pose MD5 rig (bind + current pose). When the pose does not match the joint count
+// the second pose falls back to the bind pose. Used by the runtime ragdoll bridge.
+qr_rig_t *BuildD3Md5QrRigPosed(const D3ParsedMd5Rig &md5, const float *poseMats12, uint32_t poseNumJoints);
+
+bool LoadD3Md5RigFromAssets(const EditorAssetSource *assets, const std::string &modelPath,
+                            D3ParsedMd5Rig &outRig, std::string &outError);
+
 bool LoadD3ModelMemory(const std::vector<uint8_t> &bytes, const std::string &path,
                        D3ParsedModel &outModel, std::string &outError);
 
