@@ -7,6 +7,7 @@
 #include "renderer/RenderWorld_local.h"
 #include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayGameplayFxInternal.h"
+#include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorSpatial.h>
@@ -404,17 +405,10 @@ void AddBuiltInPresets()
     {
         EditorEffectPresetDef p;
         p.name = "default_blood";
-        p.emitter = MakeBasePreset(EditorParticlePreset::QuakeRetroBlood);
-        p.emitter.preset = EditorParticlePreset::Custom;
+        p.emitter = MakeBasePreset(EditorParticlePreset::Custom);
+        QrayGameplayFx_ApplyLiquidBloodPreset(p.emitter, false);
         p.emitter.spawnRate = 0.0f;
         p.emitter.burstCount = 14u;
-        p.emitter.speedMinUnits = 60.0f;
-        p.emitter.speedMaxUnits = 180.0f;
-        p.emitter.sizeStartMinUnits = 1.5f;
-        p.emitter.sizeStartMaxUnits = 3.0f;
-        p.emitter.lifetimeMin = 0.5f;
-        p.emitter.lifetimeMax = 1.4f;
-        p.emitter.leaveStain = false;
         add(std::move(p));
     }
     {
@@ -482,17 +476,10 @@ void AddBuiltInPresets()
     {
         EditorEffectPresetDef p;
         p.name = "default_blood_wound";
-        p.emitter = MakeBasePreset(EditorParticlePreset::QuakeRetroBlood);
-        p.emitter.preset = EditorParticlePreset::Custom;
+        p.emitter = MakeBasePreset(EditorParticlePreset::Custom);
+        QrayGameplayFx_ApplyLiquidBloodPreset(p.emitter, true);
         p.emitter.spawnRate = 8.0f;
         p.emitter.burstCount = 1u;
-        p.emitter.speedMinUnits = 8.0f;
-        p.emitter.speedMaxUnits = 28.0f;
-        p.emitter.sizeStartMinUnits = 1.5f;
-        p.emitter.sizeStartMaxUnits = 3.0f;
-        p.emitter.lifetimeMin = 0.7f;
-        p.emitter.lifetimeMax = 1.6f;
-        p.emitter.leaveStain = false;
         add(std::move(p));
     }
 }
@@ -511,12 +498,14 @@ void AddBuiltInBindings()
     add("weapon.muzzleflash", "", "");
     add("damage.blood", "", "default_blood");
 
+    add("particle.oneshot", "*blood*", "default_blood");
+    add("particle.oneshot", "*gore*", "default_blood");
+    add("particle.oneshot", "*wound*", "default_blood");
+    add("particle.oneshot", "*squirt*", "default_blood");
     add("particle.oneshot", "*muzzle*", "");
     add("particle.oneshot", "*smoke*", "default_smoke_puff");
     add("particle.oneshot", "*steam*", "default_smoke_puff");
     add("particle.oneshot", "*dust*", "default_smoke_muzzle");
-    add("particle.oneshot", "*blood*", "default_blood");
-    add("particle.oneshot", "*gore*", "default_blood");
     add("particle.oneshot", "*fire*", "");
     add("particle.oneshot", "*flame*", "");
     add("particle.oneshot", "*ember*", "");
@@ -527,12 +516,14 @@ void AddBuiltInBindings()
     add("particle.oneshot", "*rocket*", "");
     add("particle.oneshot", "*spark*", "default_sparks");
     add("particle.oneshot", "*", "default_smoke");
+    add("particle.continuous", "*blood*", "default_blood_wound");
+    add("particle.continuous", "*gore*", "default_blood_wound");
+    add("particle.continuous", "*wound*", "default_blood_wound");
+    add("particle.continuous", "*squirt*", "default_blood_wound");
     add("particle.continuous", "*muzzle*", "");
     add("particle.continuous", "*smoke*", "default_smoke_muzzle");
     add("particle.continuous", "*steam*", "default_smoke_muzzle");
     add("particle.continuous", "*dust*", "default_smoke_muzzle");
-    add("particle.continuous", "*blood*", "default_blood_wound");
-    add("particle.continuous", "*gore*", "default_blood_wound");
     add("particle.continuous", "*fire*", "");
     add("particle.continuous", "*flame*", "");
     add("particle.continuous", "*ember*", "");
@@ -546,6 +537,8 @@ void AddBuiltInBindings()
 
     add("entity.particle_model", "*blood*", "default_blood");
     add("entity.particle_model", "*gore*", "default_blood");
+    add("entity.particle_model", "*wound*", "default_blood");
+    add("entity.particle_model", "*squirt*", "default_blood");
     add("entity.particle_model", "*smoke*", "default_smoke");
     add("entity.particle_model", "*steam*", "default_smoke");
     add("entity.particle_model", "*dust*", "default_smoke");
@@ -563,6 +556,8 @@ void AddBuiltInBindings()
 
     add("entity.sprite", "*blood*", "default_blood");
     add("entity.sprite", "*gore*", "default_blood");
+    add("entity.sprite", "*wound*", "default_blood");
+    add("entity.sprite", "*squirt*", "default_blood");
     add("entity.sprite", "*smoke*", "default_smoke");
     add("entity.sprite", "*steam*", "default_smoke");
     add("entity.sprite", "*dust*", "default_smoke");
@@ -967,6 +962,7 @@ struct QueuedBurst
     QrMaterial material = QR_NO_MATERIAL;
 };
 std::deque<QueuedBurst> g_pendingBursts;
+std::deque<QrParticleBurstInfo> g_pendingRawBursts;
 
 QrMaterial ResolvePresetMaterial(EditorSceneRuntime &runtime, QrInstance instance,
                                  EditorAssetSource &assets, const EditorParticleEmitterDef &def)
@@ -1049,12 +1045,42 @@ const idDeclParticle *FindParticleDecl(const char *declName)
     return decl;
 }
 
+void QueueRawBurstLocked(const QrParticleBurstInfo &burst);
+void BuildBloodBursts(const float originQu[3], const float dirOrNull[3],
+                      const float surfNormalOrNull[3], int count, bool inLiquid,
+                      bool allowScreenBlood, QrParticleBurstInfo &outPrimary,
+                      QrParticleBurstInfo &outFine);
+
 void ProcessGameplayEvent(EditorSceneRuntime &runtime, QrInstance instance,
                           EditorAssetSource &assets, const GameplayEvent &ev)
 {
     const std::string asset = ev.assetName;
     std::vector<ResolvedPreset> resolvedList;
     ResolveEvents(runtime, ev.eventName, asset, ev.targetEntity, ev.targetClass, resolvedList);
+    if (ev.eventName == "damage.blood")
+    {
+        bool useDualLayerLiquid = resolvedList.empty();
+        if (!resolvedList.empty() && resolvedList[0].binding != nullptr)
+        {
+            const EditorEffectBindingDef *b = resolvedList[0].binding;
+            const EditorEffectBindingDef *base =
+                g_defaultBindings.empty() ? nullptr : g_defaultBindings.data();
+            useDualLayerLiquid =
+                base != nullptr && b >= base && b < base + g_defaultBindings.size();
+        }
+        if (useDualLayerLiquid)
+        {
+            const int bloodCount =
+                std::clamp(static_cast<int>(std::lround(14.0f * std::max(0.25f, ev.scale))), 1, 48);
+            const bool inLiquid = QrayPhysics_IsPointInLiquid(ev.origin);
+            QrParticleBurstInfo primary{};
+            QrParticleBurstInfo fine{};
+            BuildBloodBursts(ev.origin, ev.forward, nullptr, bloodCount, inLiquid, true, primary, fine);
+            QueueRawBurstLocked(primary);
+            QueueRawBurstLocked(fine);
+            return;
+        }
+    }
     for (const ResolvedPreset &resolved : resolvedList)
     {
         if (!resolved.emitter)
@@ -1513,6 +1539,7 @@ void QrayGameplayFx_Reset(void)
     std::lock_guard<std::mutex> lock(g_mutex);
     g_pendingEvents.clear();
     g_pendingBursts.clear();
+    g_pendingRawBursts.clear();
     g_emitters.clear();
     g_spriteBurstSeen.clear();
     g_declCache.clear();
@@ -1679,6 +1706,11 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
         }
         bursts.swap(g_pendingBursts);
     }
+    std::deque<QrParticleBurstInfo> rawBursts;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        rawBursts.swap(g_pendingRawBursts);
+    }
 
     // Editor emitters + gameplay emitters + authored level-FX GPU emitters are
     // merged into ONE qrUploadParticleEmitters call so nobody overwrites another.
@@ -1753,4 +1785,356 @@ void QrayGameplayFx_UploadAndStep(QrInstance instance, EditorSceneRuntime &runti
     {
         qrSpawnParticleBurst(instance, &fxBurst);
     }
+    for (QrParticleBurstInfo &rawBurst : rawBursts)
+    {
+        const float originQu[3] = { rawBurst.origin.data[0], rawBurst.origin.data[1],
+                                    rawBurst.origin.data[2] };
+        rawBurst.cluster = ResolveCluster(runtime, originQu);
+        EditorMetersParticleBurst(rawBurst);
+        qrSpawnParticleBurst(instance, &rawBurst);
+    }
+}
+
+namespace
+{
+
+void NormalizeBloodVec3(const float in[3], float out[3], const float fallback[3])
+{
+    const float lenSq = in[0] * in[0] + in[1] * in[1] + in[2] * in[2];
+    if (!std::isfinite(lenSq) || lenSq < 1e-10f)
+    {
+        out[0] = fallback[0];
+        out[1] = fallback[1];
+        out[2] = fallback[2];
+        return;
+    }
+    const float inv = 1.0f / std::sqrt(lenSq);
+    out[0] = in[0] * inv;
+    out[1] = in[1] * inv;
+    out[2] = in[2] * inv;
+}
+
+void QueueRawBurstLocked(const QrParticleBurstInfo &burst)
+{
+    if (burst.count == 0u)
+    {
+        return;
+    }
+    if (g_pendingRawBursts.size() >= 1024u)
+    {
+        g_pendingRawBursts.pop_front();
+    }
+    g_pendingRawBursts.push_back(burst);
+}
+
+void ApplyBloodMediumResponse(QrParticleBurstInfo &b)
+{
+    b.mediumResponse.buoyancy = 1.95f;
+    b.mediumResponse.dragScale = 2.0f;
+    b.mediumResponse.quenchRate = 2.2f;
+    b.mediumResponse.hazardDecayRate = 4.5f;
+    b.mediumResponse.entrySpeedRetention = 0.14f;
+    b.mediumResponse.turbulenceScale = 0.55f;
+}
+
+void ApplySubmergedBloodRule(QrParticleBurstInfo &b, bool inLiquid)
+{
+    if (!inLiquid)
+    {
+        return;
+    }
+    b.flags &= ~(QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT | QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT);
+    b.speedMin *= 0.55f;
+    b.speedMax *= 0.55f;
+}
+
+void BuildBloodBursts(const float originQu[3], const float dirOrNull[3],
+                      const float surfNormalOrNull[3], int count, bool inLiquid,
+                      bool allowScreenBlood, QrParticleBurstInfo &outPrimary,
+                      QrParticleBurstInfo &outFine)
+{
+    std::memset(&outPrimary, 0, sizeof(outPrimary));
+    std::memset(&outFine, 0, sizeof(outFine));
+
+    static const float kWorldUp[3] = { 0.0f, 0.0f, 1.0f };
+    float safeOrg[3] = { originQu[0], originQu[1], originQu[2] };
+    float surfN[3] = { 0.0f, 0.0f, 1.0f };
+    const bool hasSurfNormal =
+        surfNormalOrNull != nullptr &&
+        std::isfinite(surfNormalOrNull[0]) && std::isfinite(surfNormalOrNull[1]) &&
+        std::isfinite(surfNormalOrNull[2]) &&
+        (surfNormalOrNull[0] * surfNormalOrNull[0] + surfNormalOrNull[1] * surfNormalOrNull[1] +
+         surfNormalOrNull[2] * surfNormalOrNull[2]) > 1e-8f;
+    if (hasSurfNormal)
+    {
+        NormalizeBloodVec3(surfNormalOrNull, surfN, kWorldUp);
+        safeOrg[0] += surfN[0] * 2.5f;
+        safeOrg[1] += surfN[1] * 2.5f;
+        safeOrg[2] += surfN[2] * 2.5f;
+    }
+
+    float sprayDir[3] = { surfN[0], surfN[1], surfN[2] };
+    float cone = 0.78f;
+    const bool hasDir =
+        dirOrNull != nullptr &&
+        std::isfinite(dirOrNull[0]) && std::isfinite(dirOrNull[1]) && std::isfinite(dirOrNull[2]) &&
+        (dirOrNull[0] * dirOrNull[0] + dirOrNull[1] * dirOrNull[1] + dirOrNull[2] * dirOrNull[2]) > 1e-8f;
+    if (hasDir)
+    {
+        float nd[3]{};
+        NormalizeBloodVec3(dirOrNull, nd, kWorldUp);
+        nd[2] += 0.12f;
+        NormalizeBloodVec3(nd, sprayDir, kWorldUp);
+        cone = 0.48f;
+    }
+
+    constexpr float kCountScale = 1.50f;
+    const uint32_t screenBit = allowScreenBlood ? QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT : 0u;
+    const uint32_t commonFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                                 QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                                 QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT |
+                                 QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT |
+                                 screenBit;
+
+    const int primaryBase = std::clamp(count * 2, 14, 96);
+    outPrimary.origin = { { safeOrg[0], safeOrg[1], safeOrg[2] } };
+    outPrimary.direction = { { sprayDir[0], sprayDir[1], sprayDir[2] } };
+    outPrimary.coneHalfAngleRadians = cone;
+    outPrimary.count = static_cast<uint32_t>(std::lround(static_cast<float>(primaryBase) * kCountScale));
+    outPrimary.originJitterRadius = 2.2f;
+    outPrimary.speedMin = 43.75f;
+    outPrimary.speedMax = 143.75f;
+    outPrimary.sizeStartMin = 0.90f;
+    outPrimary.sizeStartMax = 1.475f;
+    outPrimary.sizeEndScale = 0.90f;
+    outPrimary.velocityStretch = 0.012f;
+    outPrimary.lifetimeMin = 13.5f;
+    outPrimary.lifetimeMax = 24.0f;
+    outPrimary.gravityScale = 1.45f;
+    outPrimary.drag = 1.05f;
+    outPrimary.restitution = 0.04f;
+    outPrimary.friction = 0.94f;
+    outPrimary.colorStart = { { 0.072f, 0.0f, 0.0f, 1.0f } };
+    outPrimary.colorEnd = { { 0.028f, 0.0f, 0.0f, 1.0f } };
+    outPrimary.emission = 0.0f;
+    outPrimary.material = QR_NO_MATERIAL;
+    outPrimary.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+    outPrimary.flags = commonFlags | QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT |
+                       QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT;
+    outPrimary.stain.kind = QR_SURFACE_STAIN_BLOOD;
+    outPrimary.stain.radius = 6.8f;
+    outPrimary.stain.opacity = 0.68f;
+    outPrimary.stain.wetness = 0.92f;
+    outPrimary.stain.heat = 0.0f;
+    outPrimary.stain.color = { { 0.068f, 0.0f, 0.0f } };
+    ApplyBloodMediumResponse(outPrimary);
+    ApplySubmergedBloodRule(outPrimary, inLiquid);
+
+    const int fineBase = std::clamp(count, 8, 48);
+    outFine.origin = { { safeOrg[0], safeOrg[1], safeOrg[2] } };
+    outFine.direction = { { sprayDir[0], sprayDir[1], sprayDir[2] } };
+    outFine.coneHalfAngleRadians = cone + 0.16f;
+    outFine.count = static_cast<uint32_t>(std::lround(static_cast<float>(fineBase) * kCountScale));
+    outFine.originJitterRadius = 1.6f;
+    outFine.speedMin = 68.75f;
+    outFine.speedMax = 181.25f;
+    outFine.sizeStartMin = 0.494f;
+    outFine.sizeStartMax = 0.798f;
+    outFine.sizeEndScale = 0.85f;
+    outFine.velocityStretch = 0.014f;
+    outFine.lifetimeMin = 9.0f;
+    outFine.lifetimeMax = 16.5f;
+    outFine.gravityScale = 1.40f;
+    outFine.drag = 1.35f;
+    outFine.restitution = 0.03f;
+    outFine.friction = 0.95f;
+    outFine.colorStart = { { 0.060f, 0.0f, 0.0f, 1.0f } };
+    outFine.colorEnd = { { 0.024f, 0.0f, 0.0f, 1.0f } };
+    outFine.emission = 0.0f;
+    outFine.material = QR_NO_MATERIAL;
+    outFine.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+    outFine.flags = commonFlags | QR_GPU_PARTICLE_FLAG_KILL_ON_COLLISION_BIT |
+                    QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT;
+    outFine.stain.kind = QR_SURFACE_STAIN_BLOOD;
+    outFine.stain.radius = 4.0f;
+    outFine.stain.opacity = 0.50f;
+    outFine.stain.wetness = 0.85f;
+    outFine.stain.heat = 0.0f;
+    outFine.stain.color = { { 0.068f, 0.0f, 0.0f } };
+    ApplyBloodMediumResponse(outFine);
+    ApplySubmergedBloodRule(outFine, inLiquid);
+}
+
+void BuildGibTrailBurst(const float posQu[3], const float dirOrNull[3], bool heavy,
+                        bool inLiquid, QrParticleBurstInfo &outBurst)
+{
+    std::memset(&outBurst, 0, sizeof(outBurst));
+    static const float kWorldUp[3] = { 0.0f, 0.0f, 1.0f };
+    float dir[3] = { 0.0f, 0.0f, 1.0f };
+    if (dirOrNull)
+    {
+        NormalizeBloodVec3(dirOrNull, dir, kWorldUp);
+    }
+
+    outBurst.origin = { { posQu[0], posQu[1], posQu[2] } };
+    outBurst.direction = { { dir[0], dir[1], dir[2] } };
+    outBurst.coneHalfAngleRadians = 0.72f;
+    outBurst.count = heavy ? 9u : 5u;
+    outBurst.originJitterRadius = heavy ? 2.2f : 1.6f;
+    outBurst.speedMin = 18.0f;
+    outBurst.speedMax = 68.0f;
+    outBurst.sizeStartMin = 0.85f;
+    outBurst.sizeStartMax = 1.40f;
+    outBurst.sizeEndScale = 0.90f;
+    outBurst.velocityStretch = 0.012f;
+    outBurst.lifetimeMin = 12.0f;
+    outBurst.lifetimeMax = 22.5f;
+    outBurst.gravityScale = 1.45f;
+    outBurst.drag = 0.95f;
+    outBurst.restitution = 0.04f;
+    outBurst.friction = 0.94f;
+    outBurst.colorStart = { { 0.066f, 0.0f, 0.0f, 1.0f } };
+    outBurst.colorEnd = { { 0.026f, 0.0f, 0.0f, 1.0f } };
+    outBurst.emission = 0.0f;
+    outBurst.material = QR_NO_MATERIAL;
+    outBurst.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+    outBurst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                     QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT |
+                     QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
+                     QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                     QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT |
+                     QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT;
+    outBurst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+    outBurst.stain.radius = heavy ? 5.8f : 4.0f;
+    outBurst.stain.opacity = heavy ? 0.64f : 0.50f;
+    outBurst.stain.wetness = heavy ? 0.92f : 0.85f;
+    outBurst.stain.heat = 0.0f;
+    outBurst.stain.color = { { 0.068f, 0.0f, 0.0f } };
+    ApplyBloodMediumResponse(outBurst);
+    ApplySubmergedBloodRule(outBurst, inLiquid);
+}
+
+} // namespace
+
+void QrayGameplayFx_SpawnBlood(const float originQu[3], const float dirOrNull[3],
+                               const float surfNormalOrNull[3], int count, bool inLiquid,
+                               bool allowScreenBlood)
+{
+    if (!originQu || !std::isfinite(originQu[0]) || !std::isfinite(originQu[1]) ||
+        !std::isfinite(originQu[2]))
+    {
+        return;
+    }
+    QrParticleBurstInfo primary{};
+    QrParticleBurstInfo fine{};
+    BuildBloodBursts(originQu, dirOrNull, surfNormalOrNull, count, inLiquid, allowScreenBlood,
+                     primary, fine);
+    std::lock_guard<std::mutex> lock(g_mutex);
+    QueueRawBurstLocked(primary);
+    QueueRawBurstLocked(fine);
+}
+
+void QrayGameplayFx_SpawnGibTrail(const float prevPosQu[3], const float currPosQu[3], bool heavy,
+                                  bool inLiquid)
+{
+    if (!prevPosQu || !currPosQu)
+    {
+        return;
+    }
+    const float dx = currPosQu[0] - prevPosQu[0];
+    const float dy = currPosQu[1] - prevPosQu[1];
+    const float dz = currPosQu[2] - prevPosQu[2];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    if (!std::isfinite(distSq) || distSq < 2.25f)
+    {
+        return;
+    }
+    const float dist = std::sqrt(distSq);
+    const float invDist = 1.0f / dist;
+    const float dir[3] = { dx * invDist, dy * invDist, dz * invDist };
+    const float step = heavy ? 8.0f : 14.0f;
+    const int steps = std::clamp(static_cast<int>(dist / step) + 1, 1, 4);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (int i = 0; i < steps; ++i)
+    {
+        const float frac = (static_cast<float>(i) + 0.5f) / static_cast<float>(steps);
+        const float pos[3] = {
+            prevPosQu[0] + dx * frac,
+            prevPosQu[1] + dy * frac,
+            prevPosQu[2] + dz * frac,
+        };
+        QrParticleBurstInfo burst{};
+        BuildGibTrailBurst(pos, dir, heavy, inLiquid, burst);
+        QueueRawBurstLocked(burst);
+    }
+}
+
+void QrayGameplayFx_SpawnBloodStream(const float originQu[3], const float dirQu[3], int count,
+                                     float speedMinQu, float speedMaxQu, bool heavy, bool inLiquid)
+{
+    if (!originQu || !std::isfinite(originQu[0]) || !std::isfinite(originQu[1]) ||
+        !std::isfinite(originQu[2]))
+    {
+        return;
+    }
+    static const float kDown[3] = { 0.0f, 0.0f, -1.0f };
+    float dir[3] = { kDown[0], kDown[1], kDown[2] };
+    if (dirQu)
+    {
+        NormalizeBloodVec3(dirQu, dir, kDown);
+    }
+    const int clampedCount = std::clamp(count, 1, 12);
+    const float sMin = std::max(0.0f, std::isfinite(speedMinQu) ? speedMinQu : 18.0f);
+    const float sMax = std::max(sMin, std::isfinite(speedMaxQu) ? speedMaxQu : sMin + 40.0f);
+
+    QrParticleBurstInfo outBurst{};
+    outBurst.origin = { { originQu[0], originQu[1], originQu[2] } };
+    outBurst.direction = { { dir[0], dir[1], dir[2] } };
+    outBurst.coneHalfAngleRadians = heavy ? 0.34f : 0.55f;
+    outBurst.count = static_cast<uint32_t>(clampedCount);
+    outBurst.originJitterRadius = heavy ? 1.4f : 1.0f;
+    outBurst.speedMin = sMin;
+    outBurst.speedMax = sMax;
+    outBurst.sizeStartMin = heavy ? 0.70f : 0.42f;
+    outBurst.sizeStartMax = heavy ? 1.25f : 0.72f;
+    outBurst.sizeEndScale = 0.88f;
+    outBurst.velocityStretch = 0.012f;
+    outBurst.lifetimeMin = heavy ? 6.5f : 5.0f;
+    outBurst.lifetimeMax = heavy ? 12.0f : 9.5f;
+    outBurst.gravityScale = 1.55f;
+    outBurst.drag = heavy ? 0.45f : 0.85f;
+    outBurst.restitution = 0.04f;
+    outBurst.friction = 0.94f;
+    if (heavy)
+    {
+        outBurst.colorStart = { { 0.072f, 0.0f, 0.0f, 1.0f } };
+        outBurst.colorEnd = { { 0.028f, 0.0f, 0.0f, 1.0f } };
+    }
+    else
+    {
+        outBurst.colorStart = { { 0.060f, 0.0f, 0.0f, 1.0f } };
+        outBurst.colorEnd = { { 0.024f, 0.0f, 0.0f, 1.0f } };
+    }
+    outBurst.emission = 0.0f;
+    outBurst.material = QR_NO_MATERIAL;
+    outBurst.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+    outBurst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                     QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
+                     QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                     QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT |
+                     QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT |
+                     (heavy ? QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT
+                            : QR_GPU_PARTICLE_FLAG_KILL_ON_COLLISION_BIT);
+    outBurst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+    outBurst.stain.radius = heavy ? 4.6f : 3.2f;
+    outBurst.stain.opacity = heavy ? 0.62f : 0.45f;
+    outBurst.stain.wetness = heavy ? 0.90f : 0.82f;
+    outBurst.stain.heat = 0.0f;
+    outBurst.stain.color = { { 0.068f, 0.0f, 0.0f } };
+    ApplyBloodMediumResponse(outBurst);
+    ApplySubmergedBloodRule(outBurst, inLiquid);
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+    QueueRawBurstLocked(outBurst);
 }

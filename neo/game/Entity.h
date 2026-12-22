@@ -66,6 +66,8 @@ extern const idEventDef EV_SetLinearVelocity;
 extern const idEventDef EV_SetAngularVelocity;
 extern const idEventDef EV_SetSkin;
 extern const idEventDef EV_StartSoundShader;
+extern const idEventDef EV_StartSound;
+extern const idEventDef EV_GetFloatKey;
 extern const idEventDef EV_StopSound;
 extern const idEventDef EV_CacheSoundShader;
 
@@ -508,7 +510,9 @@ public:
 	virtual int				GetDefaultSurfaceType( void ) const;
 	virtual void			AddDamageEffect( const trace_t &collision, const idVec3 &velocity, const char *damageDefName );
 	void					AddLocalDamageEffect( jointHandle_t jointNum, const idVec3 &localPoint, const idVec3 &localNormal, const idVec3 &localDir, const idDeclEntityDef *def, const idMaterial *collisionMaterial );
+	void					ClearDamageEffects( void );
 	void					UpdateDamageEffects( void );
+	virtual void			ClearQrayCorpseOverlays( void );
 
 	virtual bool			ClientReceiveEvent( int event, int time, const idBitMsg &msg );
 

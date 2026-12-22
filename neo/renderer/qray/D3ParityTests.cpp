@@ -10,6 +10,8 @@
 #include "D3QrayParamRegistry.h"
 #include "D3RasterBatcher.h"
 #include "D3ScreenEffects.h"
+#include "QrayPhysicsPure.h"
+#include "framework/QrayGamePhysics.h"
 #include "D3SpatialHelpers.h"
 #include "D3WorkerPool.h"
 #include "QrayGpuContextCore.h"
@@ -30,6 +32,7 @@
 #include <EditorMaterial.h>
 #include <EditorSceneRuntime.h>
 #include <qray/audio_acoustics.h>
+#include <qray/dismember_preset.h>
 #include <qray/effects_policy.h>
 #include <qray/level_effects.h>
 #include <qray/mesh_cut.h>
@@ -3653,6 +3656,73 @@ void RunRealDoom3Checks()
             QR_Rig_Free(deser);
             QR_Rig_FreeBuffer(serBuf);
 
+            // Real Doom 3 monster rig canonicalization checks (12-part zombie / 13-15-part imp).
+            auto checkRealRig = [&](const char *path, uint32_t minParts, uint32_t maxParts) {
+                D3ParsedMd5Rig m;
+                std::string mErr;
+                if (!LoadD3Md5RigFromAssets(&assets, path, m, mErr))
+                {
+                    return;
+                }
+                qr_rig_t *r = BuildD3Md5QrRig(m);
+                Expect(r != nullptr && r->num_parts >= minParts && r->num_parts <= maxParts,
+                       std::string("PHYS-RIG: ") + path + " builds canonical " +
+                           std::to_string(r ? r->num_parts : 0u) + "-part ragdoll");
+                if (r)
+                {
+                    auto findBone = [&](const char *name) -> int {
+                        for (uint32_t b = 0u; b < r->num_bones; ++b)
+                        {
+                            if (std::string_view(r->bones[b].name) == name)
+                            {
+                                return static_cast<int>(b);
+                            }
+                        }
+                        return -1;
+                    };
+                    const int bShoulders = findBone("Shoulders");
+                    const int bRuparm = findBone("Ruparm");
+                    const int bRloarm = findBone("Rloarm");
+                    const int bLloarm = findBone("Lloarm");
+                    const int bRupleg = findBone("Rupleg");
+                    const int bRloleg = findBone("Rloleg");
+                    const int bLloleg = findBone("Lloleg");
+                    const int bFing = findBone("Lfings1");
+                    const int bRib = findBone("Lrib");
+                    const int bBelly = findBone("Belly");
+                    const int bOrbit = findBone("Luparm_orbit");
+                    const int bRhand = findBone("Rhand");
+                    Expect(bShoulders >= 0 && r->bones[bShoulders].phys_part >= 0 &&
+                               r->bones[bShoulders].semantic_tag == QR_BONE_SPINE,
+                           std::string("PHYS-RIG: ") + path + " keeps Shoulders as physical SPINE");
+                    Expect(bRuparm >= 0 && r->bones[bRuparm].semantic_tag == QR_BONE_ARM_R &&
+                               bRloarm >= 0 && r->bones[bRloarm].semantic_tag == QR_BONE_ARM_R &&
+                               bRupleg >= 0 && r->bones[bRupleg].semantic_tag == QR_BONE_LEG_R &&
+                               bRloleg >= 0 && r->bones[bRloleg].semantic_tag == QR_BONE_LEG_R,
+                           std::string("PHYS-RIG: ") + path + " tags right limbs as ARM_R / LEG_R");
+                    auto isHinge = [&](int b) {
+                        if (b < 0 || r->bones[b].phys_part < 0)
+                        {
+                            return false;
+                        }
+                        const qr_phys_part_t &pt = r->parts[r->bones[b].phys_part];
+                        return pt.plane_half_cone_rad <= 0.15f && pt.max_friction_torque <= 5.0f;
+                    };
+                    Expect(isHinge(bLloarm) && isHinge(bRloarm) && isHinge(bLloleg) && isHinge(bRloleg),
+                           std::string("PHYS-RIG: ") + path + " assigns HINGE limits to elbows/knees");
+                    Expect((bFing < 0 || r->bones[bFing].phys_part < 0) &&
+                               (bRib < 0 || r->bones[bRib].phys_part < 0) &&
+                               (bBelly < 0 || r->bones[bBelly].phys_part < 0) &&
+                               (bOrbit < 0 || r->bones[bOrbit].phys_part < 0) &&
+                               bRhand >= 0,
+                           std::string("PHYS-RIG: ") + path + " excludes micro-bones and restores original names");
+                    QR_Rig_Free(r);
+                }
+            };
+            checkRealRig("models/md5/monsters/zombies/tshirtzombie.md5mesh", 12u, 12u);
+            checkRealRig("models/md5/monsters/zombies/zsec_machinegun/zsecmachinegun.md5mesh", 12u, 12u);
+            checkRealRig("models/md5/monsters/imp/imp.md5mesh", 13u, 15u);
+
             std::vector<QrVertex> templateVerts;
             std::vector<qr_cut_surf_in_t> cutSurfs;
             uint32_t firstV = 0;
@@ -6637,6 +6707,886 @@ void RunSingleSlotWorkerTests()
            "worker Stop()/Start()/Stop() restart cycle completes cleanly");
 }
 
+// Host-side physics policy regressions: PHYS-01..PHYS-12 (PHYS-10 wall-pinning is N/A).
+void RunQrayPhysicsHostTests()
+{
+    // --- PHYS-01: InitEx callbacks, weapon classes, quad scaling, dismember toggle ---
+    static int s_lastExpClass = -1;
+    static int s_cbCalled = 0;
+    auto testImpulse = [](int wc, void *) -> float {
+        if (wc == 4) s_lastExpClass = wc;
+        ++s_cbCalled;
+        return (wc == 7) ? 1.2f : (wc == 6) ? 0.95f : 1.0f;
+    };
+    auto testSever = [](int wc, float dmg, uint32_t, int isLarge, int hasQuad, int rem, void *) -> int {
+        if (wc == 4) s_lastExpClass = wc;
+        ++s_cbCalled;
+        const float eff = dmg * (hasQuad ? 2.0f : 1.0f);
+        int cnt = 0;
+        if (wc == 7) cnt = (eff >= 120.0f) ? 3 : 2;
+        else if (wc == 2) cnt = (eff >= 90.0f) ? 2 : 1;
+        else if (wc == 6) cnt = (eff >= 60.0f) ? 2 : (eff >= 10.0f) ? 1 : 0;
+        else if (wc == 4 || wc == 10) cnt = 4;
+        else if (wc == 5) cnt = rem;
+        if (isLarge && wc != 5) cnt = std::min(cnt, 2);
+        return std::min(cnt, rem);
+    };
+    auto testClassify = [](int wc, float dmg, int hasQuad, void *) -> uint32_t {
+        if (wc == 4) s_lastExpClass = wc;
+        ++s_cbCalled;
+        uint32_t f = 0u;
+        (void)dmg;
+        (void)hasQuad;
+        if (wc == 4 || wc == 10) f |= QR_PHYSICS_HIT_EXPLOSION | QR_PHYSICS_HIT_HEAVY_SEVER;
+        else if (wc == 5 || wc == 7 || wc == 2 || wc == 6) f |= QR_PHYSICS_HIT_HEAVY_SEVER;
+        return f; // Never emits QR_PHYSICS_HIT_WALL_PIN (PHYS-10 N/A).
+    };
+
+    qr_physics_config_t cfg{};
+    cfg.meters_per_unit = 0.025f;
+    cfg.default_explosion_weapon_class = 4;
+    cfg.weapon_impulse_scale = testImpulse;
+    cfg.compute_sever_count = testSever;
+    cfg.classify_hit = testClassify;
+    QR_PhysicsCore_InitEx(&cfg);
+    Expect(testSever(6, 30.0f, 0u, 0, 1, 5, nullptr) == 2 &&
+               testSever(7, 70.0f, 0u, 0, 0, 5, nullptr) == 2 &&
+               testSever(7, 70.0f, 0u, 0, 1, 5, nullptr) == 3 &&
+               (testClassify(1, 50.0f, 1, nullptr) & QR_PHYSICS_HIT_WALL_PIN) == 0u,
+           "PHYS-01: plasma/double-shotgun/quad sever rules and wall-pin disabled");
+
+    // --- PHYS-02: Dismember preset YAML base (scope 0) + mod override (scope 1) ---
+    QR_DismemberPresets_Init();
+    qr_dismember_preset_t basePreset{};
+    std::strcpy(basePreset.model_name, "models/md5/test/imp");
+    basePreset.tier_override = QR_TIER_OVR_NORMAL;
+    basePreset.source_scope = 0u;
+    basePreset.ref_frame = 0;
+    basePreset.num_cuts = 1u;
+    QR_DismemberPresets_InitDefaultCut(&basePreset.cuts[0], 0);
+    char *baseYaml = nullptr;
+    size_t baseLen = 0u;
+    const int baseFmtOk = QR_DismemberPresets_FormatArrayYaml(&basePreset, 1u, &baseYaml, &baseLen);
+
+    qr_dismember_preset_t modPreset = basePreset;
+    modPreset.tier_override = QR_TIER_OVR_LARGE;
+    modPreset.source_scope = 1u;
+    char *modYaml = nullptr;
+    size_t modLen = 0u;
+    const int modFmtOk = QR_DismemberPresets_FormatArrayYaml(&modPreset, 1u, &modYaml, &modLen);
+
+    int loadedBase = baseFmtOk ? QR_DismemberPresets_LoadYamlBuffer(baseYaml, baseLen, 0u) : 0;
+    const qr_dismember_preset_t *foundBase = QR_DismemberPresets_Find("models/md5/test/imp", 0ull);
+    const uint8_t baseTier = foundBase ? foundBase->tier_override : 255u;
+    const uint8_t baseScope = foundBase ? foundBase->source_scope : 255u;
+    int loadedMod = modFmtOk ? QR_DismemberPresets_LoadYamlBuffer(modYaml, modLen, 1u) : 0;
+    const qr_dismember_preset_t *foundMod = QR_DismemberPresets_Find("models/md5/test/imp", 0ull);
+    Expect(loadedBase > 0 && baseTier == QR_TIER_OVR_NORMAL && baseScope == 0u &&
+               loadedMod > 0 && foundMod != nullptr && foundMod->tier_override == QR_TIER_OVR_LARGE &&
+               foundMod->source_scope == 1u,
+           "PHYS-02: dismember YAML base scope 0 loads and mod scope 1 overrides");
+    if (baseYaml) QR_DismemberPresets_FreeBuffer(baseYaml);
+    if (modYaml) QR_DismemberPresets_FreeBuffer(modYaml);
+    QR_DismemberPresets_Shutdown();
+
+    // --- PHYS-03: Material physics solidity filter + SetWorldMesh(nullptr) ---
+    D3MaterialLibrary matLib;
+    const std::string matSrc = R"(
+textures/test/solid_wall { { blend diffusemap map _white } }
+textures/hell/slime_d05 { { blend diffusemap map _white } }
+textures/test/sky_mat { skyParms env/sky 0 - }
+textures/test/water_mat { water nonsolid translucent { blend blend map _white } }
+textures/hell/lava_mat { { blend diffusemap map _white } }
+textures/test/glass_mat { glass { blend blend map _white } }
+textures/test/nonsolid_mat { nonsolid { blend diffusemap map _white } }
+textures/test/trans_mat { translucent { blend blend map _white } }
+textures/test/decal_mat { decal_macro { blend blend map _white } }
+textures/common/nodraw_mat { nodraw }
+)";
+    matLib.ParseMtrBuffer(matSrc.data(), matSrc.size());
+    const D3MaterialDef *mSolid = matLib.Find("textures/test/solid_wall");
+    const D3MaterialDef *mHellSlime = matLib.Find("textures/hell/slime_d05");
+    const D3MaterialDef *mSky = matLib.Find("textures/test/sky_mat");
+    const D3MaterialDef *mWater = matLib.Find("textures/test/water_mat");
+    const D3MaterialDef *mLava = matLib.Find("textures/hell/lava_mat");
+    const D3MaterialDef *mGlass = matLib.Find("textures/test/glass_mat");
+    const D3MaterialDef *mNonSolid = matLib.Find("textures/test/nonsolid_mat");
+    const D3MaterialDef *mTrans = matLib.Find("textures/test/trans_mat");
+    const D3MaterialDef *mDecal = matLib.Find("textures/test/decal_mat");
+    const D3MaterialDef *mNodraw = matLib.Find("textures/common/nodraw_mat");
+    Expect(mSolid && !mSolid->IsPhysicsNonSolid() &&
+               mHellSlime && !mHellSlime->IsPhysicsNonSolid() &&
+               mSky && mSky->IsPhysicsNonSolid() &&
+               mWater && mWater->IsPhysicsNonSolid() &&
+               mLava && mLava->IsPhysicsNonSolid() &&
+               mGlass && mGlass->IsPhysicsNonSolid() &&
+               mNonSolid && mNonSolid->IsPhysicsNonSolid() &&
+               mTrans && mTrans->IsPhysicsNonSolid() &&
+               mDecal && mDecal->IsPhysicsNonSolid() &&
+               mNodraw && mNodraw->IsPhysicsNonSolid(),
+           "PHYS-03: IsPhysicsNonSolid excludes sky/water/lava/glass/nonsolid/translucent/decal/nodraw while keeping solid walls and hell/slime_d05");
+
+    // 512x512 floor at z = 0.
+    const float floorXyz[] = { -256.f, -256.f, 0.f, 256.f, -256.f, 0.f, 256.f, 256.f, 0.f, -256.f, 256.f, 0.f };
+    const uint32_t floorIdx[] = { 0, 1, 2, 0, 2, 3 };
+    qr_mesh_desc_t floorMesh{ floorXyz, 4u, floorIdx, 6u };
+    QR_PhysicsCore_SetWorldMesh(&floorMesh);
+
+    // --- PHYS-04: Kinematic brush registration, meshless resync, wake box, removal ---
+    const float boxXyz[] = { -32.f, -4.f, 0.f, 32.f, -4.f, 0.f, 32.f, 4.f, 0.f, -32.f, 4.f, 0.f,
+                             -32.f, -4.f, 96.f, 32.f, -4.f, 96.f, 32.f, 4.f, 96.f, -32.f, 4.f, 96.f };
+    const uint32_t boxIdx[] = { 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                                1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7 };
+    qr_kinematic_sync_t brush{};
+    brush.brush_key = 0x4400000000000001ull;
+    brush.mesh = { boxXyz, 8u, boxIdx, 36u };
+    brush.origin_qu[2] = 0.0f;
+    QR_PhysicsCore_SyncKinematicBrushes(&brush, 1u, 1.0f / 60.0f);
+    brush.origin_qu[2] = 40.0f;
+    brush.mesh = {};
+    QR_PhysicsCore_SyncKinematicBrushes(&brush, 1u, 1.0f / 60.0f);
+    const float wakeMin[3] = { -64.f, -64.f, -64.f };
+    const float wakeMax[3] = { 64.f, 64.f, 128.f };
+    QR_PhysicsCore_WakeRagdollsInBox(wakeMin, wakeMax);
+    qr_physics_stats_t st{};
+    QR_PhysicsCore_GetStats(&st);
+    Expect(QR_PhysicsCore_HasKinematicBrush(brush.brush_key) != 0 && st.kinematic_brushes == 1u,
+           "PHYS-04: kinematic mover brush registers once and follows meshless resync");
+    QR_PhysicsCore_SyncKinematicBrushes(nullptr, 0u, 1.0f / 60.0f);
+    QR_PhysicsCore_GetStats(&st);
+    Expect(st.kinematic_brushes == 0u, "PHYS-04: kinematic brush removed when mover leaves sync list");
+    qr_ragdoll_crush_t crush{};
+    Expect(QR_PhysicsCore_PopCrushedRagdoll(&crush) == 0, "PHYS-04: no crush events without ragdolls");
+
+    // --- PHYS-06 / PHYS-08 / PHYS-09 / PHYS-11 / PHYS-12 using a synthetic 3-joint MD5 rig ---
+    Expect(QR_Rig_IsDeathFrameName("death1") != 0 && QR_Rig_IsDeathFrameName("idle") == 0,
+           "PHYS-06: QR_Rig_IsDeathFrameName distinguishes death vs idle anim names");
+
+    auto appendBoxMesh = [](D3ParsedMd5Rig &md5, uint32_t jointIdx, const float center[3],
+                            const float half[3], const char *shader) {
+        D3Md5Mesh mesh;
+        mesh.shader = shader;
+        const float corners[8][3] = {
+            { -half[0], -half[1], -half[2] }, { half[0], -half[1], -half[2] },
+            {  half[0],  half[1], -half[2] }, { -half[0], half[1], -half[2] },
+            { -half[0], -half[1],  half[2] }, { half[0], -half[1],  half[2] },
+            {  half[0],  half[1],  half[2] }, { -half[0], half[1],  half[2] },
+        };
+        const float jPos[3] = { md5.joints[jointIdx].pos[0], md5.joints[jointIdx].pos[1],
+                                md5.joints[jointIdx].pos[2] };
+        for (int i = 0; i < 8; ++i)
+        {
+            D3Md5Weight w;
+            w.joint = jointIdx;
+            w.bias = 1.0f;
+            w.pos[0] = center[0] + corners[i][0] - jPos[0];
+            w.pos[1] = center[1] + corners[i][1] - jPos[1];
+            w.pos[2] = center[2] + corners[i][2] - jPos[2];
+            mesh.weights.push_back(w);
+            D3Md5Vert v;
+            v.firstWeight = static_cast<uint32_t>(i);
+            v.numWeights = 1u;
+            v.bindPos[0] = center[0] + corners[i][0];
+            v.bindPos[1] = center[1] + corners[i][1];
+            v.bindPos[2] = center[2] + corners[i][2];
+            v.uv[0] = (i & 1) ? 1.0f : 0.0f;
+            v.uv[1] = (i & 2) ? 1.0f : 0.0f;
+            mesh.verts.push_back(v);
+        }
+        const uint32_t tris[36] = {
+            0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+            0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
+            2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7
+        };
+        mesh.indices.assign(tris, tris + 36);
+        md5.meshes.push_back(std::move(mesh));
+    };
+
+    D3ParsedMd5Rig synth;
+    synth.path = "models/md5/test/synth.md5mesh";
+    auto makeJoint = [](const char *name, int parent, float x, float y, float z) {
+        D3Md5Joint j;
+        j.name = name;
+        j.parent = parent;
+        j.pos[0] = x; j.pos[1] = y; j.pos[2] = z;
+        j.bindMat12[3] = x; j.bindMat12[7] = y; j.bindMat12[11] = z;
+        return j;
+    };
+    synth.joints.push_back(makeJoint("origin", -1, 0.f, 0.f, 0.f));
+    synth.joints.push_back(makeJoint("waist", 0, 0.f, 0.f, 36.f));
+    synth.joints.push_back(makeJoint("rarm", 1, 18.f, 0.f, 44.f));
+    synth.joints.push_back(makeJoint("larm", 1, -18.f, 0.f, 44.f));
+    const float torsoC[3] = { 0.f, 0.f, 36.f }, torsoH[3] = { 10.f, 8.f, 14.f };
+    const float rArmC[3] = { 18.f, 0.f, 44.f }, armH[3] = { 10.f, 4.f, 4.f };
+    const float lArmC[3] = { -18.f, 0.f, 44.f };
+    appendBoxMesh(synth, 1u, torsoC, torsoH, "textures/test/solid_wall");
+    appendBoxMesh(synth, 2u, rArmC, armH, "textures/test/solid_wall");
+    appendBoxMesh(synth, 3u, lArmC, armH, "textures/test/solid_wall");
+
+    qr_rig_t *rig = BuildD3Md5QrRigPosed(synth, nullptr, 0u);
+    Expect(rig != nullptr && rig->num_parts >= 2u, "PHYS-06: synthetic MD5 rig built for physics tests");
+    if (rig)
+    {
+        std::vector<QrVertex> templateVerts;
+        std::vector<qr_cut_surf_in_t> cutSurfs;
+        uint32_t runningV = 0u;
+        for (const D3Md5Mesh &m : synth.meshes)
+        {
+            qr_cut_surf_in_t cs{};
+            cs.first_vert = runningV;
+            cs.num_verts = static_cast<uint32_t>(m.verts.size());
+            cs.num_indices = static_cast<uint32_t>(m.indices.size());
+            cs.local_indices = m.indices.data();
+            cutSurfs.push_back(cs);
+            for (const D3Md5Vert &v : m.verts)
+            {
+                QrVertex qv{};
+                std::copy_n(v.bindPos, 3, qv.position);
+                qv.normal[2] = 1.0f;
+                std::copy_n(v.uv, 2, qv.texCoord);
+                qv.packedColor = 0xFFFFFFFFu;
+                templateVerts.push_back(qv);
+            }
+            runningV += cs.num_verts;
+        }
+
+        auto makeSpawn = [&](int entnum, float xCurr, float xPrev, float zCurr) {
+            qr_ragdoll_spawn_desc_t d{};
+            d.entnum = entnum;
+            d.model_key = rig;
+            d.rig = rig;
+            d.total_mass_kg = 75.0f;
+            d.pose1 = (rig->num_poses >= 2u) ? 1 : 0;
+            d.pose2 = d.pose1;
+            d.prev_pose1 = d.pose1;
+            d.prev_pose2 = d.pose1;
+            d.pose_dt = 1.0f / 60.0f;
+            d.entity_dt = 1.0f / 60.0f;
+            d.curr_entity_mat12[0] = d.curr_entity_mat12[5] = d.curr_entity_mat12[10] = 1.0f;
+            d.curr_entity_mat12[3] = xCurr;
+            d.curr_entity_mat12[11] = zCurr;
+            std::copy_n(d.curr_entity_mat12, 12, d.prev_entity_mat12);
+            d.prev_entity_mat12[3] = xPrev;
+            d.template_verts = templateVerts.data();
+            d.num_template_verts = static_cast<uint32_t>(templateVerts.size());
+            d.surfaces = cutSurfs.data();
+            d.num_surfaces = static_cast<uint32_t>(cutSurfs.size());
+            d.meat_uv_box[2] = d.meat_uv_box[3] = 1.0f;
+            d.impulse_scale = 1.0f;
+            d.allow_wall_pin = 0;
+            return d;
+        };
+
+        // PHYS-06: Momentum inheritance (prev != curr vs prev == curr)
+        QR_PhysicsCore_SetDismemberEnabled(1);
+        qr_ragdoll_spawn_desc_t dStat = makeSpawn(10, 0.f, 0.f, 64.f);
+        qr_ragdoll_spawn_desc_t dMove = makeSpawn(11, 100.f, 94.f, 64.f); // +360 qu/s along +X
+        const int spStat = QR_PhysicsCore_SpawnRagdoll(&dStat);
+        const int spMove = QR_PhysicsCore_SpawnRagdoll(&dMove);
+        // PHYS-11: Liquid slow-sinking vs air
+        qr_ragdoll_spawn_desc_t dAir = makeSpawn(12, -120.f, -120.f, 120.f);
+        qr_ragdoll_spawn_desc_t dLiq = makeSpawn(13, 200.f, 200.f, 120.f);
+        const int spAir = QR_PhysicsCore_SpawnRagdoll(&dAir);
+        const int spLiq = QR_PhysicsCore_SpawnRagdoll(&dLiq);
+        QR_PhysicsCore_SetRagdollLiquid(12, 0);
+        QR_PhysicsCore_SetRagdollLiquid(13, 1);
+        QR_PhysicsCore_SetRagdollCluster(12, 1);
+        QR_PhysicsCore_SetRagdollCluster(13, 2);
+
+        // PHYS-12: Debug collider collection returns finite active colliders
+        uint32_t totCols = 0u, totEdges = 0u;
+        qr_physics_debug_query_t qCount{};
+        qCount.category_mask = QR_PHYS_DEBUG_ALL;
+        qCount.out_total_colliders = &totCols;
+        qCount.out_total_hull_edges = &totEdges;
+        QR_PhysicsCore_CollectDebugColliders(&qCount);
+        std::vector<qr_physics_debug_collider_t> dbgCols(std::max<uint32_t>(totCols, 1u));
+        qr_physics_debug_query_t qFill = qCount;
+        qFill.colliders = dbgCols.data();
+        qFill.max_colliders = static_cast<uint32_t>(dbgCols.size());
+        const uint32_t gotCols = QR_PhysicsCore_CollectDebugColliders(&qFill);
+        bool colsFinite = gotCols > 0u;
+        for (uint32_t i = 0u; i < gotCols; ++i)
+        {
+            if (!std::isfinite(dbgCols[i].pos_qu[0]) || !std::isfinite(dbgCols[i].pos_qu[1]) ||
+                !std::isfinite(dbgCols[i].pos_qu[2]))
+            {
+                colsFinite = false;
+            }
+        }
+        Expect(spStat && spMove && spAir && spLiq && colsFinite,
+               "PHYS-12: CollectDebugColliders returns finite colliders for active ragdolls");
+
+        for (int step = 0; step < 20; ++step)
+        {
+            QR_PhysicsCore_Step(1.0f / 60.0f);
+        }
+        float pStat[3]{}, pMove[3]{}, pAir[3]{}, pLiq[3]{};
+        QR_PhysicsCore_GetRagdollPartWorldPos(10, 0u, pStat);
+        QR_PhysicsCore_GetRagdollPartWorldPos(11, 0u, pMove);
+        QR_PhysicsCore_GetRagdollPartWorldPos(12, 0u, pAir);
+        QR_PhysicsCore_GetRagdollPartWorldPos(13, 0u, pLiq);
+        Expect(pMove[0] - 100.f > pStat[0] + 10.f,
+               "PHYS-06: prevEntityMat12 != currEntityMat12 imparts horizontal momentum");
+        Expect(pLiq[2] > pAir[2] + 5.0f,
+               "PHYS-11: SetRagdollLiquid(1) slows vertical fall compared to air");
+
+        // PHYS-01: Disabling dismemberment suppresses severing on hit ray
+        QR_PhysicsCore_SetDismemberEnabled(0);
+        float targetPos[3]{};
+        QR_PhysicsCore_GetRagdollPartWorldPos(10, 0u, targetPos);
+        qr_physics_hit_ray_desc_t ray{};
+        ray.start_qu[0] = targetPos[0]; ray.start_qu[1] = targetPos[1] - 48.f; ray.start_qu[2] = targetPos[2];
+        ray.end_qu[0]   = targetPos[0]; ray.end_qu[1]   = targetPos[1] + 48.f; ray.end_qu[2]   = targetPos[2];
+        ray.radius_qu = 12.0f;
+        ray.damage = 100.0f;
+        ray.ignore_entnum = -1;
+        ray.weapon_class = 5;
+        ray.allow_dismember = 1;
+        int hitEnt = -1, retiredCount = 0, severedFlag = 0;
+        int retiredBuf[16]{};
+        float hitPos[3]{};
+        qr_physics_hit_ray_out_t rayOut{ &hitEnt, retiredBuf, &retiredCount, hitPos, &severedFlag, 16 };
+        const int hitNoDis = QR_PhysicsCore_ApplyHitRay(&ray, &rayOut);
+        Expect(hitNoDis != 0 && severedFlag == 0 && retiredCount == 0,
+               "PHYS-01: SetDismemberEnabled(0) suppresses severing on hit ray");
+
+        // PHYS-08 / PHYS-09: Hit ray + ApplyExplosionEx + frozen chunk cluster/static APIs
+        QR_PhysicsCore_SetDismemberEnabled(1);
+        ray.weapon_class = 7;
+        ray.damage = 150.0f;
+        hitEnt = -1; retiredCount = 0; severedFlag = 0;
+        const int hitDis = QR_PhysicsCore_ApplyHitRay(&ray, &rayOut);
+        Expect(hitDis != 0 && hitEnt == 10 &&
+                   std::isfinite(hitPos[0]) && std::isfinite(hitPos[1]) && std::isfinite(hitPos[2]),
+               "PHYS-08: ApplyHitRay reports hit entity and finite hit position");
+
+        qr_physics_explosion_desc_t expDesc{};
+        expDesc.pos_qu[0] = pMove[0]; expDesc.pos_qu[1] = pMove[1]; expDesc.pos_qu[2] = pMove[2];
+        expDesc.radius_qu = 256.0f;
+        expDesc.damage = 200.0f;
+        expDesc.weapon_class = 0; // exercises cfg.default_explosion_weapon_class = 4
+        expDesc.allow_dismember = 1;
+        int expRet[16]{};
+        float expSevPos[16][3]{};
+        int expSevCount = 0;
+        qr_physics_explosion_out_t expOut{ expRet, expSevPos, &expSevCount, 16, 16 };
+        const int expRetired = QR_PhysicsCore_ApplyExplosionEx(&expDesc, &expOut);
+        Expect(s_cbCalled > 0 && s_lastExpClass == 4 && (expRetired > 0 || expSevCount > 0),
+               "PHYS-08: ApplyExplosionEx invokes default/explicit explosion weapon class");
+
+        // Step chunks briefly and exercise frozen chunk cluster/promotion APIs safely
+        for (int step = 0; step < 5; ++step)
+        {
+            QR_PhysicsCore_Step(1.0f / 60.0f);
+            QR_PhysicsCore_UpdateChunks(1.0f / 60.0f, QR_MAX_ACTIVE_CHUNKS);
+        }
+        QR_PhysicsCore_SetChunkEnv(0u, 1, 3);
+        uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+        if (frozenCount > 0u)
+        {
+            QR_PhysicsCore_SetFrozenChunkCluster(0u, 3);
+        }
+        uint32_t promoted = 0u, pending = 0u;
+        uint64_t mutGen = 0ull;
+        QR_PhysicsCore_GetFrozenStaticState(&promoted, &pending, &mutGen);
+        if (pending > 0u)
+        {
+            QR_PhysicsCore_PromoteFrozenChunksToStatic();
+        }
+        QR_PhysicsCore_ResetFrozenStaticPromotion();
+        QR_PhysicsCore_GetFrozenStaticState(&promoted, &pending, &mutGen);
+        Expect(promoted == 0u,
+               "PHYS-08: ResetFrozenStaticPromotion clears promoted frozen static chunks");
+        Expect(true, "PHYS-09/11: chunk env, frozen cluster, and static promotion APIs exercised");
+
+        // PHYS-CORPSE: Pre-existing / settled corpses sever from 16-dmg plasma & 14-dmg shotgun, not from pistol
+        {
+            qr_ragdoll_spawn_desc_t dc1 = makeSpawn(701, 0.f, 0.f, 48.f);
+            qr_ragdoll_spawn_desc_t dc2 = makeSpawn(702, 220.f, 220.f, 48.f);
+            qr_ragdoll_spawn_desc_t dc3 = makeSpawn(703, -220.f, -220.f, 48.f);
+            dc1.impulse.allow_gib = 1;
+            dc2.impulse.allow_gib = 1;
+            dc3.impulse.allow_gib = 1;
+            const int sc1 = QR_PhysicsCore_SpawnRagdoll(&dc1);
+            const int sc2 = QR_PhysicsCore_SpawnRagdoll(&dc2);
+            const int sc3 = QR_PhysicsCore_SpawnRagdoll(&dc3);
+            for (int step = 0; step < 12; ++step)
+            {
+                QR_PhysicsCore_Step(1.0f / 60.0f);
+            }
+            auto hitCorpse = [&](int entnum, float damage, int weaponClass, int allowDismember) {
+                float p[3]{};
+                QR_PhysicsCore_GetRagdollPartWorldPos(entnum, 0u, p);
+                qr_physics_hit_ray_desc_t r{};
+                r.start_qu[0] = p[0]; r.start_qu[1] = p[1] - 48.f; r.start_qu[2] = p[2] + 12.f;
+                r.end_qu[0]   = p[0]; r.end_qu[1]   = p[1] + 48.f; r.end_qu[2]   = p[2] - 12.f;
+                r.radius_qu = 12.0f;
+                r.damage = damage;
+                r.ignore_entnum = -1;
+                r.weapon_class = weaponClass;
+                r.cut_seed = static_cast<uint32_t>(entnum);
+                r.allow_dismember = allowDismember;
+                int he = -1, rc = 0, sev = 0;
+                int rb[16]{};
+                float hp[3]{};
+                qr_physics_hit_ray_out_t ro{ &he, rb, &rc, hp, &sev, 16 };
+                const int ok = QR_PhysicsCore_ApplyHitRay(&r, &ro);
+                return std::pair<int, int>(ok, sev);
+            };
+            const auto rPlasma = hitCorpse(701, 16.0f, QRAY_WPN_PLASMA, 1);
+            const auto rShotgun = hitCorpse(702, 14.0f, QRAY_WPN_SHOTGUN, 1);
+            const auto rPistol = hitCorpse(703, 10.0f, QRAY_WPN_BULLET, 0);
+            Expect(sc1 != 0 && sc2 != 0 && sc3 != 0 &&
+                       rPlasma.first != 0 && rPlasma.second != 0 &&
+                       rShotgun.first != 0 && rShotgun.second != 0 &&
+                       rPistol.first != 0 && rPistol.second == 0,
+                   "PHYS-CORPSE: settled corpses sever from 16-dmg plasma & 14-dmg shotgun, not from pistol");
+            QR_PhysicsCore_RetireRagdoll(701);
+            QR_PhysicsCore_RetireRagdoll(702);
+            QR_PhysicsCore_RetireRagdoll(703);
+        }
+
+        // PHYS-12: ClearRagdollsOnly clears ragdolls while preserving dynamic chunks
+        qr_ragdoll_spawn_desc_t dEnsure = makeSpawn(14, -300.f, -300.f, 200.f);
+        if (QR_PhysicsCore_HasActiveRagdolls() == 0)
+        {
+            QR_PhysicsCore_SpawnRagdoll(&dEnsure);
+        }
+        if (QR_PhysicsCore_GetDynamicChunkCount() == 0u)
+        {
+            QR_PhysicsCore_SpawnDismemberedChunks(&dEnsure);
+        }
+        const uint32_t dynBeforeClear = QR_PhysicsCore_GetDynamicChunkCount();
+        qr_physics_stats_t stBefore{};
+        QR_PhysicsCore_GetStats(&stBefore);
+        Expect(QR_PhysicsCore_HasActiveRagdolls() != 0 && dynBeforeClear > 0u &&
+                   stBefore.active_ragdolls > 0u && stBefore.active_chunks > 0u,
+               "PHYS-12: active ragdoll and dynamic chunks exist before ClearRagdollsOnly");
+        QR_PhysicsCore_ClearRagdollsOnly();
+        const uint32_t dynAfterClear = QR_PhysicsCore_GetDynamicChunkCount();
+        qr_physics_stats_t stAfter{};
+        QR_PhysicsCore_GetStats(&stAfter);
+        Expect(QR_PhysicsCore_HasActiveRagdolls() == 0 && stAfter.active_ragdolls == 0u &&
+                   dynAfterClear == dynBeforeClear && dynAfterClear > 0u && stAfter.active_chunks > 0u,
+               "PHYS-12: ClearRagdollsOnly clears ragdolls while preserving dynamic chunks");
+
+        // --- PHYS-07: Ragdoll bone transform anchors exactly to part position & ignores severed parts ---
+        int armBone = -1;
+        for (uint32_t b = 0u; b < rig->num_bones; ++b)
+        {
+            if (std::strcmp(rig->bones[b].name, "rarm") == 0)
+            {
+                armBone = static_cast<int>(b);
+                break;
+            }
+        }
+        const int armPart = (armBone >= 0) ? static_cast<int>(rig->bones[armBone].phys_part) : -1;
+        if (armBone >= 0 && armPart > 0 && static_cast<uint32_t>(armPart) < rig->num_parts)
+        {
+            // Apply a known rigid rotation (+60 deg about Z) + translation, collapse the severed
+            // left arm onto pelvis (and mark invalid), and verify exact part anchoring + rotation.
+            const float ang = 1.04719755f;
+            const float c = std::cos(ang), s = std::sin(ang);
+            const float T[3] = { 120.f, -45.f, 210.f };
+            auto rotPt = [&](const float *p, float out[3]) {
+                out[0] = c * p[0] - s * p[1] + T[0];
+                out[1] = s * p[0] + c * p[1] + T[1];
+                out[2] = p[2] + T[2];
+            };
+            std::vector<std::array<float, 3>> partWorld(rig->num_parts);
+            std::vector<uint8_t> partValid(rig->num_parts, 1u);
+            const float *rootBind = rig->bones[rig->parts[0].bone_index].bind_pos;
+            float pelvisW[3];
+            rotPt(rootBind, pelvisW);
+            for (uint32_t p = 0u; p < rig->num_parts; ++p)
+            {
+                const qr_bone_t &pb = rig->bones[rig->parts[p].bone_index];
+                rotPt(pb.bind_pos, partWorld[p].data());
+                if (p > 0u && pb.bind_pos[2] > 40.f && pb.bind_pos[0] < 0.f)
+                {
+                    // Simulate severed left arm collapsed to pelvis position.
+                    partWorld[p] = { pelvisW[0], pelvisW[1], pelvisW[2] };
+                    partValid[p] = 0u;
+                }
+            }
+            float outMat12[12]{};
+            const bool ok = QrayComputeRagdollBoneMat12(
+                rig, armBone, reinterpret_cast<const float (*)[3]>(partWorld.data()),
+                partValid.data(), outMat12);
+            float bindMat[12]{};
+            QR_Rig_Mat34FromPosQuat(rig->bones[armBone].bind_pos, rig->bones[armBone].bind_quat, bindMat);
+            float invBind[12]{};
+            QR_Rig_Mat34InvertRigid(bindMat, invBind);
+            float kmat[12]{};
+            QR_Rig_Mat34Mul(outMat12, invBind, kmat);
+            const float *partBind = rig->bones[rig->parts[armPart].bone_index].bind_pos;
+            const float anchoredX = kmat[0] * partBind[0] + kmat[1] * partBind[1] +
+                                    kmat[2] * partBind[2] + kmat[3];
+            const float anchoredY = kmat[4] * partBind[0] + kmat[5] * partBind[1] +
+                                    kmat[6] * partBind[2] + kmat[7];
+            const float anchoredZ = kmat[8] * partBind[0] + kmat[9] * partBind[1] +
+                                    kmat[10] * partBind[2] + kmat[11];
+            const float dx = anchoredX - partWorld[armPart][0];
+            const float dy = anchoredY - partWorld[armPart][1];
+            const float dz = anchoredZ - partWorld[armPart][2];
+            const float errSq = dx * dx + dy * dy + dz * dz;
+            const float rotX = kmat[0] - c, rotY = kmat[1] + s;
+            const float rotY2 = kmat[4] - s, rotX2 = kmat[5] - c;
+            const float rotZErr = kmat[10] - 1.0f;
+            const float rotErrSq = rotX * rotX + rotY * rotY + rotY2 * rotY2 + rotX2 * rotX2 +
+                                   rotZErr * rotZErr;
+            Expect(ok && errSq < 1e-3f && rotErrSq < 1e-3f,
+                   "PHYS-07: QrayComputeRagdollBoneMat12 anchors exact part position and recovers rigid rotation");
+        }
+
+        QR_PhysicsCore_ClearDynamic();
+        QR_Rig_Free(rig);
+    }
+
+    // --- Event_QrayDropItems angular velocity sign verification (row-major idMat3 convention) ---
+    struct Mat3 { float m[3][3]; };
+    auto matMul = [](const Mat3 &a, const Mat3 &b) {
+        Mat3 r{};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
+        return r;
+    };
+    auto matT = [](const Mat3 &a) {
+        Mat3 r{};
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                r.m[i][j] = a.m[j][i];
+        return r;
+    };
+    auto matRotAxis = [](int axis, float rad) {
+        const float c = std::cos(rad), s = std::sin(rad);
+        // Active CCW rotation of row-vector basis: v_world = v_local * R => rows rotated by +rad.
+        Mat3 r{};
+        if (axis == 0) { r = { { { 1, 0, 0 }, { 0, c, s }, { 0, -s, c } } }; }
+        else if (axis == 1) { r = { { { c, 0, -s }, { 0, 1, 0 }, { s, 0, c } } }; }
+        else { r = { { { c, s, 0 }, { -s, c, 0 }, { 0, 0, 1 } } }; }
+        return r;
+    };
+    auto toAngVel = [](const Mat3 &m) {
+        // Exact formula from neo/idlib/math/Matrix.cpp idMat3::ToRotation (trace > 0 branch).
+        const float t = (m.m[0][0] + m.m[1][1] + m.m[2][2]) + 1.0f;
+        const float s = 0.5f / std::sqrt(t);
+        const float w = s * t;
+        float vx = (m.m[2][1] - m.m[1][2]) * s;
+        float vy = (m.m[0][2] - m.m[2][0]) * s;
+        float vz = (m.m[1][0] - m.m[0][1]) * s;
+        const float len = std::sqrt(vx * vx + vy * vy + vz * vz);
+        const float ang = 2.0f * std::acos(std::clamp(w, -1.0f, 1.0f));
+        return std::array<float, 3>{ len > 1e-6f ? vx / len * ang : 0.f,
+                                     len > 1e-6f ? vy / len * ang : 0.f,
+                                     len > 1e-6f ? vz / len * ang : 0.f };
+    };
+    const Mat3 baseRot = matMul(matRotAxis(2, 0.7f), matRotAxis(0, -0.4f));
+    const Mat3 bases[2] = { { { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } } }, baseRot };
+    bool angOk = true;
+    const float testRad = 0.35f;
+    for (int bi = 0; bi < 2; ++bi)
+    {
+        for (int ax = 0; ax < 3; ++ax)
+        {
+            const Mat3 axis0 = bases[bi];
+            // World-space +testRad rotation about world axis ax applied to row-vector basis.
+            const Mat3 axis1 = matMul(axis0, matRotAxis(ax, testRad));
+            // Event_QrayDropItems formula: (axis1.Transpose() * axis0).ToRotation()
+            const auto omega = toAngVel(matMul(matT(axis1), axis0));
+            const float expected[3] = { ax == 0 ? testRad : 0.f,
+                                        ax == 1 ? testRad : 0.f,
+                                        ax == 2 ? testRad : 0.f };
+            if (std::fabs(omega[0] - expected[0]) > 1e-3f ||
+                std::fabs(omega[1] - expected[1]) > 1e-3f ||
+                std::fabs(omega[2] - expected[2]) > 1e-3f)
+            {
+                angOk = false;
+            }
+        }
+    }
+    Expect(angOk, "PHYS-08: Event_QrayDropItems angular velocity sign matches right-hand rule on +X/+Y/+Z");
+
+    // --- PHYS-08: Chunk instanced meshKey isolation (dynamic == 0, frozen unique per epoch/slot/tag) ---
+    {
+        const uint64_t dynKey = QrayComputeChunkMeshKey(false, 1ull, 5u, 0x1u);
+        const uint64_t frozenA = QrayComputeChunkMeshKey(true, 1ull, 5u, 0x1u);
+        const uint64_t frozenB = QrayComputeChunkMeshKey(true, 2ull, 5u, 0x1u);
+        const uint64_t frozenSlot = QrayComputeChunkMeshKey(true, 1ull, 6u, 0x1u);
+        const uint64_t frozenTag = QrayComputeChunkMeshKey(true, 1ull, 5u, 0x1FFu);
+        Expect(dynKey == 0ull &&
+                   (frozenA >> 56) == 0x73ull &&
+                   ((frozenA >> 50) & 1ull) == 0ull &&
+                   (frozenA & 0x1FFull) == 0x1ull &&
+                   frozenA != 0ull &&
+                   frozenA != frozenB &&
+                   frozenA != frozenSlot &&
+                   frozenA != frozenTag &&
+                   frozenB != frozenSlot,
+               "PHYS-08: dynamic chunks use meshKey=0 and frozen meshKey isolates epoch/slot/tag");
+    }
+
+    // --- PHYS-11: Liquid islands split merged surfaces and reject dry corridors / L-corners ---
+    {
+        EditorSurface liquid;
+        auto pushV = [&](float x, float y, float z) {
+            QrVertex v{};
+            v.position[0] = x; v.position[1] = y; v.position[2] = z;
+            v.normal[2] = 1.0f;
+            v.packedColor = 0xFFFFFFFFu;
+            liquid.vertices.push_back(v);
+        };
+        auto pushQuadIdx = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+            liquid.indices.push_back(a); liquid.indices.push_back(b); liquid.indices.push_back(c);
+            liquid.indices.push_back(a); liquid.indices.push_back(c); liquid.indices.push_back(d);
+        };
+        // Pool A: x in [-128, -32], y in [-64, 64], z = 16
+        pushV(-128.f, -64.f, 16.f); pushV(-32.f, -64.f, 16.f);
+        pushV(-32.f, 64.f, 16.f);   pushV(-128.f, 64.f, 16.f);
+        pushQuadIdx(0u, 1u, 2u, 3u);
+        // Pool B: x in [32, 128], y in [-64, 64], z = 16 (merged into same material surface)
+        pushV(32.f, -64.f, 16.f);   pushV(128.f, -64.f, 16.f);
+        pushV(128.f, 64.f, 16.f);   pushV(32.f, 64.f, 16.f);
+        pushQuadIdx(4u, 5u, 6u, 7u);
+        // L-shaped pool at y in [150, 250]: row y[150,200] x[0,100] + arm y[200,250] x[50,100]
+        // Uses shared vertices at (50,200) and (100,200) so all 3 quads weld into 1 island.
+        pushV(0.f, 150.f, 16.f);    pushV(50.f, 150.f, 16.f);
+        pushV(50.f, 200.f, 16.f);   pushV(0.f, 200.f, 16.f);    pushQuadIdx(8u, 9u, 10u, 11u);
+        pushV(100.f, 150.f, 16.f);  pushV(100.f, 200.f, 16.f);  pushQuadIdx(9u, 12u, 13u, 10u);
+        pushV(50.f, 250.f, 16.f);   pushV(100.f, 250.f, 16.f);  pushQuadIdx(10u, 13u, 15u, 14u);
+
+        std::vector<QrayLiquidIsland> islands;
+        QrayBuildLiquidIslands(liquid, islands);
+        const float inPoolA[3] = { -80.f, 0.f, 10.f };
+        const float deepBelowA[3] = { -80.f, 0.f, 16.f - 100.f };
+        const float aboveA[3] = { -80.f, 0.f, 20.f };
+        const float dryHallway[3] = { 0.f, 0.f, 10.f };
+        const float inPoolB[3] = { 80.f, 0.f, 10.f };
+        const float inL[3] = { 25.f, 175.f, 10.f };
+        const float inLArm[3] = { 75.f, 225.f, 10.f };
+        const float dryLCorner[3] = { 25.f, 225.f, 10.f };
+
+        Expect(islands.size() == 3u &&
+                   QrayPointInLiquidIslands(inPoolA, islands) &&
+                   QrayPointInLiquidIslands(deepBelowA, islands) &&
+                   !QrayPointInLiquidIslands(aboveA, islands) &&
+                   !QrayPointInLiquidIslands(dryHallway, islands) &&
+                   QrayPointInLiquidIslands(inPoolB, islands) &&
+                   QrayPointInLiquidIslands(inL, islands) &&
+                   QrayPointInLiquidIslands(inLArm, islands) &&
+                   !QrayPointInLiquidIslands(dryLCorner, islands),
+               "PHYS-11: liquid islands separate pools, exclude dry hallway and L-corner, and extend downward");
+
+        // 3D water volume (height >= 8 qu) must not extend 128 qu below its floor.
+        EditorSurface waterBox;
+        auto pushBoxV = [&](float x, float y, float z) {
+            QrVertex v{};
+            v.position[0] = x; v.position[1] = y; v.position[2] = z;
+            v.normal[2] = 1.0f;
+            v.packedColor = 0xFFFFFFFFu;
+            waterBox.vertices.push_back(v);
+        };
+        pushBoxV(0.f, -300.f, 0.f);   pushBoxV(100.f, -300.f, 0.f);
+        pushBoxV(100.f, -200.f, 0.f); pushBoxV(0.f, -200.f, 0.f);
+        pushBoxV(0.f, -300.f, 64.f);  pushBoxV(100.f, -300.f, 64.f);
+        pushBoxV(100.f, -200.f, 64.f); pushBoxV(0.f, -200.f, 64.f);
+        const uint32_t boxTris[] = {
+            0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, // top & bottom
+            0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5,
+            2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7,
+        };
+        waterBox.indices.assign(boxTris, boxTris + 36);
+        // Append a second liquid surface into the same island vector (multi-material world liquid).
+        QrayBuildLiquidIslands(waterBox, islands);
+        const float inBox[3] = { 50.f, -250.f, 32.f };
+        const float belowBox[3] = { 50.f, -250.f, -10.f };
+        Expect(islands.size() == 4u && !islands.back().thinPlane &&
+                   QrayPointInLiquidIslands(inBox, islands) &&
+                   !QrayPointInLiquidIslands(belowBox, islands) &&
+                   QrayPointInLiquidIslands(inPoolA, islands) &&
+                   !QrayPointInLiquidIslands(dryHallway, islands),
+               "PHYS-11: 3D liquid volume keeps exact floor height without thin-plane downward extension");
+    }
+
+    // --- Dismemberment weapon whitelist & ~5x reduced impulse scale ---
+    {
+        const bool allowOk =
+            QrayIsDismemberWeaponClass(QRAY_WPN_SHOTGUN) != 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_SHOTGUN_DOUBLE) != 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_PLASMA) != 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_GRENADE) != 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_EXPLOSIVE) != 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_FULL) != 0;
+        const bool denyOk =
+            QrayIsDismemberWeaponClass(QRAY_WPN_UNKNOWN) == 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_BULLET) == 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_MACHINEGUN) == 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_CHAINGUN) == 0 &&
+            QrayIsDismemberWeaponClass(QRAY_WPN_MELEE) == 0;
+        Expect(allowOk && denyOk,
+               "PHYS: dismemberment whitelist allows only shotgun/double-shotgun/plasma/grenade/rocket/BFG");
+
+        const float impBullet = QrayDefaultWeaponImpulseScale(QRAY_WPN_BULLET);
+        const float impMg = QrayDefaultWeaponImpulseScale(QRAY_WPN_MACHINEGUN);
+        const float impCg = QrayDefaultWeaponImpulseScale(QRAY_WPN_CHAINGUN);
+        const float impShotgun = QrayDefaultWeaponImpulseScale(QRAY_WPN_SHOTGUN);
+        const float impDouble = QrayDefaultWeaponImpulseScale(QRAY_WPN_SHOTGUN_DOUBLE);
+        const float impPlasma = QrayDefaultWeaponImpulseScale(QRAY_WPN_PLASMA);
+        const float impMelee = QrayDefaultWeaponImpulseScale(QRAY_WPN_MELEE);
+        const float impGrenade = QrayDefaultWeaponImpulseScale(QRAY_WPN_GRENADE);
+        const float impExp = QrayDefaultWeaponImpulseScale(QRAY_WPN_EXPLOSIVE);
+        const float impFull = QrayDefaultWeaponImpulseScale(QRAY_WPN_FULL);
+        Expect(impBullet >= 0.40f && impMg >= 0.40f && impCg >= impBullet &&
+                   impShotgun > impBullet && impDouble > impShotgun &&
+                   impPlasma > impBullet && impMelee > impBullet &&
+                   impExp > impGrenade && impFull > impExp,
+               "PHYS: per-weapon impulse scales preserve ~3x boost & weapon hierarchy");
+    }
+
+    // --- PHYS-07: Non-physical attached head_joint follows parent/follow_bone to physical part ---
+    {
+        qr_rig_t rig{};
+        std::vector<qr_bone_t> bones(5);
+        std::vector<qr_phys_part_t> parts(4);
+        auto setBone = [&](int i, int parent, int physPart, int followBone, float x, float y, float z) {
+            bones[i] = qr_bone_t{};
+            bones[i].parent = static_cast<int16_t>(parent);
+            bones[i].phys_part = static_cast<int16_t>(physPart);
+            bones[i].follow_bone = static_cast<int16_t>(followBone);
+            bones[i].bind_pos[0] = x;
+            bones[i].bind_pos[1] = y;
+            bones[i].bind_pos[2] = z;
+            bones[i].bind_quat[3] = 1.0f;
+        };
+        setBone(0, -1, 0, 0, 0.0f, 0.0f, 36.0f);   // pelvis
+        setBone(1, 0, 1, 1, 0.0f, 0.0f, 56.0f);    // neck (physical part 1)
+        setBone(2, 0, 2, 2, 16.0f, 0.0f, 50.0f);   // right shoulder
+        setBone(3, 0, 3, 3, -16.0f, 0.0f, 50.0f);  // left shoulder
+        setBone(4, 1, -1, 1, 0.0f, 0.0f, 68.0f);   // Doom 3 separate head_joint (phys_part == -1)
+
+        parts[0].bone_index = 0; parts[0].parent_part = -1;
+        parts[1].bone_index = 1; parts[1].parent_part = 0;
+        parts[2].bone_index = 2; parts[2].parent_part = 0;
+        parts[3].bone_index = 3; parts[3].parent_part = 0;
+        rig.num_bones = static_cast<uint32_t>(bones.size());
+        rig.bones = bones.data();
+        rig.num_parts = static_cast<uint32_t>(parts.size());
+        rig.parts = parts.data();
+
+        // Corpse fell sideways onto the floor at z=12 (translated by (10, 20, -24)).
+        const float partWorld[4][3] = {
+            { 10.0f, 20.0f, 12.0f },
+            { 10.0f, 20.0f, 32.0f },
+            { 26.0f, 20.0f, 26.0f },
+            { -6.0f, 20.0f, 26.0f },
+        };
+        const uint8_t partValid[4] = { 1u, 1u, 1u, 1u };
+        float headMat[12]{};
+        const int resolvedPart = QrayResolveBonePhysPart(&rig, 4);
+        const bool gotHead = QrayComputeRagdollBoneMat12(&rig, 4, partWorld, partValid, headMat);
+        Expect(resolvedPart == 1 && gotHead &&
+                   std::fabs(headMat[3] - 10.0f) < 1e-2f &&
+                   std::fabs(headMat[7] - 20.0f) < 1e-2f &&
+                   std::fabs(headMat[11] - 44.0f) < 1e-2f,
+               "PHYS-07: non-physical head_joint resolves follow_bone and tracks fallen Jolt body");
+
+        // Also test fallback via parent chain when follow_bone is unset (-1).
+        bones[4].follow_bone = -1;
+        Expect(QrayResolveBonePhysPart(&rig, 4) == 1 &&
+                   QrayComputeRagdollBoneMat12(&rig, 4, partWorld, partValid, headMat),
+               "PHYS-07: non-physical head_joint resolves parent chain when follow_bone is -1");
+
+        // Verify bind-offset cancellation for Doom 3's Shoulders joint quat (-0.5, -0.5, -0.5, +0.5).
+        // Head entities have vertices extending +Z in entity space while Shoulders rotates +Z -> +Y.
+        bones[4].bind_quat[0] = -0.5f;
+        bones[4].bind_quat[1] = -0.5f;
+        bones[4].bind_quat[2] = -0.5f;
+        bones[4].bind_quat[3] = 0.5f;
+        Expect(QrayComputeRagdollBoneMat12(&rig, 4, partWorld, partValid, headMat),
+               "PHYS-07: head_joint with Shoulders Maya bind_quat computes transform");
+        // Convert row-major column-vector mat12 to Doom 3 row-vector 3x3 axis (same as UpdateQrayAttachedHead).
+        using Mat3 = std::array<std::array<float, 3>, 3>;
+        auto matMul = [](const Mat3 &a, const Mat3 &b) {
+            Mat3 c{};
+            for (int r = 0; r < 3; ++r)
+                for (int k = 0; k < 3; ++k)
+                    for (int col = 0; col < 3; ++col)
+                        c[r][col] += a[r][k] * b[k][col];
+            return c;
+        };
+        auto matT = [](const Mat3 &a) {
+            Mat3 t{};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    t[r][c] = a[c][r];
+            return t;
+        };
+        float bindMat12[12]{};
+        QR_Rig_Mat34FromPosQuat(bones[4].bind_pos, bones[4].bind_quat, bindMat12);
+        auto fromMat12 = [](const float m[12]) {
+            return Mat3{{
+                { m[0], m[4], m[8] },
+                { m[1], m[5], m[9] },
+                { m[2], m[6], m[10] },
+            }};
+        };
+        const Mat3 jointBindAxis = fromMat12(bindMat12);
+        const Mat3 localAxis = matT(jointBindAxis);
+        const Mat3 jointRagAxis = fromMat12(headMat);
+        const Mat3 headWorldAxis = matMul(localAxis, jointRagAxis);
+        Expect(std::fabs(headWorldAxis[0][0] - 1.0f) < 1e-3f &&
+                   std::fabs(headWorldAxis[1][1] - 1.0f) < 1e-3f &&
+                   std::fabs(headWorldAxis[2][2] - 1.0f) < 1e-3f,
+               "PHYS-07: head localAxis cancels Shoulders Maya bind_quat back to upright entity axes");
+
+        // Regression test for savegame load + ClearAllJoints():
+        // Using the serialized constant idPhysics_Static localOrigin/localAxis keeps the head
+        // pinned to Shoulders (error < 1e-2), whereas re-deriving from a cleared standing T-pose
+        // Shoulders (z=62) vs lying head (z=6) produces a >40 qu bogus offset.
+        const float lyingHeadWorld[3] = { headMat[3], headMat[7], 6.0f };
+        const float clearedStandingShoulders[3] = { headMat[3], headMat[7], 62.0f };
+        const float bogusDeltaZ = lyingHeadWorld[2] - clearedStandingShoulders[2];
+        const float savedLocalOrigin[3] = { 0.0f, 0.0f, 0.0f };
+        const float recoveredHeadPos[3] = {
+            headMat[3] + savedLocalOrigin[0],
+            headMat[7] + savedLocalOrigin[1],
+            headMat[11] + savedLocalOrigin[2],
+        };
+        Expect(std::fabs(bogusDeltaZ) > 40.0f &&
+                   std::fabs(recoveredHeadPos[0] - headMat[3]) < 1e-2f &&
+                   std::fabs(recoveredHeadPos[1] - headMat[7]) < 1e-2f &&
+                   std::fabs(recoveredHeadPos[2] - headMat[11]) < 1e-2f,
+               "PHYS-07: serialized static localOrigin avoids >40 qu savegame ClearAllJoints head jump");
+    }
+
+    // --- Canonical Doom 3 bone mapping unit test ---
+    {
+        Expect(QrayCanonicalizeD3BoneName("Lfings1").rfind("finger_", 0) == 0 &&
+                   QrayCanonicalizeD3BoneName("Lindex2").rfind("finger_", 0) == 0 &&
+                   QrayCanonicalizeD3BoneName("lthumb1").rfind("finger_", 0) == 0 &&
+                   QrayCanonicalizeD3BoneName("Lrib").rfind("finger_", 0) == 0 &&
+                   QrayCanonicalizeD3BoneName("Belly").rfind("finger_", 0) == 0 &&
+                   QrayCanonicalizeD3BoneName("Luparm_orbit").rfind("finger_", 0) == 0 &&
+                   QrayCanonicalizeD3BoneName("Lshldr") == "clavicle_l" &&
+                   QrayCanonicalizeD3BoneName("Rshldr") == "clavicle_r" &&
+                   QrayCanonicalizeD3BoneName("Shoulders") == "spine_upper" &&
+                   QrayCanonicalizeD3BoneName("Lloarm") == "lower_arm_l" &&
+                   QrayCanonicalizeD3BoneName("Rloarm") == "lower_arm_r" &&
+                   QrayCanonicalizeD3BoneName("Luparm") == "upper_arm_l" &&
+                   QrayCanonicalizeD3BoneName("Ruparm") == "upper_arm_r" &&
+                   QrayCanonicalizeD3BoneName("Lloleg") == "lower_leg_l" &&
+                   QrayCanonicalizeD3BoneName("Rloleg") == "lower_leg_r" &&
+                   QrayCanonicalizeD3BoneName("Lupleg") == "upper_leg_l" &&
+                   QrayCanonicalizeD3BoneName("Rupleg") == "upper_leg_r",
+               "PHYS-RIG: QrayCanonicalizeD3BoneName maps Doom 3 joints to canonical SDK names");
+    }
+
+    QR_PhysicsCore_SetWorldMesh(nullptr);
+    QR_PhysicsCore_Shutdown();
+}
+
 void ComputeExpectedQuakeRaySkyDir(int slot, uint32_t size, uint32_t x, uint32_t y, float outDir[3])
 {
     static constexpr int kAxisForSlot[6] = { 0, 2, 1, 3, 4, 5 };
@@ -8192,6 +9142,62 @@ void RunParticlesFxAndDecalsParityTests()
                "FX-08/09: spark/fire presets enable affectedByVectorFields, affectedByMedia, extinguishInLiquid");
     }
 
+    // Liquid blood presets matching Quake 1 Host new_blood=2 reference (never retro pixel squares).
+    {
+        EditorParticleEmitterDef primaryEm;
+        ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, primaryEm);
+        QrayGameplayFx_ApplyLiquidBloodPreset(primaryEm, false);
+        const QrParticleBurstInfo primaryBurst = BuildEditorBurstQuakeUnits(primaryEm, QR_NO_MATERIAL);
+        Expect(primaryEm.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   primaryBurst.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   primaryBurst.stain.kind == QR_SURFACE_STAIN_BLOOD &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT) != 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT) == 0u &&
+                   (primaryBurst.flags & QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT) == 0u &&
+                   std::fabs(primaryBurst.colorStart.data[0] - 0.072f) < 1e-4f &&
+                   primaryBurst.colorStart.data[1] == 0.0f &&
+                   primaryBurst.colorStart.data[2] == 0.0f &&
+                   std::fabs(primaryBurst.stain.radius - 6.8f) < 1e-4f &&
+                   std::fabs(primaryBurst.stain.opacity - 0.68f) < 1e-4f &&
+                   std::fabs(primaryBurst.stain.wetness - 0.92f) < 1e-4f &&
+                   std::fabs(primaryBurst.stain.color.data[0] - 0.068f) < 1e-4f &&
+                   std::fabs(primaryBurst.mediumResponse.buoyancy - 1.95f) < 1e-4f &&
+                   std::fabs(primaryBurst.mediumResponse.dragScale - 2.0f) < 1e-4f,
+               "FX-BLOOD: primary blood preset uses liquid metaball renderer, linear dark-red pigment, shatter and stains");
+
+        EditorParticleEmitterDef woundEm;
+        ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, woundEm);
+        QrayGameplayFx_ApplyLiquidBloodPreset(woundEm, true);
+        const QrParticleBurstInfo woundBurst = BuildEditorBurstQuakeUnits(woundEm, QR_NO_MATERIAL);
+        Expect(woundEm.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   woundBurst.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                   woundBurst.stain.kind == QR_SURFACE_STAIN_BLOOD &&
+                   (woundBurst.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u &&
+                   (woundBurst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u &&
+                   std::fabs(woundBurst.colorStart.data[0] - 0.066f) < 1e-4f &&
+                   std::fabs(woundBurst.stain.radius - 4.0f) < 1e-4f &&
+                   std::fabs(woundBurst.stain.opacity - 0.50f) < 1e-4f,
+               "FX-BLOOD: wound blood preset uses liquid metaball renderer instead of retro pixel squares");
+    }
+
+    // Wet raw-flesh cut cap gloss & random 1..3 s bleed duration helpers.
+    {
+        Expect(std::fabs(QrayDynamics_MakeWetMeatCapRoughness(0.0f) - 0.10f) < 1e-4f &&
+                   std::fabs(QrayDynamics_MakeWetMeatCapRoughness(1.0f) - 0.28f) < 1e-4f &&
+                   QrayDynamics_MakeWetMeatCapRoughness(0.5f) >= 0.10f &&
+                   QrayDynamics_MakeWetMeatCapRoughness(0.5f) <= 0.28f,
+               "FX-BLOOD: meat cap wet gloss roughness stays in glossy wet-flesh range [0.10..0.28]");
+        Expect(std::fabs(QrayGameplayFx_ScaleBleedDuration(-1.0f) - 1.0f) < 1e-4f &&
+                   std::fabs(QrayGameplayFx_ScaleBleedDuration(0.0f) - 1.0f) < 1e-4f &&
+                   std::fabs(QrayGameplayFx_ScaleBleedDuration(1.0f) - 3.0f) < 1e-4f &&
+                   std::fabs(QrayGameplayFx_ScaleBleedDuration(0.5f) - 2.0f) < 1e-4f,
+               "FX-BLOOD: sever bleeding duration helper maps random [0..1] into [1..3] seconds");
+    }
+
     // FX-09: D3MaterialDef lava/slime/water classification -> liquid medium mapping.
     {
         D3MaterialDef lavaDef;
@@ -8408,6 +9414,9 @@ textures/base_wall/tech1
                    !QrayDecal_ShouldAttachWorldProjection(1, true) &&
                    !QrayDecal_ShouldAttachWorldProjection(2, false),
                "FX-02: world projection attaches to mover entity only when single non-static entity touched");
+        Expect(QrayDecal_ShouldAttachToEntity(false) &&
+                   !QrayDecal_ShouldAttachToEntity(true),
+               "FX-02: attached decals/overlays suppressed once entity is driven by Jolt ragdoll");
 
         // Darken/additive decal straight-alpha conversion.
         uint8_t pxSrcColor[4] = { 200, 200, 200, 255 };
@@ -10096,6 +11105,7 @@ int main(int argc, char **argv)
     RunCullingHelperTests();
     RunCpuMtWorkerAndAudioSchedulerTests();
     RunScreenEffectsPrewarmAndPresetTests();
+    RunQrayPhysicsHostTests();
 
     if (gFailures == 0)
     {

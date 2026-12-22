@@ -492,6 +492,11 @@ void idAFAttachment::LinkCombat( void ) {
 	if ( fl.hidden ) {
 		return;
 	}
+	if ( body && body->IsType( idAFEntity_Base::Type ) &&
+		 static_cast<idAFEntity_Base *>( body )->IsQrayRagdollActive() ) {
+		UnlinkCombat();
+		return;
+	}
 
 	if ( combatModel ) {
 		combatModel->Link( gameLocal.clip, this, 0, renderEntity.origin, renderEntity.axis, modelDefHandle );
@@ -628,6 +633,11 @@ idAFEntity_Base::Think
 ================
 */
 void idAFEntity_Base::Think( void ) {
+	if ( af.IsQrayActive() && !af.IsQrayFullDismembered() && !af.IsQrayRagdollAlive() ) {
+		Hide();
+		UnlinkCombat();
+		af.MarkQrayFullDismembered();
+	}
 	RunPhysics();
 	UpdateAnimation();
 	if ( thinkFlags & TH_UPDATEVISUALS ) {
@@ -847,6 +857,10 @@ void idAFEntity_Base::LinkCombat( void ) {
 	if ( fl.hidden ) {
 		return;
 	}
+	if ( af.IsQrayActive() ) {
+		UnlinkCombat();
+		return;
+	}
 	if ( combatModel ) {
 		combatModel->Link( gameLocal.clip, this, 0, renderEntity.origin, renderEntity.axis, modelDefHandle );
 	}
@@ -871,6 +885,18 @@ idAFEntity_Base::FreeModelDef
 void idAFEntity_Base::FreeModelDef( void ) {
 	UnlinkCombat();
 	idEntity::FreeModelDef();
+}
+
+/*
+================
+idAFEntity_Base::AddDamageEffect
+================
+*/
+void idAFEntity_Base::AddDamageEffect( const trace_t &collision, const idVec3 &velocity, const char *damageDefName ) {
+	if ( af.IsQrayActive() ) {
+		return;
+	}
+	idAnimatedEntity::AddDamageEffect( collision, velocity, damageDefName );
 }
 
 /*
@@ -965,6 +991,11 @@ idAFEntity_Gibbable::idAFEntity_Gibbable( void ) {
 	skeletonModel = NULL;
 	skeletonModelDefHandle = -1;
 	gibbed = false;
+	qrayPendingImpactPos.Zero();
+	qrayPendingImpactTime = -1;
+	qrayPendingDirectHit = false;
+	qrayAccumTime = -1;
+	qrayAccumDamage = 0.0f;
 }
 
 /*
@@ -1056,30 +1087,19 @@ idAFEntity_Gibbable::Present
 ================
 */
 void idAFEntity_Gibbable::Present( void ) {
-	renderEntity_t skeleton;
-
-	if ( !gameLocal.isNewFrame ) {
-		return;
-	}
-
-	// don't present to the renderer if the entity hasn't changed
-	if ( !( thinkFlags & TH_UPDATEVISUALS ) ) {
-		return;
-	}
-
-	// update skeleton model
-	if ( gibbed && !IsHidden() && skeletonModel != NULL ) {
-		skeleton = renderEntity;
-		skeleton.hModel = skeletonModel;
-		// add to refresh list
-		if ( skeletonModelDefHandle == -1 ) {
-			skeletonModelDefHandle = gameRenderWorld->AddEntityDef( &skeleton );
-		} else {
-			gameRenderWorld->UpdateEntityDef( skeletonModelDefHandle, &skeleton );
-		}
-	}
-
+	// Doom 3 legacy skeleton gib model is disabled; QuakeRay Jolt renders ragdolls and chunks.
 	idEntity::Present();
+}
+
+/*
+================
+idAFEntity_Gibbable::SetQrayPendingImpact
+================
+*/
+void idAFEntity_Gibbable::SetQrayPendingImpact( const idVec3 &point, bool isDirectHit ) {
+	qrayPendingImpactPos = point;
+	qrayPendingImpactTime = gameLocal.time;
+	qrayPendingDirectHit = isDirectHit;
 }
 
 /*
@@ -1091,10 +1111,81 @@ void idAFEntity_Gibbable::Damage( idEntity *inflictor, idEntity *attacker, const
 	if ( !fl.takedamage ) {
 		return;
 	}
-	idAFEntity_Base::Damage( inflictor, attacker, dir, damageDefName, damageScale, location );
-	if ( health < -20 && spawnArgs.GetBool( "gib" ) ) {
-		Gib( dir, damageDefName );
+	const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName );
+	const float dmg = damageDef ? ( damageDef->GetFloat( "damage" ) * damageScale ) : 0.0f;
+	const bool hasPending = ( qrayPendingImpactTime == gameLocal.time );
+	idVec3 hitPos;
+	if ( hasPending ) {
+		hitPos = qrayPendingImpactPos;
+	} else {
+		idMat3 hitAxis;
+		const bool validLoc = location >= 0 && location < animator.NumJoints();
+		if ( !validLoc || !GetJointWorldTransform( static_cast<jointHandle_t>( location ), gameLocal.time, hitPos, hitAxis ) ) {
+			hitPos = GetPhysics()->GetAbsBounds().GetCenter();
+		}
 	}
+	if ( af.IsQrayActive() ) {
+		if ( dmg > 0.0f ) {
+			bool isExplosion = false;
+			const int weaponClass = QrayClassifyDamage( damageDefName, inflictor, isExplosion );
+			idPlayer *qrayPlayer = ( attacker && attacker->IsType( idPlayer::Type ) ) ? static_cast<idPlayer *>( attacker ) : NULL;
+			const bool hasQuad = qrayPlayer && qrayPlayer->PowerUpActive( BERSERK );
+			af.ApplyQrayPostDeathHit( hitPos, dir, dmg, weaponClass, hasQuad );
+		}
+		health = -1;
+		return;
+	}
+	if ( dmg > 0.0f && af.IsLoaded() && qrayGamePhysics &&
+		 qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->SpawnRagdoll && renderEntity.hModel ) {
+		if ( qrayAccumTime != gameLocal.time ) {
+			qrayAccumTime = gameLocal.time;
+			qrayAccumDamage = 0.0f;
+		}
+		qrayAccumDamage += dmg;
+		bool isExplosion = false;
+		const int weaponClass = QrayClassifyDamage( damageDefName, inflictor, isExplosion );
+		idPlayer *qrayPlayer = ( attacker && attacker->IsType( idPlayer::Type ) ) ? static_cast<idPlayer *>( attacker ) : NULL;
+		const bool hasQuad = qrayPlayer && qrayPlayer->PowerUpActive( BERSERK );
+		const bool allowGib = spawnArgs.GetBool( "gib", "1" );
+		const bool damageAllowsGib = damageDef && damageDef->GetBool( "gib", "0" );
+		qrayGameKillDecision_t decision = { QRAY_KILL_RAGDOLL, 0 };
+		bool resolved = false;
+		if ( qrayGamePhysics->ResolveKill ) {
+			qrayGameKillContext_t ctx;
+			memset( &ctx, 0, sizeof( ctx ) );
+			ctx.entnum = entityNumber;
+			ctx.modelPath = renderEntity.hModel->Name();
+			ctx.damage = qrayAccumDamage;
+			ctx.healthAfter = -qrayAccumDamage;
+			const float mass = af.GetPhysics()->GetMass();
+			ctx.totalMassKg = ( mass > 1.0f ) ? mass : spawnArgs.GetFloat( "mass", "80" );
+			ctx.modelRadiusQu = renderEntity.bounds.GetRadius();
+			ctx.monsterAllowsGib = allowGib ? 1 : 0;
+			ctx.damageAllowsGib = damageAllowsGib ? 1 : 0;
+			ctx.isExplosion = isExplosion ? 1 : 0;
+			ctx.hasQuad = hasQuad ? 1 : 0;
+			ctx.gibHealth = -20.0f;
+			ctx.weaponClass = weaponClass;
+			if ( qrayGamePhysics->ResolveKill( &ctx, &decision ) ) {
+				resolved = true;
+			}
+		}
+		const bool isDirectHit = hasPending ? qrayPendingDirectHit : !isExplosion;
+		af.SetQrayHitPoint( hitPos );
+		af.SetQrayKillContext( dir, qrayAccumDamage, allowGib, allowGib,
+							   resolved ? decision.scenario : QRAY_KILL_RAGDOLL,
+							   resolved ? decision.severCount : 0,
+							   weaponClass, isExplosion, hasQuad, isDirectHit, 0 );
+		if ( af.StartQrayRagdoll( 0 ) ) {
+			UnlinkCombat();
+			BecomeActive( TH_THINK );
+			health = -1;
+			return;
+		}
+		gameLocal.DPrintf( "QuakeRay: StartQrayRagdoll failed for corpse '%s' (%s)\n", name.c_str(), renderEntity.hModel->Name() );
+	}
+	idAFEntity_Base::Damage( inflictor, attacker, dir, damageDefName, damageScale, location );
 }
 
 /*
@@ -1103,45 +1194,10 @@ idAFEntity_Gibbable::SpawnGibs
 =====================
 */
 void idAFEntity_Gibbable::SpawnGibs( const idVec3 &dir, const char *damageDefName ) {
-	int i;
-	bool gibNonSolid;
-	idVec3 entityCenter, velocity;
-	idList<idEntity *> list;
-
-	assert( !gameLocal.isClient );
-
-	const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName );
-	if ( !damageDef ) {
-		gameLocal.Error( "Unknown damageDef '%s'", damageDefName );
-	}
-
-	// spawn gib articulated figures
-	idAFEntity_Base::DropAFs( this, "gib", &list );
-
-	// spawn gib items
-	idMoveableItem::DropItems( this, "gib", &list );
-
-	// blow out the gibs in the given direction away from the center of the entity
-	entityCenter = GetPhysics()->GetAbsBounds().GetCenter();
-	gibNonSolid = damageDef->GetBool( "gibNonSolid" );
-	for ( i = 0; i < list.Num(); i++ ) {
-		if ( gibNonSolid ) {
-			list[i]->GetPhysics()->SetContents( 0 );
-			list[i]->GetPhysics()->SetClipMask( 0 );
-			list[i]->GetPhysics()->UnlinkClip();
-			list[i]->GetPhysics()->PutToRest();
-		} else {
-			list[i]->GetPhysics()->SetContents( CONTENTS_CORPSE );
-			list[i]->GetPhysics()->SetClipMask( CONTENTS_SOLID );
-			velocity = list[i]->GetPhysics()->GetAbsBounds().GetCenter() - entityCenter;
-			velocity.NormalizeFast();
-			velocity += ( i & 1 ) ? dir : -dir;
-			list[i]->GetPhysics()->SetLinearVelocity( velocity * 75.0f );
-		}
-		list[i]->GetRenderEntity()->noShadow = true;
-		list[i]->GetRenderEntity()->shaderParms[ SHADERPARM_TIME_OF_DEATH ] = gameLocal.time * 0.001f;
-		list[i]->PostEventSec( &EV_Remove, 4.0f );
-	}
+	// Doom 3 legacy gib spawning and timed gib removal are disabled;
+	// QuakeRay Jolt owns dismemberment and gore chunks.
+	( void )dir;
+	( void )damageDefName;
 }
 
 /*
@@ -1150,43 +1206,28 @@ idAFEntity_Gibbable::Gib
 ============
 */
 void idAFEntity_Gibbable::Gib( const idVec3 &dir, const char *damageDefName ) {
-	// only gib once
-	if ( gibbed ) {
+	// Doom 3 legacy gib models, skeleton spawn and timed corpse removal are disabled;
+	// route crush/gib events into Jolt without spawning stock gibs or removing the body.
+	if ( gibbed || af.IsQrayActive() ) {
 		return;
 	}
-
-	const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName );
-	if ( !damageDef ) {
-		gameLocal.Error( "Unknown damageDef '%s'", damageDefName );
-	}
-
-	if ( damageDef->GetBool( "gibNonSolid" ) ) {
-		GetAFPhysics()->SetContents( 0 );
-		GetAFPhysics()->SetClipMask( 0 );
-		GetAFPhysics()->UnlinkClip();
-		GetAFPhysics()->PutToRest();
-	} else {
-		GetAFPhysics()->SetContents( CONTENTS_CORPSE );
-		GetAFPhysics()->SetClipMask( CONTENTS_SOLID );
-	}
-
-	UnlinkCombat();
-
-	if ( g_bloodEffects.GetBool() ) {
-		if ( gameLocal.time > gameLocal.GetGibTime() ) {
-			gameLocal.SetGibTime( gameLocal.time + GIB_DELAY );
-			SpawnGibs( dir, damageDefName );
-			renderEntity.noShadow = true;
-			renderEntity.shaderParms[ SHADERPARM_TIME_OF_DEATH ] = gameLocal.time * 0.001f;
-			StartSound( "snd_gibbed", SND_CHANNEL_ANY, 0, false, NULL );
-			gibbed = true;
+	if ( af.IsLoaded() && qrayGamePhysics &&
+		 qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->SpawnDismemberedChunks && renderEntity.hModel ) {
+		bool isExplosion = false;
+		const int weaponClass = QrayClassifyDamage( damageDefName, NULL, isExplosion );
+		const bool allowGib = spawnArgs.GetBool( "gib", "1" );
+		const bool fullDismember = allowGib && QrayIsDismemberWeaponClass( weaponClass );
+		const idVec3 hitPos = GetPhysics()->GetAbsBounds().GetCenter();
+		af.SetQrayHitPoint( hitPos );
+		af.SetQrayKillContext( dir, fullDismember ? 100.0f : 25.0f, allowGib, allowGib,
+							   fullDismember ? QRAY_KILL_FULL : QRAY_KILL_RAGDOLL, 0,
+							   weaponClass, isExplosion, false, !isExplosion, 0 );
+		if ( af.StartQrayRagdoll( 0 ) ) {
+			UnlinkCombat();
+			BecomeActive( TH_THINK );
 		}
-	} else {
-		gibbed = true;
 	}
-
-
-	PostEventSec( &EV_Gibbed, 4.0f );
 }
 
 /*
@@ -1253,7 +1294,7 @@ idAFEntity_Generic::Think
 void idAFEntity_Generic::Think( void ) {
 	idAFEntity_Base::Think();
 
-	if ( keepRunningPhysics ) {
+	if ( keepRunningPhysics && !af.IsQrayActive() ) {
 		BecomeActive( TH_PHYSICS );
 	}
 }
@@ -1269,6 +1310,7 @@ void idAFEntity_Generic::Spawn( void ) {
 	}
 
 	SetCombatModel();
+	LinkCombat();
 
 	SetPhysics( af.GetPhysics() );
 
@@ -1358,6 +1400,7 @@ void idAFEntity_WithAttachedHead::Spawn( void ) {
 	LoadAF();
 
 	SetCombatModel();
+	LinkCombat();
 
 	SetPhysics( af.GetPhysics() );
 
@@ -1427,6 +1470,7 @@ void idAFEntity_WithAttachedHead::SetupHead( void ) {
 		headEnt->SetOrigin( origin );
 		headEnt->SetAxis( renderEntity.axis );
 		headEnt->BindToJoint( this, joint, true );
+		af.CaptureQrayHeadOffset( this, headEnt, jointName );
 	}
 }
 
@@ -1436,6 +1480,22 @@ idAFEntity_WithAttachedHead::Think
 ================
 */
 void idAFEntity_WithAttachedHead::Think( void ) {
+	if ( af.IsQrayActive() ) {
+		idAFAttachment *headEnt = head.GetEntity();
+		if ( af.IsQrayFullDismembered() ) {
+			if ( headEnt ) {
+				headEnt->Hide();
+			}
+		} else if ( !af.IsQrayRagdollAlive() ) {
+			Hide();
+			if ( headEnt ) {
+				headEnt->Hide();
+			}
+			af.MarkQrayFullDismembered();
+		} else if ( headEnt ) {
+			af.UpdateQrayAttachedHead( headEnt, spawnArgs.GetString( "head_joint", "" ) );
+		}
+	}
 	idAFEntity_Base::Think();
 }
 
@@ -1448,6 +1508,10 @@ void idAFEntity_WithAttachedHead::LinkCombat( void ) {
 	idAFAttachment *headEnt;
 
 	if ( fl.hidden ) {
+		return;
+	}
+	if ( af.IsQrayActive() ) {
+		UnlinkCombat();
 		return;
 	}
 
@@ -1509,6 +1573,9 @@ idAFEntity_WithAttachedHead::ProjectOverlay
 ================
 */
 void idAFEntity_WithAttachedHead::ProjectOverlay( const idVec3 &origin, const idVec3 &dir, float size, const char *material ) {
+	if ( af.IsQrayActive() ) {
+		return;
+	}
 
 	idEntity::ProjectOverlay( origin, dir, size, material );
 
@@ -1518,17 +1585,29 @@ void idAFEntity_WithAttachedHead::ProjectOverlay( const idVec3 &origin, const id
 }
 
 /*
+================
+idAFEntity_WithAttachedHead::ClearQrayCorpseOverlays
+================
+*/
+void idAFEntity_WithAttachedHead::ClearQrayCorpseOverlays( void ) {
+	idAFEntity_Gibbable::ClearQrayCorpseOverlays();
+	if ( head.GetEntity() ) {
+		head.GetEntity()->ClearQrayCorpseOverlays();
+	}
+}
+
+/*
 ============
 idAFEntity_WithAttachedHead::Gib
 ============
 */
 void idAFEntity_WithAttachedHead::Gib( const idVec3 &dir, const char *damageDefName ) {
-	// only gib once
-	if ( gibbed ) {
+	// Doom 3 legacy gibbing is disabled; QuakeRay Jolt owns the ragdoll/chunks.
+	if ( gibbed || af.IsQrayActive() ) {
 		return;
 	}
 	idAFEntity_Gibbable::Gib( dir, damageDefName );
-	if ( head.GetEntity() ) {
+	if ( af.IsQrayFullDismembered() && head.GetEntity() ) {
 		head.GetEntity()->Hide();
 	}
 }
@@ -1613,6 +1692,7 @@ void idAFEntity_Vehicle::Spawn( void ) {
 	LoadAF();
 
 	SetCombatModel();
+	LinkCombat();
 
 	SetPhysics( af.GetPhysics() );
 
@@ -2316,6 +2396,7 @@ void idAFEntity_SteamPipe::Spawn( void ) {
 	LoadAF();
 
 	SetCombatModel();
+	LinkCombat();
 
 	SetPhysics( af.GetPhysics() );
 

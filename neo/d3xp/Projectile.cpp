@@ -102,6 +102,7 @@ idProjectile::idProjectile( void ) {
 	fl.networkSync		= true;
 
 	netSyncPhysics		= false;
+	qrayPrevOrigin		= vec3_zero;
 }
 
 /*
@@ -241,6 +242,7 @@ void idProjectile::Create( idEntity *owner, const idVec3 &start, const idVec3 &d
 
 	physicsObj.SetOrigin( start );
 	physicsObj.SetAxis( axis );
+	qrayPrevOrigin = start;
 
 	physicsObj.GetClipModel()->SetOwner( owner );
 
@@ -420,6 +422,7 @@ void idProjectile::Launch( const idVec3 &start, const idVec3 &dir, const idVec3 
 	physicsObj.SetAngularVelocity( angular_velocity.ToAngularVelocity() * axis );
 	physicsObj.SetOrigin( start );
 	physicsObj.SetAxis( axis );
+	qrayPrevOrigin = start;
 
 	thruster.SetPosition( &physicsObj, 0, idVec3( GetPhysics()->GetBounds()[ 0 ].x, 0, 0 ) );
 
@@ -474,6 +477,81 @@ void idProjectile::Launch( const idVec3 &start, const idVec3 &dir, const idVec3 
 
 /*
 ================
+idProjectile::QrayTryHitCorpse
+================
+*/
+bool idProjectile::QrayTryHitCorpse( const idVec3 &startPos, const idVec3 &endPos ) {
+	if ( gameLocal.isClient || ( state != LAUNCHED && state != CREATED ) || IsHidden() ) {
+		return false;
+	}
+	if ( !qrayGamePhysics || qrayGamePhysics->version != QRAY_GAME_PHYSICS_API_VERSION ||
+		 !qrayGamePhysics->HasActiveBodies || !qrayGamePhysics->HasActiveBodies() ||
+		 !qrayGamePhysics->ApplyHitRay ) {
+		return false;
+	}
+	idVec3 delta = endPos - startPos;
+	if ( delta.LengthSqr() <= 1e-4f ) {
+		return false;
+	}
+	const char *damageDefName = spawnArgs.GetString( "def_damage" );
+	bool isExp = false;
+	const int weaponClass = QrayClassifyDamage( damageDefName, this, isExp );
+	float dmg = 10.0f;
+	if ( damageDefName && damageDefName[0] != '\0' ) {
+		const idDict *damageDef = gameLocal.FindEntityDefDict( damageDefName, false );
+		if ( damageDef ) {
+			dmg = damageDef->GetFloat( "damage", "10" );
+		}
+	}
+	dmg *= ( damagePower > 0.0f ) ? damagePower : 1.0f;
+	idEntity *own = owner.GetEntity();
+	idPlayer *atkPlayer = ( own && own->IsType( idPlayer::Type ) ) ? static_cast<idPlayer *>( own ) : NULL;
+	if ( atkPlayer ) {
+		dmg *= atkPlayer->PowerUpModifier( PROJECTILE_DAMAGE );
+	}
+	const int hasQuad = ( atkPlayer && ( atkPlayer->PowerUpActive( BERSERK )
+#ifdef _D3XP
+		|| atkPlayer->PowerUpActive( HELLTIME )
+#endif
+		) ) ? 1 : 0;
+	const int ignoreEnt = own ? own->entityNumber : -1;
+	const uint32_t seed = static_cast<uint32_t>( entityNumber ) * 747796405u +
+						  static_cast<uint32_t>( gameLocal.time ) * 277803737u + 1u;
+	const float qStart[3] = { startPos.x, startPos.y, startPos.z };
+	const float qEnd[3] = { endPos.x, endPos.y, endPos.z };
+	qrayGameHitRayResult_t res;
+	memset( &res, 0, sizeof( res ) );
+	if ( !qrayGamePhysics->ApplyHitRay( qStart, qEnd, 4.0f, dmg, ignoreEnt,
+										weaponClass, hasQuad, seed, 1, &res ) ) {
+		return false;
+	}
+	if ( res.retiredCount > 0 ) {
+		Game_HideQrayRetiredEntities( res.retiredEnts, res.retiredCount );
+	}
+	if ( projectileFlags.detonate_on_actor ) {
+		trace_t hitTr;
+		memset( &hitTr, 0, sizeof( hitTr ) );
+		hitTr.fraction = 0.5f;
+		hitTr.endpos.Set( res.hitPosQu[0], res.hitPosQu[1], res.hitPosQu[2] );
+		hitTr.c.point = hitTr.endpos;
+		hitTr.c.normal = -delta;
+		if ( hitTr.c.normal.Normalize() <= 0.0f ) {
+			hitTr.c.normal.Set( 0.0f, 0.0f, 1.0f );
+		}
+		hitTr.c.entityNum = ( res.hitEntnum >= 0 && res.hitEntnum < MAX_GENTITIES )
+								? res.hitEntnum
+								: ENTITYNUM_NONE;
+		hitTr.endAxis = GetPhysics()->GetAxis();
+		SetOrigin( hitTr.endpos );
+		GetPhysics()->UnlinkClip();
+		Explode( hitTr, NULL );
+		return true;
+	}
+	return false;
+}
+
+/*
+================
 idProjectile::Think
 ================
 */
@@ -487,8 +565,15 @@ void idProjectile::Think( void ) {
 		}
 	}
 
+	const idVec3 prevPos = physicsObj.GetOrigin();
+	qrayPrevOrigin = prevPos;
+
 	// run physics
 	RunPhysics();
+
+	if ( state == LAUNCHED && !IsHidden() && QrayTryHitCorpse( prevPos, physicsObj.GetOrigin() ) ) {
+		return;
+	}
 
 	Present();
 
@@ -576,6 +661,11 @@ bool idProjectile::Collide( const trace_t &collision, const idVec3 &velocity ) {
 	dir = velocity;
 	dir.Normalize();
 
+	const bool entIsActor = Game_IsQrayActorOrCorpse( ent );
+	if ( !entIsActor && QrayTryHitCorpse( qrayPrevOrigin, collision.endpos ) ) {
+		return true;
+	}
+
 	// projectiles can apply an additional impulse next to the rigid body physics impulse
 	if ( spawnArgs.GetFloat( "push", "0", push ) && push > 0.0f ) {
 		ent->ApplyImpulse( this, collision.c.id, collision.c.point, push * dir );
@@ -586,7 +676,7 @@ bool idProjectile::Collide( const trace_t &collision, const idVec3 &velocity ) {
 		ent->ProcessEvent( &EV_Activate , this );
 	}
 
-	if ( ent->IsType( idActor::Type ) || ( ent->IsType( idAFAttachment::Type ) && static_cast<const idAFAttachment*>(ent)->GetBody()->IsType( idActor::Type ) ) ) {
+	if ( entIsActor ) {
 		if ( !projectileFlags.detonate_on_actor ) {
 			return false;
 		}
@@ -632,6 +722,7 @@ bool idProjectile::Collide( const trace_t &collision, const idVec3 &velocity ) {
 		}
 
 		if ( damageDefName[0] != '\0' ) {
+			Game_SetQrayPendingImpact( ent, collision.c.point, true );
 			ent->Damage( this, owner.GetEntity(), dir, damageDefName, damageScale, CLIPMODEL_ID_TO_JOINT_HANDLE( collision.c.id ) );
 			ignore = ent;
 		}

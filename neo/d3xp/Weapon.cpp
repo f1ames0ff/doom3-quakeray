@@ -3810,6 +3810,7 @@ void idWeapon::Event_Melee( void ) {
 				idVec3 kickDir, globalKickDir;
 				meleeDef->dict.GetVector( "kickDir", "0 0 0", kickDir );
 				globalKickDir = muzzleAxis * kickDir;
+				Game_SetQrayPendingImpact( ent, tr.c.point, true );
 #ifdef _D3XP
 				//Adjust the melee powerup modifier for the invulnerability boss fight
 				float mod = owner->PowerUpModifier( MELEE_DAMAGE );
@@ -3863,6 +3864,37 @@ void idWeapon::Event_Melee( void ) {
 					strikePos = tr.c.point;
 					strikeAxis = -tr.endAxis;
 				}
+			}
+		}
+
+		idEntity *targetBody = ( ent && ent->IsType( idAFAttachment::Type ) )
+								   ? static_cast<idAFAttachment *>( ent )->GetBody()
+								   : ent;
+		const bool hitLivingActor = targetBody && targetBody->IsType( idActor::Type ) &&
+									static_cast<idActor *>( targetBody )->health > 0;
+		if ( !hitLivingActor && qrayGamePhysics &&
+			 qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+			 qrayGamePhysics->HasActiveBodies && qrayGamePhysics->HasActiveBodies() &&
+			 qrayGamePhysics->ApplyHitRay ) {
+			const float qStart[3] = { start.x, start.y, start.z };
+			const float qEnd[3] = { tr.endpos.x, tr.endpos.y, tr.endpos.z };
+			const float meleeDmg = meleeDef->dict.GetFloat( "damage", "10" ) * owner->PowerUpModifier( MELEE_DAMAGE );
+			const int hasQuad = ( owner->PowerUpActive( BERSERK )
+#ifdef _D3XP
+				|| owner->PowerUpActive( HELLTIME )
+#endif
+				) ? 1 : 0;
+			const uint32_t seed = static_cast<uint32_t>( gameLocal.time ) * 277803737u +
+								  static_cast<uint32_t>( owner->entityNumber ) * 747796405u + 1u;
+			qrayGameHitRayResult_t res;
+			memset( &res, 0, sizeof( res ) );
+			if ( qrayGamePhysics->ApplyHitRay( qStart, qEnd, 6.0f, meleeDmg, owner->entityNumber,
+											   QRAY_WPN_MELEE, hasQuad, seed, 1, &res ) ) {
+				if ( res.retiredCount > 0 ) {
+					Game_HideQrayRetiredEntities( res.retiredEnts, res.retiredCount );
+				}
+				hit = true;
+				hitSound = meleeDef->dict.GetString( owner->PowerUpActive( BERSERK ) ? "snd_hit_berserk" : "snd_hit" );
 			}
 		}
 

@@ -653,6 +653,10 @@ protected:
 	void					Event_Burn( void );
 	void					Event_PreBurn( void );
 	void					Event_ClearBurn( void );
+	void					Event_Remove( void );
+	void					Event_GetFloatKey( const char *key );
+	void					Event_StartSound( const char *soundName, int channel, int netSync );
+	void					Event_SetShaderParm( int parmnum, float value );
 	void					Event_SetSmokeVisibility( int num, int on );
 	void					Event_NumSmokeEmitters( void );
 	void					Event_StopThinking( void );

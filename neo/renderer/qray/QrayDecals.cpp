@@ -13,6 +13,7 @@
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayDynamics.h"
+#include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
 
 #include <EditorMaterial.h>
@@ -38,6 +39,11 @@ namespace
 
 constexpr float kDecalDepthPaddingUnits = 2.0f;
 constexpr float kOverlaySlabPaddingUnits = 1.0f;
+
+inline bool QrayDecal_IsEntityRagdoll(const idRenderEntityLocal *entDef)
+{
+    return entDef != nullptr && QrayPhysics_IsEntityRagdoll(entDef->parms.entityNum);
+}
 
 struct QrayDecalRecord
 {
@@ -562,7 +568,8 @@ void QrayDecals_RecordWorldProjection(const decalProjectionInfo_t &globalInfo,
 void QrayDecals_RecordEntityProjection(const idRenderEntityLocal *entDef,
                                        const decalProjectionInfo_t &globalInfo)
 {
-    if (!r_qrayPbrDecals.GetBool() || !entDef || !globalInfo.material)
+    if (!r_qrayPbrDecals.GetBool() || !entDef || !globalInfo.material ||
+        !QrayDecal_ShouldAttachToEntity(QrayDecal_IsEntityRagdoll(entDef)))
     {
         return;
     }
@@ -593,7 +600,8 @@ void QrayDecals_RecordOverlay(const idRenderEntityLocal *entDef,
                               const idPlane localTextureAxis[2],
                               const idMaterial *material)
 {
-    if (!r_qrayPbrDecals.GetBool() || !entDef || !localTextureAxis || !material)
+    if (!r_qrayPbrDecals.GetBool() || !entDef || !localTextureAxis || !material ||
+        !QrayDecal_ShouldAttachToEntity(QrayDecal_IsEntityRagdoll(entDef)))
     {
         return;
     }
@@ -790,6 +798,10 @@ void QrayDecals_UploadView(const viewDef_s *vd)
                 rec.active = false;
                 continue;
             }
+            if (!QrayDecal_ShouldAttachToEntity(QrayDecal_IsEntityRagdoll(ent)))
+            {
+                continue;
+            }
             float modelMatrix[16] = {};
             R_AxisToModelMatrix(ent->parms.axis, ent->parms.origin, modelMatrix);
             QrayDecal_ComposeEntityTransform(rec.transform, modelMatrix, invUnitsPerMeter, worldMatrix);
@@ -855,7 +867,7 @@ bool IsRuntimeEntityDecalDrawSurf(const drawSurf_t *ds)
         return false;
     }
     const idRenderEntityLocal *ent = ds->space->entityDef;
-    if (!ent->decals)
+    if (!ent->decals || !QrayDecal_ShouldAttachToEntity(QrayDecal_IsEntityRagdoll(ent)))
     {
         return false;
     }

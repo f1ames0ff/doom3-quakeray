@@ -58,6 +58,7 @@ struct D3MaterialDef
     bool noShadows = false;
     bool noSelfShadow = false;
     bool translucent = false;
+    bool nonSolid = false;
     bool noDraw = false;
     bool forceOpaque = false;
     bool isDecal = false;
@@ -90,6 +91,7 @@ struct D3MaterialDef
     bool IsNonLightDecal() const;
     bool IsLitDiffuseCutoutDecal() const;
     bool IsOverlayOnly() const;
+    bool IsPhysicsNonSolid() const;
     std::string PreferredAlbedoExpr() const;
 };
 

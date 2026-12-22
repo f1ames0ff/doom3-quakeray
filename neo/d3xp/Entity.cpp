@@ -5466,6 +5466,33 @@ void idAnimatedEntity::AddLocalDamageEffect( jointHandle_t jointNum, const idVec
 
 /*
 ==============
+idAnimatedEntity::ClearDamageEffects
+==============
+*/
+void idAnimatedEntity::ClearDamageEffects( void ) {
+	while ( damageEffects ) {
+		damageEffect_t *next = damageEffects->next;
+		delete damageEffects;
+		damageEffects = next;
+	}
+}
+
+/*
+==============
+idAnimatedEntity::ClearQrayCorpseOverlays
+==============
+*/
+void idAnimatedEntity::ClearQrayCorpseOverlays( void ) {
+	if ( GetModelDefHandle() >= 0 && gameRenderWorld ) {
+		gameRenderWorld->RemoveDecals( GetModelDefHandle() );
+	}
+	renderEntity.noShadow = spawnArgs.GetBool( "noshadows" );
+	renderEntity.shaderParms[ SHADERPARM_TIME_OF_DEATH ] = 0.0f;
+	ClearDamageEffects();
+}
+
+/*
+==============
 idAnimatedEntity::UpdateDamageEffects
 ==============
 */

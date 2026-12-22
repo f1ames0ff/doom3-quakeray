@@ -857,6 +857,10 @@ void ParseMaterialBody(TokenCursor &cur, D3MaterialDef &def)
         {
             def.translucent = true;
         }
+        else if (key == "nonsolid")
+        {
+            def.nonSolid = true;
+        }
         else if (key == "nodraw" || key == "nondraw")
         {
             def.noDraw = true;
@@ -1448,6 +1452,12 @@ bool D3MaterialDef::IsOverlayOnly() const
         }
     }
     return hasOverlayBlend;
+}
+
+bool D3MaterialDef::IsPhysicsNonSolid() const
+{
+    return IsHelperNoDraw() || IsOverlayOnly() || isSky || isWater || isLava ||
+           isDecal || nonSolid || isGlass || translucent;
 }
 
 std::string D3MaterialDef::PreferredAlbedoExpr() const

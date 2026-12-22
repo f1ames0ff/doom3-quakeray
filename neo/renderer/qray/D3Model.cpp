@@ -2,6 +2,7 @@
 
 #include "Assets.h"
 #include "D3Material.h"
+#include "QrayPhysicsPure.h"
 #include <qray/rig.h>
 
 #include <algorithm>
@@ -1819,7 +1820,11 @@ bool LoadD3Md5MeshMemory(const char *data, size_t size, const std::string &path,
     return true;
 }
 
-qr_rig_t *BuildD3Md5QrRig(const D3ParsedMd5Rig &md5)
+namespace
+{
+
+qr_rig_t *BuildD3Md5QrRigInternal(const D3ParsedMd5Rig &md5, const float *poseMats12,
+                                  uint32_t poseNumJoints, bool secondPose)
 {
     if (md5.joints.empty() || md5.joints.size() > QR_MAX_RIG_BONES ||
         md5.meshes.empty() || md5.meshes.size() > 256u)
@@ -1827,14 +1832,30 @@ qr_rig_t *BuildD3Md5QrRig(const D3ParsedMd5Rig &md5)
         return nullptr;
     }
 
-    std::vector<qr_md5_joint_in_t> jointsIn(md5.joints.size());
-    std::vector<float> poseMats12(md5.joints.size() * 12u, 0.0f);
-    for (size_t j = 0; j < md5.joints.size(); ++j)
+    const size_t numJoints = md5.joints.size();
+    std::vector<std::string> canonNames(numJoints);
+    std::vector<qr_md5_joint_in_t> jointsIn(numJoints);
+    std::vector<float> poses((secondPose ? 2u : 1u) * numJoints * 12u, 0.0f);
+    for (size_t j = 0; j < numJoints; ++j)
     {
-        jointsIn[j].name = md5.joints[j].name.c_str();
+        canonNames[j] = QrayCanonicalizeD3BoneName(md5.joints[j].name.c_str());
+        jointsIn[j].name = canonNames[j].c_str();
         jointsIn[j].parent = md5.joints[j].parent;
         jointsIn[j].bind_mat12 = md5.joints[j].bindMat12;
-        std::memcpy(&poseMats12[j * 12u], md5.joints[j].bindMat12, sizeof(float) * 12u);
+        std::memcpy(&poses[j * 12u], md5.joints[j].bindMat12, sizeof(float) * 12u);
+        if (secondPose)
+        {
+            if (poseMats12 && poseNumJoints == numJoints)
+            {
+                std::memcpy(&poses[(size_t)numJoints * 12u + j * 12u],
+                            poseMats12 + j * 12u, sizeof(float) * 12u);
+            }
+            else
+            {
+                std::memcpy(&poses[(size_t)numJoints * 12u + j * 12u],
+                            md5.joints[j].bindMat12, sizeof(float) * 12u);
+            }
+        }
     }
 
     std::vector<std::vector<qr_md5_vert_in_t>> meshVerts;
@@ -1888,23 +1909,41 @@ qr_rig_t *BuildD3Md5QrRig(const D3ParsedMd5Rig &md5)
         return nullptr;
     }
 
-    const char *poseNames[1] = { "bind" };
+    const char *poseNames[2] = { "bind", "current" };
     qr_md5_build_desc_t desc{};
     desc.num_joints = static_cast<uint32_t>(jointsIn.size());
     desc.joints = jointsIn.data();
     desc.num_surfaces = static_cast<uint32_t>(surfsIn.size());
     desc.surfaces = surfsIn.data();
     desc.num_vbo_verts = runningVerts;
-    desc.num_poses = 1u;
-    desc.pose_mats12 = poseMats12.data();
+    desc.num_poses = secondPose ? 2u : 1u;
+    desc.pose_mats12 = poses.data();
     desc.pose_names = poseNames;
 
     qr_rig_t *rig = QR_Rig_BuildFromMD5(&desc);
     if (rig)
     {
         QR_Rig_ApplyDefaultPartRules(rig);
+        const uint32_t restoreCount = std::min<uint32_t>(rig->num_bones, static_cast<uint32_t>(numJoints));
+        for (uint32_t j = 0u; j < restoreCount; ++j)
+        {
+            std::strncpy(rig->bones[j].name, md5.joints[j].name.c_str(), sizeof(rig->bones[j].name) - 1u);
+            rig->bones[j].name[sizeof(rig->bones[j].name) - 1u] = '\0';
+        }
     }
     return rig;
+}
+
+} // namespace
+
+qr_rig_t *BuildD3Md5QrRig(const D3ParsedMd5Rig &md5)
+{
+    return BuildD3Md5QrRigInternal(md5, nullptr, 0u, false);
+}
+
+qr_rig_t *BuildD3Md5QrRigPosed(const D3ParsedMd5Rig &md5, const float *poseMats12, uint32_t poseNumJoints)
+{
+    return BuildD3Md5QrRigInternal(md5, poseMats12, poseNumJoints, true);
 }
 
 bool LoadD3ModelMemory(const std::vector<uint8_t> &bytes, const std::string &path,
@@ -1944,6 +1983,30 @@ bool LoadD3ModelFromAssets(const EditorAssetSource *assets, const std::string &m
         return false;
     }
     return LoadD3ModelMemory(bytes, norm, outModel, outError);
+}
+
+bool LoadD3Md5RigFromAssets(const EditorAssetSource *assets, const std::string &modelPath,
+                            D3ParsedMd5Rig &outRig, std::string &outError)
+{
+    if (!assets)
+    {
+        outError = "Missing asset source";
+        return false;
+    }
+    const std::string norm = NormalizeEditorAssetPath(modelPath);
+    std::vector<uint8_t> bytes;
+    if (!assets->ReadFile(norm, bytes) || bytes.empty())
+    {
+        outError = "Unable to read Doom 3 model: " + norm;
+        return false;
+    }
+    D3ParsedModel parsed;
+    if (!LoadD3Md5MeshMemory(reinterpret_cast<const char *>(bytes.data()), bytes.size(),
+                             norm, parsed, &outRig, outError))
+    {
+        return false;
+    }
+    return !outRig.joints.empty() && !outRig.meshes.empty();
 }
 
 bool CanLoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource &assets)
