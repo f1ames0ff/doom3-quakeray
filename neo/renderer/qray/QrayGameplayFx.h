@@ -1,6 +1,7 @@
 #ifndef __QRAY_GAMEPLAY_FX_H__
 #define __QRAY_GAMEPLAY_FX_H__
 
+#include <qray/qray.h>
 #include <stdint.h>
 
 struct drawSurf_s;
@@ -29,5 +30,18 @@ void QrayGameplayFx_EmitParticleDecl(const char *declName, int startTime,
                                      const float up[3], bool oneShot, float scale);
 void QrayGameplayFx_SpawnBurst(const char *assetName, const float origin[3],
                                const float forward[3], const float up[3], float scale);
+
+// Quake 1 Host-matched dual-layer liquid blood & flying chunk trails (Doom 3 units).
+void QrayGameplayFx_BuildBloodBursts(const float originQu[3], const float dirOrNull[3],
+                                     const float surfNormalOrNull[3], int count, bool inLiquid,
+                                     bool allowScreenBlood, QrParticleBurstInfo &outPrimary,
+                                     QrParticleBurstInfo &outFine);
+void QrayGameplayFx_SpawnBlood(const float originQu[3], const float dirOrNull[3],
+                               const float surfNormalOrNull[3], int count, bool inLiquid,
+                               bool allowScreenBlood);
+void QrayGameplayFx_BuildGibTrailBurst(const float posQu[3], const float dirOrNull[3], bool heavy,
+                                       bool inLiquid, QrParticleBurstInfo &outBurst);
+void QrayGameplayFx_SpawnGibTrail(const float prevPosQu[3], const float currPosQu[3], bool heavy,
+                                  bool inLiquid);
 
 #endif // __QRAY_GAMEPLAY_FX_H__

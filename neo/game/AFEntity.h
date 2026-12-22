@@ -170,6 +170,8 @@ public:
 
 	virtual bool			LoadAF( void );
 	bool					IsActiveAF( void ) const { return af.IsActive(); }
+	bool					IsQrayRagdollActive( void ) const { return af.IsQrayActive(); }
+	void					MarkQrayFullDismembered( void ) { af.MarkQrayFullDismembered(); }
 	const char *			GetAFName( void ) const { return af.GetName(); }
 	idPhysics_AF *			GetAFPhysics( void ) { return af.GetPhysics(); }
 
@@ -227,11 +229,17 @@ public:
 	virtual void			Present( void );
 	virtual	void			Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir, const char *damageDefName, const float damageScale, const int location );
 	virtual void			SpawnGibs( const idVec3 &dir, const char *damageDefName );
+	void					SetQrayPendingImpact( const idVec3 &point, bool isDirectHit );
 
 protected:
 	idRenderModel *			skeletonModel;
 	int						skeletonModelDefHandle;
 	bool					gibbed;
+	idVec3					qrayPendingImpactPos;
+	int						qrayPendingImpactTime;
+	bool					qrayPendingDirectHit;
+	int						qrayAccumTime;
+	float					qrayAccumDamage;
 
 	virtual void			Gib( const idVec3 &dir, const char *damageDefName );
 	void					InitSkeletonModel( void );

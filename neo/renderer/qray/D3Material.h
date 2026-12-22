@@ -63,6 +63,8 @@ struct D3MaterialDef
     bool isMirror = false;
     bool isSky = false;
     bool isWater = false;
+    bool isLava = false;
+    bool nonSolid = false;
     bool hasGlassKeyword = false;
     bool isGlass = false;
     bool isLightFixtureNoShadow = false;
@@ -85,6 +87,7 @@ struct D3MaterialDef
     bool IsNonLightDecal() const;
     bool IsLitDiffuseCutoutDecal() const;
     bool IsOverlayOnly() const;
+    bool IsPhysicsNonSolid() const;
     std::string PreferredAlbedoExpr() const;
 };
 

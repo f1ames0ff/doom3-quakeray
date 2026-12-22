@@ -84,13 +84,20 @@ public:
 	// while keeping the same game entity and rendering it through QuakeRaySDK.
 	void					SetQrayKillContext( const idVec3 &dir, float damage, bool allowGib, bool allowDismember,
 											int scenario, int severCount, int weaponClass, bool isExplosion,
-											bool hasQuad, bool isDirectHit );
+											bool hasQuad, bool isDirectHit, int dismemberZone = 0 );
+	void					SetQrayHitPoint( const idVec3 &point );
+	bool					GetQrayLivingJointWorld( int joint, idVec3 &origin, idMat3 &axis ) const;
+	const idVec3 &			GetQrayPoseVelocity( void ) const { return qrayPoseVelocity; }
+	void					UpdateQrayLivingPose( void );
+	void					CaptureQrayLivingPose( void );
+	void					ApplyQrayPostDeathHit( const idVec3 &hitPos, const idVec3 &dir, float damage, int weaponClass, bool hasQuad );
 	bool					StartQrayRagdoll( int inheritVelocityTime );
 	void					StopQrayRagdoll( void );
 	bool					IsQrayActive( void ) const { return qrayActive; }
 	bool					IsQrayFullDismembered( void ) const { return qrayFullDismembered; }
 	bool					IsQrayRagdollAlive( void ) const;
 	void					MarkQrayFullDismembered( void ) { qrayFullDismembered = true; }
+	void					CaptureQrayHeadOffset( idEntity *bodyEnt, idEntity *headEnt, const char *jointName );
 	void					UpdateQrayAttachedHead( idEntity *headEnt, const char *jointName );
 	void					SetConstraintPosition( const char *name, const idVec3 &pos );
 
@@ -138,9 +145,29 @@ protected:
 	int						qrayScenario;
 	int						qraySeverCount;
 	int						qrayWeaponClass;
+	int						qrayDismemberZone;
 	bool					qrayIsExplosion;
 	bool					qrayHasQuad;
 	bool					qrayIsDirectHit;
+	bool					qrayHasHitPoint;
+	idVec3					qrayHitPoint;
+	int						qrayLastHitTime;
+	// last non-death pose captured while alive (or when the killing blow landed)
+	bool					qrayPoseValid;
+	int						qrayPoseNumJoints;
+	int						qrayPoseTime;
+	idList<float>			qrayPoseMats;
+	idVec3					qrayPoseOrigin;
+	idMat3					qrayPoseAxis;
+	idVec3					qrayPoseVelocity;
+	bool					qrayPrevValid;
+	int						qrayPrevTime;
+	idVec3					qrayPrevOrigin;
+	idMat3					qrayPrevAxis;
+	// Bind offset of separate def_head relative to head_joint (transient, never serialized)
+	bool					qrayHeadOffsetValid;
+	idVec3					qrayHeadLocalOrigin;
+	idMat3					qrayHeadLocalAxis;
 
 protected:
 	void					SetBase( idAFBody *body, const idJointMat *joints );

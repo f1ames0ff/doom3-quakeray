@@ -66,6 +66,10 @@ class idUserInterface;
 extern idRenderWorld *				gameRenderWorld;
 extern idSoundWorld *				gameSoundWorld;
 extern const qrayGamePhysics_t *	qrayGamePhysics;
+int									QrayClassifyDamage( const char *damageDefName, const idEntity *inflictor, bool &outExplosion );
+void								Game_HideQrayRetiredEntities( const int *retiredEnts, int retiredCount );
+void								Game_SetQrayPendingImpact( idEntity *ent, const idVec3 &point, bool isDirectHit );
+bool								Game_IsQrayActorOrCorpse( const idEntity *ent );
 
 // classes used by idGameLocal
 class idEntity;
@@ -89,6 +93,10 @@ void gameError( const char *fmt, ... );
 extern idRenderWorld *				gameRenderWorld;
 extern idSoundWorld *				gameSoundWorld;
 extern const qrayGamePhysics_t *	qrayGamePhysics;
+int									QrayClassifyDamage( const char *damageDefName, const idEntity *inflictor, bool &outExplosion );
+void								Game_HideQrayRetiredEntities( const int *retiredEnts, int retiredCount );
+void								Game_SetQrayPendingImpact( idEntity *ent, const idVec3 &point, bool isDirectHit );
+bool								Game_IsQrayActorOrCorpse( const idEntity *ent );
 
 extern const int NUM_RENDER_PORTAL_BITS;
 /*

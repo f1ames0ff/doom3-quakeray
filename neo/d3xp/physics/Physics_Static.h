@@ -137,6 +137,9 @@ public:	// common physics interface
 	const idVec3 &			GetPushedAngularVelocity( const int id = 0 ) const;
 
 	void					SetMaster( idEntity *master, const bool orientated = true );
+	bool					HasMaster( void ) const { return hasMaster; }
+	const idVec3 &			GetLocalOrigin( void ) const { return current.localOrigin; }
+	const idMat3 &			GetLocalAxis( void ) const { return current.localAxis; }
 
 	const trace_t *			GetBlockingInfo( void ) const;
 	idEntity *				GetBlockingEntity( void ) const;

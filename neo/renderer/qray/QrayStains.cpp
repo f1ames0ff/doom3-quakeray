@@ -60,8 +60,8 @@ KindParams ResolveKindParams(const char *materialName, QrSurfaceStainKind kind)
     switch (kind)
     {
     case QR_SURFACE_STAIN_BLOOD:
-        p.opacity = 0.55f;
-        p.wetness = 0.85f;
+        p.opacity = 0.68f;
+        p.wetness = 0.92f;
         p.heat = 0.0f;
         p.color[0] = 0.068f;
         p.color[1] = 0.0f;

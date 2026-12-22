@@ -134,7 +134,9 @@ protected:
 
 private:
 	bool					netSyncPhysics;
+	idVec3					qrayPrevOrigin;
 
+	bool					QrayTryHitCorpse( const idVec3 &startPos, const idVec3 &endPos );
 	void					AddDefaultDamageEffect( const trace_t &collision, const idVec3 &velocity );
 
 	void					Event_Explode( void );

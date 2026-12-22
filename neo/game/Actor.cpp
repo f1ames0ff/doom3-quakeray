@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "Item.h"
 #include "Light.h"
 #include "Projectile.h"
+#include "Player.h"
 #include "WorldSpawn.h"
 
 #include "Actor.h"
@@ -328,6 +329,7 @@ bool idAnimState::UpdateState( void ) {
 const idEventDef AI_EnableEyeFocus( "enableEyeFocus" );
 const idEventDef AI_DisableEyeFocus( "disableEyeFocus" );
 const idEventDef EV_Footstep( "footstep" );
+const idEventDef EV_QrayDropItems( "<qrayDropItems>" );
 const idEventDef EV_FootstepLeft( "leftFoot" );
 const idEventDef EV_FootstepRight( "rightFoot" );
 const idEventDef EV_EnableWalkIK( "EnableWalkIK" );
@@ -369,6 +371,7 @@ const idEventDef AI_GetHead( "getHead", NULL, 'e' );
 CLASS_DECLARATION( idAFEntity_Gibbable, idActor )
 	EVENT( AI_EnableEyeFocus,			idActor::Event_EnableEyeFocus )
 	EVENT( AI_DisableEyeFocus,			idActor::Event_DisableEyeFocus )
+	EVENT( EV_QrayDropItems,			idActor::Event_QrayDropItems )
 	EVENT( EV_Footstep,					idActor::Event_Footstep )
 	EVENT( EV_FootstepLeft,				idActor::Event_Footstep )
 	EVENT( EV_FootstepRight,			idActor::Event_Footstep )
@@ -453,6 +456,12 @@ idActor::idActor( void ) {
 	blink_max			= 0;
 
 	finalBoss			= false;
+	qrayAccumDamage		= 0.0f;
+	qrayAccumTime		= -1;
+	qrayPendingImpactPos.Zero();
+	qrayPendingImpactTime = -1;
+	qrayPendingDirectHit = false;
+	qrayDropTime0		= 0;
 
 	attachments.SetGranularity( 1 );
 
@@ -708,6 +717,7 @@ void idActor::SetupHead( void ) {
 		headEnt->SetOrigin( origin );
 		headEnt->SetAxis( renderEntity.axis );
 		headEnt->BindToJoint( this, joint, true );
+		af.CaptureQrayHeadOffset( this, headEnt, jointName );
 	}
 }
 
@@ -1573,6 +1583,10 @@ void idActor::LinkCombat( void ) {
 	if ( fl.hidden || use_combat_bbox ) {
 		return;
 	}
+	if ( af.IsQrayActive() ) {
+		UnlinkCombat();
+		return;
+	}
 
 	if ( combatModel ) {
 		combatModel->Link( gameLocal.clip, this, 0, renderEntity.origin, renderEntity.axis, modelDefHandle );
@@ -1623,6 +1637,13 @@ bool idActor::StartRagdoll( void ) {
 	// disable the monster bounding box
 	GetPhysics()->DisableClip();
 
+	// hide held items in the ragdoll mesh (drop skin) and remember where they were; the items
+	// themselves are spawned a few frames later with the velocity of the matching ragdoll joint
+	QrayPrepareDeathDrops();
+
+	// drop any articulated figures the actor is holding
+	idAFEntity_Base::DropAFs( this, "death", NULL );
+
 	// QuakeRaySDK/Jolt owns the ragdoll simulation and rendering for this existing entity.
 	if ( af.StartQrayRagdoll( spawnArgs.GetInt( "velocityTime", "0" ) ) ) {
 		// Full dismemberment replaces the body with Jolt chunks; hide the separate
@@ -1630,15 +1651,20 @@ bool idActor::StartRagdoll( void ) {
 		if ( af.IsQrayFullDismembered() && head.GetEntity() ) {
 			head.GetEntity()->Hide();
 		}
-		// drop any items the actor is holding
-		idMoveableItem::DropItems( this, "death", NULL );
-
-		// drop any articulated figures the actor is holding
-		idAFEntity_Base::DropAFs( this, "death", NULL );
-
+		if ( af.IsQrayFullDismembered() ) {
+			// no ragdoll joint to sample: drop right away with the monster's own motion
+			Event_QrayDropItems();
+		} else {
+			QraySampleDeathDrops();
+			PostEventMS( &EV_QrayDropItems, 50 );
+		}
 		RemoveAttachments();
 		return true;
 	}
+
+	// Jolt unavailable: stock behaviour
+	qrayDrops.Clear();
+	idMoveableItem::DropItems( this, "death", NULL );
 
 	// start using the AF
 	af.StartFromCurrentPose( spawnArgs.GetInt( "velocityTime", "0" ) );
@@ -1662,12 +1688,6 @@ bool idActor::StartRagdoll( void ) {
 
 	// set contact friction dent
 	af.GetPhysics()->SetContactFrictionDent( contactFrictionDent, contactFrictionDentStart, contactFrictionDentEnd );
-
-	// drop any items the actor is holding
-	idMoveableItem::DropItems( this, "death", NULL );
-
-	// drop any articulated figures the actor is holding
-	idAFEntity_Base::DropAFs( this, "death", NULL );
 
 	RemoveAttachments();
 
@@ -2178,7 +2198,7 @@ void idActor::Gib( const idVec3 &dir, const char *damageDefName ) {
 QrayClassifyDamage
 ================
 */
-static int QrayClassifyDamage( const char *damageDefName, const idEntity *inflictor, bool &outExplosion ) {
+int QrayClassifyDamage( const char *damageDefName, const idEntity *inflictor, bool &outExplosion ) {
 	idStr damageName = damageDefName ? damageDefName : "";
 	damageName.ToLower();
 	idStr inflictorClass = inflictor ? inflictor->spawnArgs.GetString( "classname", "" ) : "";
@@ -2188,38 +2208,238 @@ static int QrayClassifyDamage( const char *damageDefName, const idEntity *inflic
 
 	outExplosion = false;
 	const bool inflictorExplodes = inflictor && inflictor->spawnArgs.FindKey( "explode" ) != NULL;
+	const bool isGrenade =
+		damageName.Find( "grenade" ) >= 0 ||
+		inflictorClass.Find( "grenade" ) >= 0 ||
+		inflictorDef.Find( "grenade" ) >= 0;
+	const bool isRocket =
+		damageName.Find( "rocket" ) >= 0 ||
+		inflictorClass.Find( "rocket" ) >= 0 ||
+		inflictorDef.Find( "rocket" ) >= 0;
 	const bool nameIsExplosion =
-		damageName.Find( "rocket" ) >= 0 || damageName.Find( "grenade" ) >= 0 ||
+		isGrenade || isRocket ||
 		damageName.Find( "explosion" ) >= 0 || damageName.Find( "splash" ) >= 0 ||
 		damageName.Find( "barrel" ) >= 0 || inflictorExplodes ||
-		inflictorClass.Find( "rocket" ) >= 0 || inflictorClass.Find( "grenade" ) >= 0 ||
-		inflictorClass.Find( "barrel" ) >= 0 || inflictorDef.Find( "rocket" ) >= 0 ||
-		inflictorDef.Find( "grenade" ) >= 0 || inflictorDef.Find( "barrel" ) >= 0;
+		inflictorClass.Find( "barrel" ) >= 0 || inflictorDef.Find( "barrel" ) >= 0;
 
-	if ( damageName.Find( "bfg" ) >= 0 || damageName.Find( "soul" ) >= 0 ||
-		 damageName.Find( "lightning" ) >= 0 || damageName.Find( "darklight" ) >= 0 ||
-		 inflictorClass.Find( "bfg" ) >= 0 || inflictorClass.Find( "soulcube" ) >= 0 ||
-		 inflictorDef.Find( "bfg" ) >= 0 || inflictorDef.Find( "soulcube" ) >= 0 ) {
+	if ( damageName.Find( "bfg" ) >= 0 || inflictorClass.Find( "bfg" ) >= 0 ||
+		 inflictorDef.Find( "bfg" ) >= 0 ) {
 		outExplosion = nameIsExplosion;
 		return QRAY_WPN_FULL;
 	}
-	if ( nameIsExplosion ) {
+	if ( isGrenade ) {
+		outExplosion = true;
+		return QRAY_WPN_GRENADE;
+	}
+	if ( isRocket ) {
 		outExplosion = true;
 		return QRAY_WPN_EXPLOSIVE;
 	}
+	if ( nameIsExplosion ) {
+		outExplosion = true;
+		return QRAY_WPN_UNKNOWN;
+	}
+	if ( damageName.Find( "shotgun_double" ) >= 0 ) {
+		return QRAY_WPN_SHOTGUN_DOUBLE;
+	}
 	if ( damageName.Find( "shotgun" ) >= 0 ) {
 		return QRAY_WPN_SHOTGUN;
+	}
+	if ( damageName.Find( "plasma" ) >= 0 ) {
+		return QRAY_WPN_PLASMA;
 	}
 	if ( damageName.Find( "melee" ) >= 0 || damageName.Find( "fist" ) >= 0 ||
 		 damageName.Find( "chainsaw" ) >= 0 || damageName.Find( "claw" ) >= 0 ||
 		 damageName.Find( "bite" ) >= 0 || damageName.Find( "flashlight" ) >= 0 ) {
 		return QRAY_WPN_MELEE;
 	}
-	if ( damageName.Find( "bullet" ) >= 0 || damageName.Find( "pistol" ) >= 0 ||
-		 damageName.Find( "machinegun" ) >= 0 || damageName.Find( "chaingun" ) >= 0 ) {
+	if ( damageName.Find( "chaingun" ) >= 0 ) {
+		return QRAY_WPN_CHAINGUN;
+	}
+	if ( damageName.Find( "machinegun" ) >= 0 ) {
+		return QRAY_WPN_MACHINEGUN;
+	}
+	if ( damageName.Find( "bullet" ) >= 0 || damageName.Find( "pistol" ) >= 0 ) {
 		return QRAY_WPN_BULLET;
 	}
 	return QRAY_WPN_UNKNOWN;
+}
+
+/*
+================
+QrayBoneWorld
+
+World transform of an actor joint taken from its Jolt ragdoll.
+================
+*/
+static bool QrayBoneWorld( const idActor *actor, const char *jointName, idVec3 &pos, idMat3 &axis ) {
+	float m[12];
+	if ( !jointName || !jointName[0] || !qrayGamePhysics || qrayGamePhysics->version != QRAY_GAME_PHYSICS_API_VERSION ||
+		 !qrayGamePhysics->GetRagdollBoneTransform ||
+		 !qrayGamePhysics->GetRagdollBoneTransform( actor->entityNumber, jointName, m ) ) {
+		return false;
+	}
+	pos.Set( m[3], m[7], m[11] );
+	axis[0][0] = m[0];  axis[1][0] = m[1];  axis[2][0] = m[2];
+	axis[0][1] = m[4];  axis[1][1] = m[5];  axis[2][1] = m[6];
+	axis[0][2] = m[8];  axis[1][2] = m[9];  axis[2][2] = m[10];
+	return true;
+}
+
+/*
+================
+idActor::QrayPrepareDeathDrops
+================
+*/
+void idActor::QrayPrepareDeathDrops( void ) {
+	qrayDrops.Clear();
+	const idKeyValue *kv = spawnArgs.MatchPrefix( "def_dropDeathItem", NULL );
+	while ( kv ) {
+		const char *c = kv->GetKey().c_str() + kv->GetKey().Length();
+		if ( idStr::Icmp( c - 5, "Joint" ) != 0 && idStr::Icmp( c - 8, "Rotation" ) != 0 ) {
+			idStr key = kv->GetKey().c_str() + 4;
+			idStr key2 = key;
+			idStr key3 = key;
+			key += "Joint";
+			key2 += "Offset";
+			key3 += "Rotation";
+
+			qrayDeathDrop_t &d = qrayDrops.Alloc();
+			d.def = kv->GetValue();
+			d.joint = spawnArgs.GetString( key );
+			d.offset = spawnArgs.GetVector( key2, "0 0 0" );
+			if ( g_dropItemRotation.GetString()[0] ) {
+				d.rotation.Zero();
+				sscanf( g_dropItemRotation.GetString(), "%f %f %f", &d.rotation.pitch, &d.rotation.yaw, &d.rotation.roll );
+			} else {
+				spawnArgs.GetAngles( key3, "0 0 0", d.rotation );
+			}
+			const jointHandle_t joint = animator.GetJointHandle( d.joint );
+			if ( !af.GetQrayLivingJointWorld( joint, d.livePos, d.liveAxis ) &&
+				 !GetJointWorldTransform( joint, gameLocal.time, d.livePos, d.liveAxis ) ) {
+				d.livePos = GetPhysics()->GetOrigin();
+				d.liveAxis = GetPhysics()->GetAxis();
+			}
+			d.haveRagdoll0 = false;
+			d.pos0.Zero();
+			d.axis0.Identity();
+		}
+		kv = spawnArgs.MatchPrefix( "def_dropDeathItem", kv );
+	}
+
+	// change the skin to hide all items
+	const char *skinName = spawnArgs.GetString( "skin_dropDeath" );
+	if ( skinName[0] ) {
+		SetSkin( declManager->FindSkin( skinName ) );
+	}
+}
+
+/*
+================
+idActor::QraySampleDeathDrops
+
+Reference pose of the drop joints right after the ragdoll was created.
+================
+*/
+void idActor::QraySampleDeathDrops( void ) {
+	qrayDropTime0 = gameLocal.time;
+	for ( int i = 0; i < qrayDrops.Num(); i++ ) {
+		qrayDeathDrop_t &d = qrayDrops[i];
+		d.haveRagdoll0 = QrayBoneWorld( this, d.joint.c_str(), d.pos0, d.axis0 );
+	}
+}
+
+/*
+================
+idActor::Event_QrayDropItems
+
+Spawns the held items at the ragdoll joint, inheriting the joint's linear and angular velocity
+(measured from the ragdoll motion since spawn, so the hit impulse is included).
+================
+*/
+void idActor::Event_QrayDropItems( void ) {
+	const float dt = static_cast<float>( gameLocal.time - qrayDropTime0 ) * 0.001f;
+	for ( int i = 0; i < qrayDrops.Num(); i++ ) {
+		const qrayDeathDrop_t &d = qrayDrops[i];
+		idVec3 pos = d.livePos;
+		idMat3 axis = d.liveAxis;
+		idVec3 vel = af.GetQrayPoseVelocity();
+		idVec3 angVel = vec3_zero;
+		idVec3 pos1;
+		idMat3 axis1;
+		if ( d.haveRagdoll0 && dt > 0.001f && QrayBoneWorld( this, d.joint.c_str(), pos1, axis1 ) ) {
+			pos = pos1;
+			axis = axis1;
+			vel = ( pos1 - d.pos0 ) / dt;
+			// world-space delta rotation between the two samples (rows of idMat3 are the joint axes)
+			idRotation delta = ( axis1.Transpose() * d.axis0 ).ToRotation();
+			float angle = delta.GetAngle();
+			if ( angle > 180.0f ) {
+				angle -= 360.0f;
+			}
+			angVel = delta.GetVec() * ( DEG2RAD( angle ) / dt );
+		}
+		if ( vel.LengthSqr() > 1500.0f * 1500.0f ) {
+			vel *= 1500.0f / vel.Length();
+		}
+		if ( angVel.LengthSqr() > 40.0f * 40.0f ) {
+			angVel *= 40.0f / angVel.Length();
+		}
+		axis = d.rotation.ToMat3() * axis;
+		idEntity *item = idMoveableItem::DropItem( d.def, pos + d.offset, axis, vel, 0, 0 );
+		if ( item ) {
+			item->GetPhysics()->SetAngularVelocity( angVel );
+		}
+	}
+	qrayDrops.Clear();
+}
+
+/*
+================
+QrayHitPosition
+
+World position of a hit on the actor: the hit joint (Jolt bone for corpses) or the body center.
+================
+*/
+static idVec3 QrayHitPosition( idActor *actor, int location, bool corpse ) {
+	idAnimator *anim = actor->GetAnimator();
+	renderEntity_t *re = actor->GetRenderEntity();
+	if ( anim && re && location != INVALID_JOINT && location >= 0 && location < anim->NumJoints() ) {
+		if ( corpse && qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+			 qrayGamePhysics->GetRagdollBoneTransform ) {
+			const char *jointName = anim->GetJointName( static_cast<jointHandle_t>( location ) );
+			float mat12[12];
+			if ( jointName && qrayGamePhysics->GetRagdollBoneTransform( actor->entityNumber, jointName, mat12 ) ) {
+				return idVec3( mat12[3], mat12[7], mat12[11] );
+			}
+		}
+		idVec3 pos;
+		idMat3 axis;
+		if ( anim->GetJointTransform( static_cast<jointHandle_t>( location ), gameLocal.time, pos, axis ) ) {
+			return re->origin + pos * re->axis;
+		}
+	}
+	return re ? ( re->origin + re->bounds.GetCenter() * re->axis ) : actor->GetPhysics()->GetOrigin();
+}
+
+/*
+================
+QrayGibHealth
+
+Quake-style per-monster gib threshold: explicit spawnarg, otherwise by body size.
+================
+*/
+static float QrayGibHealth( const idDict &spawnArgs, float mass ) {
+	if ( spawnArgs.FindKey( "qray_gib_health" ) ) {
+		return -idMath::Fabs( spawnArgs.GetFloat( "qray_gib_health" ) );
+	}
+	if ( mass >= 350.0f ) {
+		return -80.0f;
+	}
+	if ( mass >= 150.0f ) {
+		return -60.0f;
+	}
+	return -35.0f;
 }
 
 /*
@@ -2241,6 +2461,12 @@ Bleeding wounds and surface overlays are applied in the collision code that
 calls Damage()
 ============
 */
+void idActor::SetQrayPendingImpact( const idVec3 &point, bool isDirectHit ) {
+	qrayPendingImpactPos = point;
+	qrayPendingImpactTime = gameLocal.time;
+	qrayPendingDirectHit = isDirectHit;
+}
+
 void idActor::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir,
 					  const char *damageDefName, const float damageScale, const int location ) {
 	if ( !fl.takedamage ) {
@@ -2269,12 +2495,35 @@ void idActor::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir
 	// inform the attacker that they hit someone
 	attacker->DamageFeedback( this, inflictor, damage );
 	if ( damage > 0 ) {
+		const bool wasDead = ( health <= 0 );
+		// pellets of one shot arrive as separate Damage() calls in the same tick
+		if ( qrayAccumTime != gameLocal.time ) {
+			qrayAccumTime = gameLocal.time;
+			qrayAccumDamage = 0.0f;
+		}
+		qrayAccumDamage += static_cast<float>( damage );
+		idPlayer *qrayPlayer = ( attacker && attacker->IsType( idPlayer::Type ) ) ? static_cast<idPlayer *>( attacker ) : NULL;
+		const bool qrayHasQuad = qrayPlayer && qrayPlayer->PowerUpActive( BERSERK );
+
+		if ( wasDead && af.IsQrayActive() ) {
+			// corpse hit: push the Jolt body and progressively sever limbs, never re-kill
+			bool corpseExplosion = false;
+			const int corpseClass = QrayClassifyDamage( damageDefName, inflictor, corpseExplosion );
+			const idVec3 hitPos = ( qrayPendingImpactTime == gameLocal.time )
+									  ? qrayPendingImpactPos
+									  : QrayHitPosition( this, location, true );
+			af.ApplyQrayPostDeathHit( hitPos, dir, static_cast<float>( damage ),
+									  corpseClass, qrayHasQuad );
+			health = -1;
+			return;
+		}
+
 		health -= damage;
 		if ( health <= 0 ) {
 			if ( health < -999 ) {
 				health = -999;
 			}
-			const bool allowDismember = spawnArgs.GetBool( "gib", "1" );
+			const bool allowDismember = !finalBoss && spawnArgs.GetBool( "gib", "1" );
 			const bool damageAllowsGib = damageDef->GetBool( "gib", "0" );
 			bool isExplosion = false;
 			const int weaponClass = QrayClassifyDamage( damageDefName, inflictor, isExplosion );
@@ -2286,7 +2535,7 @@ void idActor::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir
 				memset( &ctx, 0, sizeof( ctx ) );
 				ctx.entnum = entityNumber;
 				ctx.modelPath = renderEntity.hModel->Name();
-				ctx.damage = static_cast<float>( damage );
+				ctx.damage = qrayAccumDamage;
 				ctx.healthAfter = static_cast<float>( health );
 				const float mass = af.GetPhysics()->GetMass();
 				ctx.totalMassKg = ( mass > 1.0f ) ? mass : spawnArgs.GetFloat( "mass", "80" );
@@ -2294,24 +2543,43 @@ void idActor::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir
 				ctx.monsterAllowsGib = allowDismember ? 1 : 0;
 				ctx.damageAllowsGib = damageAllowsGib ? 1 : 0;
 				ctx.isExplosion = isExplosion ? 1 : 0;
-				ctx.hasQuad = 0;
+				ctx.hasQuad = qrayHasQuad ? 1 : 0;
+				ctx.gibHealth = QrayGibHealth( spawnArgs, ctx.totalMassKg );
 				ctx.weaponClass = weaponClass;
 				if ( qrayGamePhysics->ResolveKill( &ctx, &decision ) ) {
 					resolved = true;
 				}
 			}
+			const bool hasPending = ( qrayPendingImpactTime == gameLocal.time );
+			const idVec3 hitPos = hasPending ? qrayPendingImpactPos : QrayHitPosition( this, location, false );
+			const bool isDirectHit = hasPending ? qrayPendingDirectHit : !isExplosion;
+			const idBounds &absB = GetPhysics()->GetAbsBounds();
+			const float midZ = 0.5f * ( absB[0].z + absB[1].z );
+			const float halfH = 0.5f * ( absB[1].z - absB[0].z );
+			int dismemberZone = 0;
+			if ( hitPos.z > midZ + halfH * 0.15f ) {
+				dismemberZone = 1;
+			} else if ( hitPos.z < midZ - halfH * 0.15f ) {
+				dismemberZone = 2;
+			}
+			af.SetQrayHitPoint( hitPos );
 			if ( resolved ) {
-				af.SetQrayKillContext( dir, static_cast<float>( damage ), allowDismember, allowDismember,
+				af.SetQrayKillContext( dir, qrayAccumDamage, allowDismember, allowDismember,
 									   decision.scenario, decision.severCount, weaponClass, isExplosion,
-									   false, true );
+									   qrayHasQuad, isDirectHit, dismemberZone );
 				// Doom 3 standard gibbing is replaced by the Jolt path: suppress overkill for
 				// intact/partial ragdolls; full dismemberment keeps the overkill state.
 				if ( decision.scenario != QRAY_KILL_FULL && health < 0 ) {
 					health = -1;
 				}
 			} else {
-				af.SetQrayKillContext( dir, static_cast<float>( damage ), allowDismember, allowDismember,
-									   QRAY_KILL_RAGDOLL, 0, weaponClass, isExplosion, false, true );
+				af.SetQrayKillContext( dir, qrayAccumDamage, allowDismember, allowDismember,
+									   QRAY_KILL_RAGDOLL, 0, weaponClass, isExplosion, qrayHasQuad,
+									   isDirectHit, dismemberZone );
+			}
+			if ( wasDead && !af.IsQrayActive() && qrayAccumDamage > static_cast<float>( damage ) ) {
+				// Additional shotgun pellets arriving in the death tick before StartRagdoll().
+				return;
 			}
 			Killed( inflictor, attacker, damage, dir, location );
 			if ( ( health < -20 ) && spawnArgs.GetBool( "gib" ) && damageDef->GetBool( "gib" ) ) {

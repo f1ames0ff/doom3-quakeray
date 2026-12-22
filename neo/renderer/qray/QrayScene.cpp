@@ -1016,6 +1016,7 @@ void QrayScene_RebuildDtalAndLights(bool rebuildStaticGeometry)
         QrayDynamics_ResetInstancedMeshes();
         g_runtime.UploadStaticGeometry(inst, g_assets, fallbackMat, QraySceneLog);
         g_runtime.UploadWorldClusters(inst, QraySceneLog);
+        QrayPhysics_OnStaticRebuild();
     }
     g_runtime.BuildEmissiveLights(inst, g_assets, fallbackMat, QraySceneLog);
     g_runtime.ReapplyGeneratedLights();

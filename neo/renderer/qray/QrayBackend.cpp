@@ -1309,9 +1309,13 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     EditorSceneRuntime &runtime = QrayScene_GetRuntime();
                     EditorAssetSource &assets = QrayScene_GetAssets();
                     static float s_prevFrameTime = -1.0f;
-                    const float frameDt = (s_prevFrameTime >= 0.0f && vd->floatTime >= s_prevFrameTime)
-                                              ? std::clamp(vd->floatTime - s_prevFrameTime, 0.001f, 0.05f)
-                                              : (1.0f / 60.0f);
+                    const float rawDt = (s_prevFrameTime >= 0.0f && vd->floatTime >= s_prevFrameTime)
+                                            ? (vd->floatTime - s_prevFrameTime)
+                                            : (1.0f / 60.0f);
+                    const bool physPaused = runtime.settings.pauseWorld ||
+                                            (s_prevFrameTime >= 0.0f && rawDt <= 1e-6f);
+                    const float frameDt = std::clamp(rawDt, 0.001f, 0.05f);
+                    const float physDt = physPaused ? 0.0f : frameDt;
                     s_prevFrameTime = vd->floatTime;
 
                     const auto t0 = std::chrono::steady_clock::now();
@@ -1326,7 +1330,7 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
 
                     // Step Jolt before gameplay FX and dynamic geometry upload so chunk
                     // impact blood bursts/stains and ragdoll skinning are visible this frame.
-                    QrayPhysics_StepAndUpload(frameDt);
+                    QrayPhysics_StepAndUpload(physDt, physPaused);
                     const auto tAfterPhys = std::chrono::steady_clock::now();
                     QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
                                                  vd->floatTime);

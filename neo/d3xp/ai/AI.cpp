@@ -1227,6 +1227,9 @@ void idAI::Think( void ) {
 
 	UpdateMuzzleFlash();
 	UpdateAnimation();
+	if ( health > 0 && !AI_DEAD && !fl.hidden && af.IsLoaded() ) {
+		af.UpdateQrayLivingPose();
+	}
 	UpdateParticles();
 	Present();
 	UpdateDamageEffects();

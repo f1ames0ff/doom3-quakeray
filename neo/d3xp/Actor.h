@@ -44,6 +44,7 @@ If you have questions concerning this license or the applicable additional terms
 extern const idEventDef AI_EnableEyeFocus;
 extern const idEventDef AI_DisableEyeFocus;
 extern const idEventDef EV_Footstep;
+extern const idEventDef EV_QrayDropItems;
 extern const idEventDef EV_FootstepLeft;
 extern const idEventDef EV_FootstepRight;
 extern const idEventDef EV_EnableWalkIK;
@@ -112,6 +113,19 @@ typedef struct {
 	jointHandle_t			to;
 } copyJoints_t;
 
+// weapon/item held by the actor that is dropped on death; position and velocities come from the Jolt ragdoll
+struct qrayDeathDrop_t {
+	idStr					def;
+	idStr					joint;
+	idAngles				rotation;
+	idVec3					offset;
+	idVec3					livePos;
+	idMat3					liveAxis;
+	bool					haveRagdoll0;
+	idVec3					pos0;
+	idMat3					axis0;
+};
+
 class idActor : public idAFEntity_Gibbable {
 public:
 	CLASS_PROTOTYPE( idActor );
@@ -170,6 +184,7 @@ public:
 							// damage
 	void					SetupDamageGroups( void );
 	virtual	void			Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir, const char *damageDefName, const float damageScale, const int location );
+	void					SetQrayPendingImpact( const idVec3 &point, bool isDirectHit );
 	int						GetDamageForLocation( int damage, int location );
 	const char *			GetDamageGroup( int location );
 	void					ClearPain( void );
@@ -267,6 +282,16 @@ protected:
 	bool					allowPain;
 	bool					allowEyeFocus;
 	bool					finalBoss;
+	idList<qrayDeathDrop_t>	qrayDrops;
+	int						qrayDropTime0;
+	void					QrayPrepareDeathDrops( void );
+	void					QraySampleDeathDrops( void );
+	void					Event_QrayDropItems( void );
+	float					qrayAccumDamage;	// damage accumulated this tick (shotgun pellets) for kill classification
+	int						qrayAccumTime;
+	idVec3					qrayPendingImpactPos;
+	int						qrayPendingImpactTime;
+	bool					qrayPendingDirectHit;
 
 	int						painTime;
 

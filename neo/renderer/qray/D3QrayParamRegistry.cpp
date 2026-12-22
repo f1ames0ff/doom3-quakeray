@@ -728,6 +728,7 @@ std::vector<QrayParamDesc> BuildParamRegistry()
 
         // 11. Physics & Ray Acoustics
         { "qray_physics_enable", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Enable QuakeRay Jolt physics/dismemberment core (mirrors r_qrayPhysics)", false, false, &FmtHostBool<&QrayHostExtras::physicsEnable>, &ParseHostBool<&QrayHostExtras::physicsEnable> },
+        { "qray_physics_dismember", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Enable QuakeRay mesh dismemberment & chunk cutting (mirrors r_qrayDismember)", false, false, &FmtHostBool<&QrayHostExtras::physicsDismember>, &ParseHostBool<&QrayHostExtras::physicsDismember> },
         { "qray_physics_collision_boxes", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Draw wireframe debug collision AABBs around active Jolt bodies", false, false, &FmtHostBool<&QrayHostExtras::physicsCollisionBoxes>, &ParseHostBool<&QrayHostExtras::physicsCollisionBoxes> },
         { "qray_audio_enable", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Enable QuakeRay HRTF & ray acoustics (mirrors s_qrayAudio)", false, false, &FmtHostBool<&QrayHostExtras::audioEnable>, &ParseHostBool<&QrayHostExtras::audioEnable> },
         { "qray_audio_hrtf", nullptr, QrayParamGroup::Physics, QrayParamType::String, 0.0f, 0.0f, nullptr, "HRTF profile name (mirrors s_qrayHrtfProfile)", false, false, &FmtAudioHrtf, &ParseAudioHrtf },

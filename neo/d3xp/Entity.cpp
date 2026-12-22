@@ -5394,7 +5394,7 @@ void idAnimatedEntity::AddLocalDamageEffect( jointHandle_t jointNum, const idVec
 
 	if ( gameRenderWorld ) {
 		gameRenderWorld->QrayGameplayFx_SpawnBurst( "gameplay/bloodimpact", origin, dir.ToMat3(),
-													1.0f );
+													0.5f );
 	}
 
 	int type = collisionMaterial->GetSurfaceType();

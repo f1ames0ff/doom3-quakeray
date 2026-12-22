@@ -2,14 +2,23 @@
 #include "framework/CmdSystem.h"
 #include "framework/Common.h"
 #include "framework/CVarSystem.h"
+#include "framework/DeclManager.h"
+#include "framework/FileSystem.h"
 #include "framework/QrayGamePhysics.h"
+#include "cm/CollisionModel.h"
+#include "idlib/math/Math.h"
+#include "renderer/Material.h"
+#include "renderer/qray/D3Material.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayGameplayFx.h"
 #include "renderer/qray/QrayPhysics.h"
+#include "renderer/qray/QrayPhysicsPure.h"
 #include "renderer/qray/QrayScene.h"
 #include "renderer/qray/QrayStains.h"
 #include "renderer/qray/D3Model.h"
+#include "sound/sound.h"
 
+#include <EditorSceneRuntime.h>
 #include <EditorSpatial.h>
 #include <Scene.h>
 #include <qray/dismember_preset.h>
@@ -23,6 +32,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -31,6 +42,32 @@
 
 idCVar r_qrayPhysics("r_qrayPhysics", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
                      "enable QuakeRay Jolt physics core & dismemberment bridge");
+idCVar r_qrayDismember("r_qrayDismember", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+                       "enable QuakeRay progressive dismemberment and limb severing");
+idCVar r_qrayDismemberPath("r_qrayDismemberPath", "", CVAR_RENDERER | CVAR_ARCHIVE,
+                           "optional override path to qray.dismember.yaml");
+idCVar r_qrayImpulseScale("r_qrayImpulseScale", "1.0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                          "master multiplier for QuakeRay ragdoll and gore impulse");
+idCVar r_qrayImpulsePistol("r_qrayImpulsePistol", "0.45", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                           "QuakeRay ragdoll impulse scale for pistol / generic bullets");
+idCVar r_qrayImpulseMachinegun("r_qrayImpulseMachinegun", "0.45", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                               "QuakeRay ragdoll impulse scale for machinegun");
+idCVar r_qrayImpulseChaingun("r_qrayImpulseChaingun", "0.50", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                             "QuakeRay ragdoll impulse scale for chaingun");
+idCVar r_qrayImpulseMelee("r_qrayImpulseMelee", "0.55", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                          "QuakeRay ragdoll impulse scale for melee / fist / chainsaw");
+idCVar r_qrayImpulsePlasma("r_qrayImpulsePlasma", "0.65", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                           "QuakeRay ragdoll impulse scale for plasma gun");
+idCVar r_qrayImpulseShotgun("r_qrayImpulseShotgun", "0.50", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                            "QuakeRay ragdoll impulse scale for shotgun");
+idCVar r_qrayImpulseShotgunDouble("r_qrayImpulseShotgunDouble", "0.65", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                                  "QuakeRay ragdoll impulse scale for RoE double shotgun");
+idCVar r_qrayImpulseGrenade("r_qrayImpulseGrenade", "0.65", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                            "QuakeRay ragdoll impulse scale for hand grenades");
+idCVar r_qrayImpulseRocket("r_qrayImpulseRocket", "0.75", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                           "QuakeRay ragdoll impulse scale for rocket launcher");
+idCVar r_qrayImpulseBfg("r_qrayImpulseBfg", "0.90", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+                        "QuakeRay ragdoll impulse scale for BFG");
 
 namespace
 {
@@ -122,15 +159,350 @@ constexpr int kMaxChunkBloodBurstsPerFrame = 16;
 constexpr int kMaxChunkBloodStainsPerFrame = 6;
 constexpr int kMaxChunkBloodProbesPerFrame = 8;
 constexpr int kMaxChunkSpawnBurstsPerCall = 8;
+constexpr int kMaxChunkSoundsPerFrame = 4;
+constexpr size_t kPhysicsSoundEmitterPoolSize = 8u;
+
+struct LiquidBox
+{
+    float minsQu[3] = { 0.0f, 0.0f, 0.0f };
+    float maxsQu[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+struct PendingCrushEvent
+{
+    int entnum = -1;
+    float posQu[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+struct ChunkTrailState
+{
+    bool valid = false;
+    uint32_t slotId = 0u;
+    const void *modelKey = nullptr;
+    float prevPosQu[3] = { 0.0f, 0.0f, 0.0f };
+};
 
 std::unordered_map<std::string, std::unique_ptr<RagdollRigAsset>> g_ragdollRigs;
 std::unordered_map<int, ActiveRagdoll> g_activeRagdolls;
 std::unordered_map<int, EntitySkinOverride> g_entitySkinOverrides;
 int g_nextEntitySkinToken = 1;
 std::vector<CollectedChunkView> g_chunkViews;
+std::array<ChunkTrailState, QR_MAX_ACTIVE_CHUNKS> g_chunkTrails{};
+std::vector<QrayLiquidIsland> g_staticLiquidIslands;
+std::vector<LiquidBox> g_gameLiquidBoxes;
+std::deque<PendingCrushEvent> g_pendingCrushedForGame;
+std::array<idSoundEmitter *, kPhysicsSoundEmitterPoolSize> g_soundEmitters{};
+idSoundWorld *g_soundEmitterWorld = nullptr;
+size_t g_nextSoundEmitter = 0u;
 uint32_t g_chunkBloodSeedCounter = 1u;
+uint32_t g_fleshSoundCounter = 0u;
+uint64_t g_chunkFrozenEpoch = 1ull;
+int g_cmWaterState = 0; // 0 = unchecked, 1 = model 0 has CONTENTS_WATER, -1 = unavailable / no water
+bool g_wasPhysicsEnabled = true;
+
+bool QrayPointInLiquid(const float posQu[3]);
+
+void BumpChunkFrozenEpoch(void)
+{
+    g_chunkFrozenEpoch = (g_chunkFrozenEpoch + 1ull) & 0x1FFull;
+    if (g_chunkFrozenEpoch == 0ull)
+    {
+        g_chunkFrozenEpoch = 1ull;
+    }
+}
+
+void ResetLiquidQueryCache(void)
+{
+    g_staticLiquidIslands.clear();
+    g_gameLiquidBoxes.clear();
+    g_cmWaterState = 0;
+}
+
+void ResetChunkTrailStates(void)
+{
+    g_chunkTrails.fill(ChunkTrailState{});
+}
+
+void UpdateChunkBloodTrails(void)
+{
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        ChunkTrailState &state = g_chunkTrails[slot];
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) == 0 || !chunk.active)
+        {
+            state.valid = false;
+            continue;
+        }
+        if (chunk.is_weapon_prop || chunk.sleeping || chunk.age_sec >= 2.2)
+        {
+            state.valid = false;
+            continue;
+        }
+        const bool sameChunk = state.valid && state.slotId == chunk.slot_id &&
+                               state.modelKey == chunk.model_key;
+        if (sameChunk)
+        {
+            const bool heavy = (chunk.num_surfaces > 1u) || (chunk.meat_cap.num_vertices > 24u);
+            QrayGameplayFx_SpawnGibTrail(state.prevPosQu, chunk.curr_pos_qu, heavy,
+                                         QrayPointInLiquid(chunk.curr_pos_qu));
+        }
+        state.valid = true;
+        state.slotId = chunk.slot_id;
+        state.modelKey = chunk.model_key;
+        std::copy_n(chunk.curr_pos_qu, 3, state.prevPosQu);
+    }
+}
 
 void EmitChunkBloodBurst(const float originQu[3], const float dir[3], float scale);
+
+void ShutdownPhysicsAudioEmitters(void)
+{
+    for (idSoundEmitter *&em : g_soundEmitters)
+    {
+        if (em)
+        {
+            em->Free(true);
+            em = nullptr;
+        }
+    }
+    g_soundEmitterWorld = nullptr;
+    g_nextSoundEmitter = 0u;
+}
+
+void PlayPhysicsWorldSound(const float posQu[3], const char *shaderName, float volumeDbOffset)
+{
+    if (!soundSystem || !declManager || !shaderName || shaderName[0] == '\0' || !posQu ||
+        !std::isfinite(posQu[0]) || !std::isfinite(posQu[1]) || !std::isfinite(posQu[2]))
+    {
+        return;
+    }
+    idSoundWorld *sw = soundSystem->GetPlayingSoundWorld();
+    if (!sw || sw->IsPaused())
+    {
+        return;
+    }
+    if (g_soundEmitterWorld != sw)
+    {
+        ShutdownPhysicsAudioEmitters();
+        g_soundEmitterWorld = sw;
+    }
+    const idSoundShader *shader = declManager->FindSound(shaderName, false);
+    if (!shader)
+    {
+        return;
+    }
+    idSoundEmitter *&em = g_soundEmitters[g_nextSoundEmitter];
+    g_nextSoundEmitter = (g_nextSoundEmitter + 1u) % kPhysicsSoundEmitterPoolSize;
+    if (!em)
+    {
+        em = sw->AllocSoundEmitter();
+    }
+    if (!em)
+    {
+        return;
+    }
+    const soundShaderParms_t *baseParms = shader->GetParms();
+    soundShaderParms_t parms = baseParms ? *baseParms : soundShaderParms_t{};
+    parms.volume += volumeDbOffset;
+    const idVec3 origin(posQu[0], posQu[1], posQu[2]);
+    em->UpdateEmitter(origin, 0, &parms);
+    const float diversity = static_cast<float>((g_fleshSoundCounter++) & 0xFFu) / 256.0f;
+    em->StartSound(shader, SCHANNEL_ANY, diversity, 0);
+}
+
+bool ReadFileToString(const std::string &osPath, std::string &out)
+{
+    out.clear();
+    if (osPath.empty())
+    {
+        return false;
+    }
+    std::ifstream f(osPath, std::ios::binary | std::ios::ate);
+    if (!f)
+    {
+        return false;
+    }
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0 || sz > 16 * 1024 * 1024)
+    {
+        return false;
+    }
+    out.resize(static_cast<size_t>(sz));
+    f.seekg(0, std::ios::beg);
+    if (!f.read(out.data(), sz))
+    {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool ReadVfsFileToString(const char *relPath, std::string &out)
+{
+    out.clear();
+    if (!fileSystem || !relPath || relPath[0] == '\0')
+    {
+        return false;
+    }
+    void *buf = nullptr;
+    const int len = fileSystem->ReadFile(relPath, &buf, nullptr);
+    if (len <= 0 || !buf)
+    {
+        if (buf)
+        {
+            fileSystem->FreeFile(buf);
+        }
+        return false;
+    }
+    out.assign(static_cast<const char *>(buf), static_cast<size_t>(len));
+    fileSystem->FreeFile(buf);
+    return true;
+}
+
+std::string JoinOsPath(const char *base, const char *mod, const char *file)
+{
+    if (!base || base[0] == '\0' || !file || file[0] == '\0')
+    {
+        return "";
+    }
+    std::string p(base);
+    if (!p.empty() && p.back() != '/' && p.back() != '\\')
+    {
+        p.push_back('/');
+    }
+    if (mod && mod[0] != '\0')
+    {
+        p += mod;
+        if (p.back() != '/' && p.back() != '\\')
+        {
+            p.push_back('/');
+        }
+    }
+    p += file;
+    return p;
+}
+
+void BindPresetToRigAsset(RagdollRigAsset &asset)
+{
+    asset.hasPreset = false;
+    asset.preset = qr_dismember_preset_t{};
+    if (!asset.rig)
+    {
+        return;
+    }
+    char normName[64]{};
+    QR_DismemberPresets_NormalizeModelName(asset.path.c_str(), normName, sizeof(normName));
+    const qr_dismember_preset_t *preset =
+        QR_DismemberPresets_Find(normName, asset.rig->mesh_topology_hash);
+    if (!preset)
+    {
+        preset = QR_DismemberPresets_Find(normName, 0ull);
+    }
+    if (preset)
+    {
+        asset.preset = *preset;
+        asset.hasPreset = true;
+    }
+}
+
+void ReloadDismemberPresets(void)
+{
+    if (!g_initialized)
+    {
+        return;
+    }
+    QR_DismemberPresets_Clear();
+
+    const char *basePath = cvarSystem ? cvarSystem->GetCVarString("fs_basepath") : "";
+    const char *savePath = cvarSystem ? cvarSystem->GetCVarString("fs_savepath") : "";
+    const char *fsGame = cvarSystem ? cvarSystem->GetCVarString("fs_game") : "";
+    const bool hasActiveMod = fsGame && fsGame[0] != '\0' && idStr::Icmp(fsGame, "base") != 0;
+
+    std::string baseYaml;
+    if (ReadFileToString(JoinOsPath(basePath, "base", "qray.dismember.yaml"), baseYaml) ||
+        ReadFileToString(JoinOsPath(savePath, "base", "qray.dismember.yaml"), baseYaml) ||
+        (!hasActiveMod && ReadVfsFileToString("qray.dismember.yaml", baseYaml)))
+    {
+        QR_DismemberPresets_LoadYamlBuffer(baseYaml.data(), baseYaml.size(), 0u);
+    }
+
+    if (hasActiveMod)
+    {
+        std::string modYaml;
+        if (ReadFileToString(JoinOsPath(basePath, fsGame, "qray.dismember.yaml"), modYaml) ||
+            ReadFileToString(JoinOsPath(savePath, fsGame, "qray.dismember.yaml"), modYaml) ||
+            ReadVfsFileToString("qray.dismember.yaml", modYaml))
+        {
+            if (modYaml != baseYaml)
+            {
+                QR_DismemberPresets_LoadYamlBuffer(modYaml.data(), modYaml.size(), 1u);
+            }
+        }
+    }
+
+    const char *overridePath = r_qrayDismemberPath.GetString();
+    if (overridePath && overridePath[0] != '\0')
+    {
+        std::string overrideYaml;
+        if (ReadFileToString(overridePath, overrideYaml))
+        {
+            QR_DismemberPresets_LoadYamlBuffer(overrideYaml.data(), overrideYaml.size(), 1u);
+        }
+    }
+
+    for (auto &kv : g_ragdollRigs)
+    {
+        if (kv.second)
+        {
+            BindPresetToRigAsset(*kv.second);
+        }
+    }
+}
+
+void EraseActiveRagdollAndToken(int entnum)
+{
+    const auto it = g_activeRagdolls.find(entnum);
+    if (it == g_activeRagdolls.end())
+    {
+        return;
+    }
+    const int oldToken = it->second.skinToken;
+    g_activeRagdolls.erase(it);
+    if (oldToken <= 0)
+    {
+        return;
+    }
+    bool referencedByChunk = false;
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) != 0 && chunk.active != 0 &&
+            chunk.skinnum == oldToken)
+        {
+            referencedByChunk = true;
+            break;
+        }
+    }
+    if (!referencedByChunk)
+    {
+        const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+        for (uint32_t i = 0u; i < frozenCount; ++i)
+        {
+            qr_chunk_render_t chunk{};
+            if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) != 0 && chunk.active != 0 &&
+                chunk.skinnum == oldToken)
+            {
+                referencedByChunk = true;
+                break;
+            }
+        }
+    }
+    if (!referencedByChunk)
+    {
+        g_entitySkinOverrides.erase(oldToken);
+    }
+}
 
 ChunkSpawnSnapshot SnapshotChunkSpawns(void)
 {
@@ -236,7 +608,7 @@ void EmitNewChunkBloodBursts(const ChunkSpawnSnapshot &before)
         {
             continue;
         }
-        EmitChunkBloodBurst(chunk.curr_pos_qu, kUp, 0.85f);
+        EmitChunkBloodBurst(chunk.curr_pos_qu, kUp, 1.0f);
         --burstBudget;
     }
 
@@ -273,7 +645,7 @@ void EmitNewChunkBloodBursts(const ChunkSpawnSnapshot &before)
         {
             continue;
         }
-        EmitChunkBloodBurst(chunk.curr_pos_qu, kUp, 0.85f);
+        EmitChunkBloodBurst(chunk.curr_pos_qu, kUp, 1.0f);
         --burstBudget;
     }
 }
@@ -370,27 +742,50 @@ void PruneEntitySkinOverrides(void)
 
 float QrayWeaponImpulseScale(int weaponClass, void *)
 {
+    const float master = std::max(0.0f, r_qrayImpulseScale.GetFloat());
+    float perWeapon = QrayDefaultWeaponImpulseScale(weaponClass);
     switch (weaponClass)
     {
     case QRAY_WPN_BULLET:
-        return 0.75f;
+        perWeapon = r_qrayImpulsePistol.GetFloat();
+        break;
+    case QRAY_WPN_MACHINEGUN:
+        perWeapon = r_qrayImpulseMachinegun.GetFloat();
+        break;
+    case QRAY_WPN_CHAINGUN:
+        perWeapon = r_qrayImpulseChaingun.GetFloat();
+        break;
     case QRAY_WPN_SHOTGUN:
-        return 1.0f;
+        perWeapon = r_qrayImpulseShotgun.GetFloat();
+        break;
+    case QRAY_WPN_SHOTGUN_DOUBLE:
+        perWeapon = r_qrayImpulseShotgunDouble.GetFloat();
+        break;
+    case QRAY_WPN_PLASMA:
+        perWeapon = r_qrayImpulsePlasma.GetFloat();
+        break;
     case QRAY_WPN_MELEE:
-        return 0.85f;
+        perWeapon = r_qrayImpulseMelee.GetFloat();
+        break;
+    case QRAY_WPN_GRENADE:
+        perWeapon = r_qrayImpulseGrenade.GetFloat();
+        break;
     case QRAY_WPN_EXPLOSIVE:
-        return 1.35f;
+        perWeapon = r_qrayImpulseRocket.GetFloat();
+        break;
     case QRAY_WPN_FULL:
-        return 1.5f;
+        perWeapon = r_qrayImpulseBfg.GetFloat();
+        break;
     default:
-        return 1.0f;
+        break;
     }
+    return master * std::max(0.0f, perWeapon);
 }
 
 int QrayComputeSeverCount(int weaponClass, float damage, uint32_t, int isLarge, int hasQuad,
                           int remainingParts, void *)
 {
-    if (remainingParts <= 0)
+    if (remainingParts <= 0 || !QrayIsDismemberWeaponClass(weaponClass))
     {
         return 0;
     }
@@ -398,28 +793,24 @@ int QrayComputeSeverCount(int weaponClass, float damage, uint32_t, int isLarge, 
     int severCount = 0;
     switch (weaponClass)
     {
+    case QRAY_WPN_SHOTGUN_DOUBLE:
+        severCount = (scaledDamage >= 120.0f) ? 3 : 2;
+        break;
     case QRAY_WPN_SHOTGUN:
         severCount = (scaledDamage >= 90.0f) ? 2 : 1;
         break;
+    case QRAY_WPN_PLASMA:
+        severCount = (scaledDamage >= 60.0f) ? 2 : (scaledDamage >= 10.0f) ? 1 : 0;
+        break;
     case QRAY_WPN_EXPLOSIVE:
+    case QRAY_WPN_GRENADE:
         severCount = 4;
         break;
     case QRAY_WPN_FULL:
         severCount = remainingParts;
         break;
-    case QRAY_WPN_MELEE:
-        severCount = 1;
-        break;
-    case QRAY_WPN_BULLET:
-        severCount = (scaledDamage >= 20.0f) ? 1 : 0;
-        break;
     default:
-        severCount = (scaledDamage >= 140.0f) ? 4
-                   : (scaledDamage >= 90.0f)  ? 3
-                   : (scaledDamage >= 50.0f)  ? 2
-                   : (scaledDamage >= 25.0f)  ? 1
-                                              : 0;
-        break;
+        return 0;
     }
     if (isLarge && weaponClass != QRAY_WPN_FULL)
     {
@@ -430,27 +821,22 @@ int QrayComputeSeverCount(int weaponClass, float damage, uint32_t, int isLarge, 
 
 uint32_t QrayClassifyHit(int weaponClass, float damage, int hasQuad, void *)
 {
+    (void)damage;
+    (void)hasQuad;
+    // Doom 3 has no nail-gun / stake weapons, so wall pinning is completely disabled (PHYS-10 N/A).
     uint32_t flags = 0u;
-    const float scaledDamage = damage * (hasQuad ? 2.0f : 1.0f);
-    if (weaponClass == QRAY_WPN_EXPLOSIVE)
+    if (!QrayIsDismemberWeaponClass(weaponClass))
+    {
+        return flags;
+    }
+    if (weaponClass == QRAY_WPN_EXPLOSIVE || weaponClass == QRAY_WPN_GRENADE)
     {
         flags |= QR_PHYSICS_HIT_EXPLOSION | QR_PHYSICS_HIT_HEAVY_SEVER;
     }
-    else if (weaponClass == QRAY_WPN_FULL)
+    else if (weaponClass == QRAY_WPN_FULL || weaponClass == QRAY_WPN_SHOTGUN_DOUBLE ||
+             weaponClass == QRAY_WPN_SHOTGUN || weaponClass == QRAY_WPN_PLASMA)
     {
         flags |= QR_PHYSICS_HIT_HEAVY_SEVER;
-    }
-    else if (weaponClass == QRAY_WPN_SHOTGUN || scaledDamage >= 35.0f)
-    {
-        flags |= QR_PHYSICS_HIT_WALL_PIN;
-        if (scaledDamage >= 35.0f)
-        {
-            flags |= QR_PHYSICS_HIT_HEAVY_SEVER;
-        }
-    }
-    else if (weaponClass == QRAY_WPN_MELEE || weaponClass == QRAY_WPN_BULLET)
-    {
-        flags |= QR_PHYSICS_HIT_WALL_PIN;
     }
     return flags;
 }
@@ -581,19 +967,7 @@ RagdollRigAsset *GetOrLoadRagdollAsset(const char *modelPath)
         asset->cutSurfaces.push_back(surf);
     }
 
-    char normName[64]{};
-    QR_DismemberPresets_NormalizeModelName(key.c_str(), normName, sizeof(normName));
-    const qr_dismember_preset_t *preset =
-        QR_DismemberPresets_Find(normName, asset->rig->mesh_topology_hash);
-    if (!preset)
-    {
-        preset = QR_DismemberPresets_Find(normName, 0ull);
-    }
-    if (preset)
-    {
-        asset->preset = *preset;
-        asset->hasPreset = true;
-    }
+    BindPresetToRigAsset(*asset);
 
     RagdollRigAsset *raw = asset.get();
     g_ragdollRigs.emplace(key, std::move(asset));
@@ -635,6 +1009,11 @@ bool BuildGameRagdollDesc(const qrayGameRagdollSpawn_t *in, RagdollRigAsset *ass
                                     pose[j].pos, pose[j].quat);
         }
     }
+    else if (in->jointMats12 && in->numJoints > 0 && common)
+    {
+        common->Warning("QuakeRay Physics: joint count mismatch for '%s' (%d vs rig %u); using bind pose",
+                        asset->path.c_str(), in->numJoints, static_cast<unsigned>(rig->num_bones));
+    }
 
     desc = qr_ragdoll_spawn_desc_t{};
     desc.entnum = in->entnum;
@@ -654,19 +1033,30 @@ bool BuildGameRagdollDesc(const qrayGameRagdollSpawn_t *in, RagdollRigAsset *ass
 
     desc.template_verts = asset->templateVerts.data();
     desc.num_template_verts = static_cast<uint32_t>(asset->templateVerts.size());
-    desc.impulse_scale = (in->impulseScale > 0.0f) ? in->impulseScale : 1.0f;
 
     desc.impulse.has_impulse = in->hasImpulse ? 1 : 0;
     desc.impulse.is_explosion = in->isExplosion ? 1 : 0;
     desc.impulse.is_direct_hit = in->isDirectHit ? 1 : 0;
     desc.impulse.damage = in->damage;
-    const int severCount = fullDismember ? 0 : std::max(0, in->severCount > 0 ? in->severCount : (in->severLimb ? 1 : 0));
+    const bool presetNoGib = asset->hasPreset && asset->preset.tier_override == QR_TIER_OVR_NOGIB;
+    const bool weaponCanDismember = QrayIsDismemberWeaponClass(in->weaponClass) != 0;
+    const bool dismemberEnabled = r_qrayDismember.GetBool() && !presetNoGib && weaponCanDismember;
+    const int severCount = (fullDismember || !dismemberEnabled)
+                               ? 0
+                               : std::max(0, in->severCount > 0 ? in->severCount : (in->severLimb ? 1 : 0));
+    // Direct-hit ragdoll spawn already multiplies by QrayWeaponImpulseScale inside the SDK.
+    // Explosions and full chunk launches only read desc.impulse_scale, so apply QrayWeaponImpulseScale once here.
+    const float rawScale = (in->impulseScale > 0.0f) ? in->impulseScale : 1.0f;
+    const bool usesSpawnImpulseScaleOnly = fullDismember || (in->isExplosion && !in->isDirectHit);
+    desc.impulse_scale = usesSpawnImpulseScaleOnly
+                             ? (rawScale * QrayWeaponImpulseScale(in->weaponClass, nullptr))
+                             : rawScale;
     desc.impulse.sever_limb = (severCount > 0) ? 1 : 0;
     desc.impulse.dismember_zone = fullDismember ? QR_DISMEMBER_FULL
                                                 : std::clamp(in->dismemberZone, 0, 2);
     desc.impulse.cut_seed = in->cutSeed ? in->cutSeed
                                         : (static_cast<uint32_t>(in->entnum) * 747796405u + 1u);
-    desc.impulse.allow_gib = in->allowGib ? 1 : 0;
+    desc.impulse.allow_gib = (in->allowGib && dismemberEnabled) ? 1 : 0;
     desc.impulse.weapon_class = in->weaponClass;
     desc.impulse.has_quad = in->hasQuad ? 1 : 0;
     desc.impulse.sever_count = severCount;
@@ -689,9 +1079,21 @@ bool BuildGameRagdollDesc(const qrayGameRagdollSpawn_t *in, RagdollRigAsset *ass
     desc.sever_closest_limb = severCount;
     desc.preset = asset->hasPreset ? &asset->preset : nullptr;
     desc.ref_positions_xyz = asset->refPositions.empty() ? nullptr : asset->refPositions.data();
-    desc.tier_hint = in->tierHint;
-    desc.disable_post_death_dismember = in->disablePostDeathDismember ? 1 : 0;
-    desc.allow_wall_pin = in->allowWallPin ? 1 : 0;
+    int tierHint = in->tierHint;
+    if (asset->hasPreset)
+    {
+        if (asset->preset.tier_override == QR_TIER_OVR_LARGE)
+        {
+            tierHint = 2;
+        }
+        else if (asset->preset.tier_override == QR_TIER_OVR_NORMAL)
+        {
+            tierHint = 1;
+        }
+    }
+    desc.tier_hint = tierHint;
+    desc.disable_post_death_dismember = (in->disablePostDeathDismember || presetNoGib) ? 1 : 0;
+    desc.allow_wall_pin = 0; // Doom 3 has no wall-pinning weapons (PHYS-10 N/A)
     return true;
 }
 
@@ -709,6 +1111,12 @@ int Bridge_SpawnRagdoll(const qrayGameRagdollSpawn_t *in)
         return 0;
     }
 
+    if (g_activeRagdolls.find(in->entnum) != g_activeRagdolls.end())
+    {
+        EraseActiveRagdollAndToken(in->entnum);
+        QR_PhysicsCore_RetireRagdoll(in->entnum);
+    }
+
     const int ownerToken = StoreEntitySkin(in->entnum, in);
     qr_ragdoll_spawn_desc_t desc{};
     if (!BuildGameRagdollDesc(in, asset, false, ownerToken, desc))
@@ -723,6 +1131,11 @@ int Bridge_SpawnRagdoll(const qrayGameRagdollSpawn_t *in)
         return 0;
     }
     EmitNewChunkBloodBursts(before);
+    if (desc.sever_closest_limb > 0)
+    {
+        QrayGameplayFx_SpawnBlood(desc.impulse.hit_pos_qu, desc.impulse.hit_dir, nullptr, 48,
+                                  QrayPointInLiquid(desc.impulse.hit_pos_qu), true);
+    }
 
     ActiveRagdoll entry;
     entry.entnum = in->entnum;
@@ -734,7 +1147,8 @@ int Bridge_SpawnRagdoll(const qrayGameRagdollSpawn_t *in)
 
 int Bridge_SpawnDismemberedChunks(const qrayGameRagdollSpawn_t *in)
 {
-    if (!g_initialized || !r_qrayPhysics.GetBool() || !in || !in->modelPath)
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !r_qrayDismember.GetBool() || !in ||
+        !in->modelPath)
     {
         return 0;
     }
@@ -742,6 +1156,15 @@ int Bridge_SpawnDismemberedChunks(const qrayGameRagdollSpawn_t *in)
     if (!asset || !asset->rig)
     {
         return 0;
+    }
+    if (asset->hasPreset && asset->preset.tier_override == QR_TIER_OVR_NOGIB)
+    {
+        return 0;
+    }
+    if (g_activeRagdolls.find(in->entnum) != g_activeRagdolls.end())
+    {
+        EraseActiveRagdollAndToken(in->entnum);
+        QR_PhysicsCore_RetireRagdoll(in->entnum);
     }
     const int ownerToken = StoreEntitySkin(in->entnum, in);
     qr_ragdoll_spawn_desc_t desc{};
@@ -789,49 +1212,32 @@ int Bridge_ResolveKill(const qrayGameKillContext_t *ctx, qrayGameKillDecision_t 
             ++severableParts;
         }
     }
-    if (severableParts == 0u || !ctx->monsterAllowsGib)
+    if (severableParts == 0u || !ctx->monsterAllowsGib || !r_qrayDismember.GetBool() ||
+        !QrayIsDismemberWeaponClass(ctx->weaponClass) ||
+        (asset->hasPreset && asset->preset.tier_override == QR_TIER_OVR_NOGIB))
     {
         return 1;
     }
 
-    const bool isLarge = ctx->totalMassKg >= 350.0f || ctx->modelRadiusQu >= 115.0f;
-    int desired = 0;
-    switch (ctx->weaponClass)
+    bool isLarge = ctx->totalMassKg >= 350.0f || ctx->modelRadiusQu >= 115.0f;
+    if (asset->hasPreset)
     {
-    case QRAY_WPN_FULL:
-        desired = static_cast<int>(severableParts);
-        break;
-    case QRAY_WPN_EXPLOSIVE:
-        desired = 4;
-        break;
-    case QRAY_WPN_SHOTGUN:
-        desired = (ctx->damage >= 90.0f) ? 2 : 1;
-        break;
-    case QRAY_WPN_MELEE:
-        desired = 1;
-        break;
-    case QRAY_WPN_BULLET:
-        desired = (ctx->damage >= 20.0f) ? 1 : 0;
-        break;
-    default:
-        desired = (ctx->damage >= 140.0f) ? 4
-                : (ctx->damage >= 90.0f)  ? 3
-                : (ctx->damage >= 50.0f)  ? 2
-                : (ctx->damage >= 25.0f)  ? 1
-                                           : 0;
-        break;
+        if (asset->preset.tier_override == QR_TIER_OVR_LARGE)
+        {
+            isLarge = true;
+        }
+        else if (asset->preset.tier_override == QR_TIER_OVR_NORMAL)
+        {
+            isLarge = false;
+        }
     }
-    if (ctx->isExplosion)
+    // Single source of truth shared with the SDK callback (Quad doubles the damage).
+    int desired = QrayComputeSeverCount(ctx->weaponClass, ctx->damage, 0u, isLarge ? 1 : 0,
+                                        ctx->hasQuad, static_cast<int>(severableParts), nullptr);
+    if (ctx->isExplosion && desired < 4)
     {
-        desired = std::max(desired, 4);
-    }
-    if (desired > 0 && ctx->hasQuad)
-    {
-        desired = std::min(desired + 1, static_cast<int>(severableParts));
-    }
-    if (isLarge && ctx->weaponClass != QRAY_WPN_FULL)
-    {
-        desired = std::min(desired, 2);
+        desired = isLarge ? 2 : 4;
+        desired = std::min(desired, static_cast<int>(severableParts));
     }
     if (desired <= 0)
     {
@@ -839,8 +1245,10 @@ int Bridge_ResolveKill(const qrayGameKillContext_t *ctx, qrayGameKillDecision_t 
     }
 
     const int totalSeverable = static_cast<int>(severableParts);
-    const bool fullAllowed = ctx->damageAllowsGib || ctx->isExplosion ||
-                             ctx->weaponClass == QRAY_WPN_FULL || ctx->healthAfter < -20.0f;
+    // Quake-style gib rule: per-monster health threshold, explosions and "full" weapons always gib.
+    const float gibThreshold = (ctx->gibHealth < 0.0f) ? ctx->gibHealth : -20.0f;
+    const bool fullAllowed = ctx->isExplosion || ctx->weaponClass == QRAY_WPN_FULL ||
+                             ctx->healthAfter < gibThreshold;
     if (desired >= totalSeverable)
     {
         if (fullAllowed)
@@ -865,13 +1273,13 @@ void Bridge_RetireRagdoll(int entnum)
     {
         return;
     }
-    g_activeRagdolls.erase(entnum);
+    EraseActiveRagdollAndToken(entnum);
     QR_PhysicsCore_RetireRagdoll(entnum);
 }
 
 int Bridge_IsRagdollActive(int entnum)
 {
-    if (!g_initialized)
+    if (!g_initialized || !r_qrayPhysics.GetBool())
     {
         return 0;
     }
@@ -882,7 +1290,7 @@ int Bridge_IsRagdollActive(int entnum)
     }
     if (!IsEntryRagdollRenderable(*entry))
     {
-        g_activeRagdolls.erase(entnum);
+        EraseActiveRagdollAndToken(entnum);
         return 0;
     }
     return 1;
@@ -908,86 +1316,83 @@ bool EqualBoneName(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
-void SolveSymmetric4x4Eigen(double N[4][4], double outVec[4])
+bool IsBonePartSevered(int entnum, const ActiveRagdoll &entry, int boneIndex)
 {
-    double A[4][4];
-    double V[4][4];
-    for (int i = 0; i < 4; ++i)
+    if (!entry.asset || !entry.asset->rig || boneIndex < 0)
     {
-        for (int j = 0; j < 4; ++j)
+        return false;
+    }
+    const qr_rig_t *rig = entry.asset->rig;
+    if (static_cast<uint32_t>(boneIndex) >= rig->num_bones)
+    {
+        return false;
+    }
+    const int partIdx = QrayResolveBonePhysPart(rig, boneIndex);
+    if (partIdx <= 0 || static_cast<uint32_t>(partIdx) >= rig->num_parts)
+    {
+        return false;
+    }
+    qr_ragdoll_render_t render{};
+    if (!QR_PhysicsCore_GetRagdollRender(entnum, entry.asset, &render) || !render.active ||
+        !render.is_severed)
+    {
+        return false;
+    }
+    float partPos[3]{};
+    float pelvisPos[3]{};
+    if (!QR_PhysicsCore_GetRagdollPartWorldPos(entnum, static_cast<uint32_t>(partIdx), partPos) ||
+        !QR_PhysicsCore_GetRagdollPartWorldPos(entnum, 0u, pelvisPos))
+    {
+        return true;
+    }
+    const qr_bone_t &partBone = rig->bones[rig->parts[partIdx].bone_index];
+    const qr_bone_t &rootBone = rig->bones[rig->parts[0].bone_index];
+    const float bdx = partBone.bind_pos[0] - rootBone.bind_pos[0];
+    const float bdy = partBone.bind_pos[1] - rootBone.bind_pos[1];
+    const float bdz = partBone.bind_pos[2] - rootBone.bind_pos[2];
+    const float bindDistSq = bdx * bdx + bdy * bdy + bdz * bdz;
+    const float wdx = partPos[0] - pelvisPos[0];
+    const float wdy = partPos[1] - pelvisPos[1];
+    const float wdz = partPos[2] - pelvisPos[2];
+    const float worldDistSq = wdx * wdx + wdy * wdy + wdz * wdz;
+    // SDK GetRagdollPartWorldPos falls back to body 0 (pelvis) when part_to_body[p] < 0.
+    return bindDistSq > 1.0f && worldDistSq < 1e-4f;
+}
+
+int Bridge_IsRagdollPartSevered(int entnum, const char *boneName)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !boneName || !boneName[0])
+    {
+        return 0;
+    }
+    const ActiveRagdoll *entry = FindActiveRagdoll(entnum);
+    if (!entry || !entry->asset || !entry->asset->rig)
+    {
+        return 0;
+    }
+    const qr_rig_t *rig = entry->asset->rig;
+    for (uint32_t b = 0u; b < rig->num_bones; ++b)
+    {
+        if (EqualBoneName(rig->bones[b].name, boneName))
         {
-            A[i][j] = N[i][j];
-            V[i][j] = (i == j) ? 1.0 : 0.0;
+            return IsBonePartSevered(entnum, *entry, static_cast<int>(b)) ? 1 : 0;
         }
     }
-    for (int sweep = 0; sweep < 32; ++sweep)
+    return 0;
+}
+
+int Bridge_IsDeathAnimName(const char *animName)
+{
+    if (!animName || !animName[0])
     {
-        int p = 0, q = 1;
-        double maxAbs = 0.0;
-        for (int i = 0; i < 4; ++i)
-        {
-            for (int j = i + 1; j < 4; ++j)
-            {
-                const double v = std::fabs(A[i][j]);
-                if (v > maxAbs)
-                {
-                    maxAbs = v;
-                    p = i;
-                    q = j;
-                }
-            }
-        }
-        if (maxAbs < 1e-12)
-        {
-            break;
-        }
-        const double app = A[p][p];
-        const double aqq = A[q][q];
-        const double apq = A[p][q];
-        const double tau = (aqq - app) / (2.0 * apq);
-        const double t = (tau >= 0.0 ? 1.0 : -1.0) /
-                         (std::fabs(tau) + std::sqrt(1.0 + tau * tau));
-        const double c = 1.0 / std::sqrt(1.0 + t * t);
-        const double s = t * c;
-        for (int k = 0; k < 4; ++k)
-        {
-            if (k == p || k == q)
-            {
-                continue;
-            }
-            const double akp = A[k][p];
-            const double akq = A[k][q];
-            A[k][p] = A[p][k] = c * akp - s * akq;
-            A[k][q] = A[q][k] = s * akp + c * akq;
-        }
-        A[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-        A[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-        A[p][q] = A[q][p] = 0.0;
-        for (int k = 0; k < 4; ++k)
-        {
-            const double vkp = V[k][p];
-            const double vkq = V[k][q];
-            V[k][p] = c * vkp - s * vkq;
-            V[k][q] = s * vkp + c * vkq;
-        }
+        return 0;
     }
-    int best = 0;
-    for (int i = 1; i < 4; ++i)
-    {
-        if (A[i][i] > A[best][best])
-        {
-            best = i;
-        }
-    }
-    for (int i = 0; i < 4; ++i)
-    {
-        outVec[i] = V[i][best];
-    }
+    return QR_Rig_IsDeathFrameName(animName) != 0 ? 1 : 0;
 }
 
 int Bridge_GetRagdollBoneTransform(int entnum, const char *boneName, float outMat12[12])
 {
-    if (!g_initialized || !boneName || !outMat12)
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !boneName || !outMat12)
     {
         return 0;
     }
@@ -1006,158 +1411,131 @@ int Bridge_GetRagdollBoneTransform(int entnum, const char *boneName, float outMa
             break;
         }
     }
-    if (boneIndex < 0)
+    if (boneIndex < 0 || IsBonePartSevered(entnum, *entry, boneIndex))
     {
         return 0;
     }
 
-    struct PartSample
-    {
-        double a[3];
-        double b[3];
-        double w;
-    };
-    std::vector<PartSample> samples;
-    const float *targetBind = rig->bones[boneIndex].bind_pos;
-    for (uint32_t p = 0u; p < rig->num_parts; ++p)
+    qr_ragdoll_render_t render{};
+    const bool haveRender =
+        QR_PhysicsCore_GetRagdollRender(entnum, entry->asset, &render) != 0 && render.active != 0;
+    const uint32_t numParts = std::min<uint32_t>(rig->num_parts, 64u);
+    std::array<std::array<float, 3>, 64> partWorldQu{};
+    std::array<uint8_t, 64> partValid{};
+    float pelvisPos[3]{};
+    const bool havePelvis = QR_PhysicsCore_GetRagdollPartWorldPos(entnum, 0u, pelvisPos) != 0;
+    for (uint32_t p = 0u; p < numParts; ++p)
     {
         float pos[3]{};
         if (!QR_PhysicsCore_GetRagdollPartWorldPos(entnum, p, pos))
         {
             continue;
         }
-        bool duplicate = false;
-        for (const PartSample &s : samples)
+        partWorldQu[p][0] = pos[0];
+        partWorldQu[p][1] = pos[1];
+        partWorldQu[p][2] = pos[2];
+        bool severed = false;
+        if (p > 0u && havePelvis && haveRender && render.is_severed)
         {
-            const double dx = s.b[0] - pos[0];
-            const double dy = s.b[1] - pos[1];
-            const double dz = s.b[2] - pos[2];
-            if (dx * dx + dy * dy + dz * dz < 0.04)
+            const qr_bone_t &pb = rig->bones[rig->parts[p].bone_index];
+            const qr_bone_t &rb = rig->bones[rig->parts[0].bone_index];
+            const float bdx = pb.bind_pos[0] - rb.bind_pos[0];
+            const float bdy = pb.bind_pos[1] - rb.bind_pos[1];
+            const float bdz = pb.bind_pos[2] - rb.bind_pos[2];
+            const float wdx = pos[0] - pelvisPos[0];
+            const float wdy = pos[1] - pelvisPos[1];
+            const float wdz = pos[2] - pelvisPos[2];
+            if ((bdx * bdx + bdy * bdy + bdz * bdz) > 1.0f &&
+                (wdx * wdx + wdy * wdy + wdz * wdz) < 1e-4f)
             {
-                duplicate = true;
-                break;
+                severed = true;
             }
         }
-        if (duplicate)
+        if (!severed)
         {
-            continue;
-        }
-        const qr_bone_t &partBone = rig->bones[rig->parts[p].bone_index];
-        PartSample sample{};
-        for (int k = 0; k < 3; ++k)
-        {
-            sample.a[k] = partBone.bind_pos[k];
-            sample.b[k] = pos[k];
-        }
-        const double dx = sample.a[0] - targetBind[0];
-        const double dy = sample.a[1] - targetBind[1];
-        const double dz = sample.a[2] - targetBind[2];
-        sample.w = 1.0 / (1.0 + (dx * dx + dy * dy + dz * dz) / 3600.0);
-        samples.push_back(sample);
-    }
-    if (samples.size() < 2u)
-    {
-        return 0;
-    }
-
-    double ca[3]{}, cb[3]{}, wsum = 0.0;
-    for (const PartSample &s : samples)
-    {
-        wsum += s.w;
-        for (int k = 0; k < 3; ++k)
-        {
-            ca[k] += s.a[k] * s.w;
-            cb[k] += s.b[k] * s.w;
+            partValid[p] = 1u;
         }
     }
-    if (wsum <= 1e-6)
-    {
-        return 0;
-    }
-    for (int k = 0; k < 3; ++k)
-    {
-        ca[k] /= wsum;
-        cb[k] /= wsum;
-    }
-
-    double S[3][3]{};
-    for (const PartSample &s : samples)
-    {
-        double da[3], db[3];
-        for (int k = 0; k < 3; ++k)
-        {
-            da[k] = s.a[k] - ca[k];
-            db[k] = s.b[k] - cb[k];
-        }
-        for (int r = 0; r < 3; ++r)
-        {
-            for (int c = 0; c < 3; ++c)
-            {
-                S[r][c] += s.w * da[r] * db[c];
-            }
-        }
-    }
-    const double Sxx = S[0][0], Sxy = S[0][1], Sxz = S[0][2];
-    const double Syx = S[1][0], Syy = S[1][1], Syz = S[1][2];
-    const double Szx = S[2][0], Szy = S[2][1], Szz = S[2][2];
-    double N[4][4] = {
-        { Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx },
-        { Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz },
-        { Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy },
-        { Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz },
-    };
-    double q[4]{};
-    SolveSymmetric4x4Eigen(N, q);
-    const double qlen = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (qlen < 1e-9)
-    {
-        return 0;
-    }
-    for (int i = 0; i < 4; ++i)
-    {
-        q[i] /= qlen;
-    }
-    const double w = q[0], x = q[1], y = q[2], z = q[3];
-    const double R[3][3] = {
-        { 1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y) },
-        { 2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x) },
-        { 2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y) },
-    };
-    float kmat[12]{};
-    for (int r = 0; r < 3; ++r)
-    {
-        for (int c = 0; c < 3; ++c)
-        {
-            kmat[r * 4 + c] = static_cast<float>(R[r][c]);
-        }
-    }
-    for (int r = 0; r < 3; ++r)
-    {
-        kmat[r * 4 + 3] = static_cast<float>(cb[r] -
-            (R[r][0] * ca[0] + R[r][1] * ca[1] + R[r][2] * ca[2]));
-    }
-    float bindMat[12]{};
-    QR_Rig_Mat34FromPosQuat(rig->bones[boneIndex].bind_pos, rig->bones[boneIndex].bind_quat, bindMat);
-    QR_Rig_Mat34Mul(kmat, bindMat, outMat12);
-    return 1;
+    return QrayComputeRagdollBoneMat12(rig, boneIndex,
+                                       reinterpret_cast<const float (*)[3]>(partWorldQu.data()),
+                                       partValid.data(), outMat12)
+               ? 1
+               : 0;
 }
 
-void Bridge_ApplyExplosion(const float posQu[3], float radiusQu, float damage, int allowDismember)
+int Bridge_ApplyExplosion(const float posQu[3], float radiusQu, float damage, int weaponClass,
+                          int hasQuad, int allowDismember, qrayGameExplosionResult_t *out)
 {
-    if (!g_initialized || !posQu)
+    if (out)
     {
-        return;
+        std::memset(out, 0, sizeof(*out));
     }
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !posQu)
+    {
+        return 0;
+    }
+    const bool dismemberOk = allowDismember != 0 && r_qrayDismember.GetBool() &&
+                             QrayIsDismemberWeaponClass(weaponClass) != 0;
+    qr_physics_explosion_desc_t desc{};
+    std::copy_n(posQu, 3, desc.pos_qu);
+    desc.radius_qu = radiusQu;
+    desc.damage = damage;
+    desc.weapon_class = (weaponClass != QRAY_WPN_UNKNOWN) ? weaponClass : QRAY_WPN_EXPLOSIVE;
+    desc.has_quad = hasQuad ? 1 : 0;
+    desc.allow_dismember = dismemberOk ? 1 : 0;
+
+    int retiredEnts[QRAY_MAX_RETIRED_ENTS]{};
+    float severPosQu[QRAY_MAX_SEVER_POS][3]{};
+    int severCount = 0;
+    qr_physics_explosion_out_t sdkOut{};
+    sdkOut.retired_ents = retiredEnts;
+    sdkOut.sever_pos_qu = severPosQu;
+    sdkOut.sever_count = &severCount;
+    sdkOut.max_retired = QRAY_MAX_RETIRED_ENTS;
+    sdkOut.max_sever_pos = QRAY_MAX_SEVER_POS;
+
     const ChunkSpawnSnapshot before = SnapshotChunkSpawns();
-    QR_PhysicsCore_ApplyExplosion(posQu, radiusQu, damage, allowDismember, nullptr, 0);
+    const int retiredCount = std::clamp(QR_PhysicsCore_ApplyExplosionEx(&desc, &sdkOut), 0, QRAY_MAX_RETIRED_ENTS);
     EmitNewChunkBloodBursts(before);
+
+    for (int i = 0; i < retiredCount; ++i)
+    {
+        EraseActiveRagdollAndToken(retiredEnts[i]);
+    }
+    const int clampedSevers = std::clamp(severCount, 0, QRAY_MAX_SEVER_POS);
+    const int soundLimit = std::min(clampedSevers, 4);
+    for (int i = 0; i < clampedSevers; ++i)
+    {
+        QrayGameplayFx_SpawnBlood(severPosQu[i], nullptr, nullptr, 48,
+                                  QrayPointInLiquid(severPosQu[i]), true);
+        if (i < soundLimit)
+        {
+            PlayPhysicsWorldSound(severPosQu[i], "sound_giblets", -2.0f);
+        }
+    }
+    if (out)
+    {
+        out->retiredCount = retiredCount;
+        std::copy_n(retiredEnts, retiredCount, out->retiredEnts);
+        out->severCount = clampedSevers;
+        for (int i = 0; i < clampedSevers; ++i)
+        {
+            std::copy_n(severPosQu[i], 3, out->severPosQu[i]);
+        }
+    }
+    return retiredCount;
 }
 
 int Bridge_ApplyHitRay(const float startQu[3], const float endQu[3], float radiusQu, float damage,
                        int ignoreEntnum, int weaponClass, int hasQuad, uint32_t cutSeed,
-                       int allowDismember)
+                       int allowDismember, qrayGameHitRayResult_t *out)
 {
-    if (!g_initialized || !startQu || !endQu)
+    if (out)
+    {
+        std::memset(out, 0, sizeof(*out));
+        out->hitEntnum = -1;
+    }
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !startQu || !endQu)
     {
         return 0;
     }
@@ -1173,11 +1551,277 @@ int Bridge_ApplyHitRay(const float startQu[3], const float endQu[3], float radiu
     desc.weapon_class = weaponClass;
     desc.has_quad = hasQuad;
     desc.cut_seed = cutSeed;
-    desc.allow_dismember = allowDismember;
+    desc.allow_dismember = (allowDismember != 0 && r_qrayDismember.GetBool() &&
+                            QrayIsDismemberWeaponClass(weaponClass) != 0)
+                               ? 1
+                               : 0;
+
+    int hitEntnum = -1;
+    int retiredEnts[QRAY_MAX_RETIRED_ENTS]{};
+    int retiredCount = 0;
+    float hitPosQu[3] = { endQu[0], endQu[1], endQu[2] };
+    int severed = 0;
+    qr_physics_hit_ray_out_t sdkOut{};
+    sdkOut.hit_entnum = &hitEntnum;
+    sdkOut.retired_ents = retiredEnts;
+    sdkOut.retired_count = &retiredCount;
+    sdkOut.hit_pos_qu = hitPosQu;
+    sdkOut.severed = &severed;
+    sdkOut.max_retired = QRAY_MAX_RETIRED_ENTS;
+
     const ChunkSpawnSnapshot before = SnapshotChunkSpawns();
-    const int result = QR_PhysicsCore_ApplyHitRay(&desc, nullptr);
+    const int result = QR_PhysicsCore_ApplyHitRay(&desc, &sdkOut);
     EmitNewChunkBloodBursts(before);
+
+    if (result)
+    {
+        const int clampedRetired = std::clamp(retiredCount, 0, QRAY_MAX_RETIRED_ENTS);
+        for (int i = 0; i < clampedRetired; ++i)
+        {
+            EraseActiveRagdollAndToken(retiredEnts[i]);
+        }
+        float dir[3] = { endQu[0] - startQu[0], endQu[1] - startQu[1], endQu[2] - startQu[2] };
+        QrayGameplayFx_SpawnBlood(hitPosQu, dir, nullptr, severed ? 48 : 14,
+                                  QrayPointInLiquid(hitPosQu), true);
+        PlayPhysicsWorldSound(hitPosQu, severed ? "sound_giblets" : "bullet_impact_flesh", severed ? -2.0f : -6.0f);
+        if (out)
+        {
+            out->hitEntnum = hitEntnum;
+            out->severed = severed;
+            std::copy_n(hitPosQu, 3, out->hitPosQu);
+            out->retiredCount = clampedRetired;
+            std::copy_n(retiredEnts, clampedRetired, out->retiredEnts);
+        }
+    }
     return result;
+}
+
+void Bridge_SyncKinematicBrushes(const qrayGameBrush_t *brushes, int count, float dt)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || count < 0 || (count > 0 && !brushes))
+    {
+        return;
+    }
+    static std::vector<qr_kinematic_sync_t> sync;
+    sync.clear();
+    sync.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i)
+    {
+        const qrayGameBrush_t &b = brushes[i];
+        qr_kinematic_sync_t k{};
+        k.brush_key = b.key;
+        if (b.verticesXyz && b.numVertices > 0 && b.indices && b.numIndices >= 3)
+        {
+            k.mesh.vertices_xyz = b.verticesXyz;
+            k.mesh.num_vertices = static_cast<uint32_t>(b.numVertices);
+            k.mesh.indices = b.indices;
+            k.mesh.num_indices = static_cast<uint32_t>(b.numIndices);
+        }
+        std::copy_n(b.origin, 3, k.origin_qu);
+        std::copy_n(b.anglesDeg, 3, k.angles_deg);
+        sync.push_back(k);
+    }
+    QR_PhysicsCore_SyncKinematicBrushes(sync.data(), static_cast<uint32_t>(sync.size()),
+                                        std::clamp(dt, 0.001f, 0.05f));
+}
+
+int Bridge_HasActiveBodies(void)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool())
+    {
+        return 0;
+    }
+    qr_physics_stats_t st{};
+    QR_PhysicsCore_GetStats(&st);
+    return (st.active_ragdolls != 0u || st.active_chunks != 0u) ? 1 : 0;
+}
+
+int Bridge_HasKinematicBrush(uint64_t key)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool())
+    {
+        return 0;
+    }
+    return QR_PhysicsCore_HasKinematicBrush(key);
+}
+
+void Bridge_WakeRagdollsInBox(const float minsQu[3], const float maxsQu[3])
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !minsQu || !maxsQu)
+    {
+        return;
+    }
+    QR_PhysicsCore_WakeRagdollsInBox(minsQu, maxsQu);
+}
+
+int Bridge_PopCrushedRagdoll(int *outEntnum, float outPosQu[3])
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || g_pendingCrushedForGame.empty())
+    {
+        return 0;
+    }
+    const PendingCrushEvent ev = g_pendingCrushedForGame.front();
+    g_pendingCrushedForGame.pop_front();
+    if (outEntnum)
+    {
+        *outEntnum = ev.entnum;
+    }
+    if (outPosQu)
+    {
+        std::copy_n(ev.posQu, 3, outPosQu);
+    }
+    return 1;
+}
+
+void Bridge_SyncLiquidVolumes(const qrayGameLiquidBox_t *boxes, int count)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool())
+    {
+        g_gameLiquidBoxes.clear();
+        return;
+    }
+    g_gameLiquidBoxes.clear();
+    if (!boxes || count <= 0)
+    {
+        return;
+    }
+    const int clamped = std::min(count, 256);
+    g_gameLiquidBoxes.reserve(static_cast<size_t>(clamped));
+    for (int i = 0; i < clamped; ++i)
+    {
+        LiquidBox b;
+        std::copy_n(boxes[i].minsQu, 3, b.minsQu);
+        std::copy_n(boxes[i].maxsQu, 3, b.maxsQu);
+        g_gameLiquidBoxes.push_back(b);
+    }
+}
+
+bool PointInLiquidBoxList(const float posQu[3], const std::vector<LiquidBox> &boxes)
+{
+    for (const LiquidBox &b : boxes)
+    {
+        if (posQu[0] >= b.minsQu[0] && posQu[0] <= b.maxsQu[0] &&
+            posQu[1] >= b.minsQu[1] && posQu[1] <= b.maxsQu[1] &&
+            posQu[2] >= b.minsQu[2] && posQu[2] <= b.maxsQu[2])
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+int ProbeWorldClusterAtPoint(const float posQu[3])
+{
+    if (!posQu || !std::isfinite(posQu[0]) || !std::isfinite(posQu[1]) || !std::isfinite(posQu[2]))
+    {
+        return 0;
+    }
+    const EditorScene &scene = QrayScene_GetRuntime().scene;
+    if (scene.nodes.empty() || scene.worldClusters.leafCluster.empty())
+    {
+        return 0;
+    }
+    const float probes[2][3] = {
+        { posQu[0], posQu[1], posQu[2] + 4.0f },
+        { posQu[0], posQu[1], posQu[2] },
+    };
+    for (const auto &pt : probes)
+    {
+        const int32_t leaf = FindEditorSceneLeafAtPoint(scene, pt);
+        if (leaf > 0 && static_cast<size_t>(leaf) < scene.worldClusters.leafCluster.size())
+        {
+            const uint32_t c = scene.worldClusters.leafCluster[static_cast<size_t>(leaf)];
+            if (c != 0u)
+            {
+                return static_cast<int>(c);
+            }
+        }
+    }
+    return 0;
+}
+
+bool QrayPointInLiquid(const float posQu[3])
+{
+    if (!posQu || !std::isfinite(posQu[0]) || !std::isfinite(posQu[1]) || !std::isfinite(posQu[2]))
+    {
+        return false;
+    }
+    if (collisionModelManager)
+    {
+        if (g_cmWaterState == 0)
+        {
+            int modelContents = 0;
+            if (collisionModelManager->GetModelContents(0, modelContents))
+            {
+                g_cmWaterState = ((modelContents & CONTENTS_WATER) != 0) ? 1 : -1;
+            }
+            else
+            {
+                g_cmWaterState = -1;
+            }
+        }
+        if (g_cmWaterState > 0)
+        {
+            static const idTraceModel kWaterProbeTrm(
+                idBounds(idVec3(-1.0f, -1.0f, -1.0f), idVec3(1.0f, 1.0f, 1.0f)));
+            const idVec3 p(posQu[0], posQu[1], posQu[2]);
+            if ((collisionModelManager->Contents(p, &kWaterProbeTrm, mat3_identity, CONTENTS_WATER, 0,
+                                                 vec3_origin, mat3_identity) & CONTENTS_WATER) != 0)
+            {
+                return true;
+            }
+        }
+    }
+    return PointInLiquidBoxList(posQu, g_gameLiquidBoxes) ||
+           QrayPointInLiquidIslands(posQu, g_staticLiquidIslands);
+}
+
+// Host-side environment feed (Quake host does the BSP contents + cluster test, Jolt applies forces).
+void UpdateLiquidAndClusterEnvironment(void)
+{
+    for (const auto &kv : g_activeRagdolls)
+    {
+        qr_ragdoll_render_t render{};
+        if (QR_PhysicsCore_GetRagdollRender(kv.second.entnum, kv.second.asset, &render) != 0 &&
+            render.active != 0)
+        {
+            QR_PhysicsCore_SetRagdollLiquid(kv.second.entnum,
+                                            QrayPointInLiquid(render.pelvis_world_qu) ? 1 : 0);
+            QR_PhysicsCore_SetRagdollCluster(kv.second.entnum,
+                                             ProbeWorldClusterAtPoint(render.pelvis_world_qu));
+        }
+    }
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) != 0 && chunk.active != 0)
+        {
+            const int cluster = ProbeWorldClusterAtPoint(chunk.curr_pos_qu);
+            QR_PhysicsCore_SetChunkEnv(slot, QrayPointInLiquid(chunk.curr_pos_qu) ? 1 : 0,
+                                       cluster > 0 ? cluster : chunk.cluster);
+        }
+    }
+    const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+    for (uint32_t i = 0u; i < frozenCount; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) != 0 && chunk.active != 0)
+        {
+            const int cluster = ProbeWorldClusterAtPoint(chunk.curr_pos_qu);
+            if (cluster > 0)
+            {
+                QR_PhysicsCore_SetFrozenChunkCluster(i, cluster);
+            }
+        }
+    }
+    uint32_t promoted = 0u;
+    uint32_t pending = 0u;
+    uint64_t mutGen = 0ull;
+    QR_PhysicsCore_GetFrozenStaticState(&promoted, &pending, &mutGen);
+    if (pending > 0u)
+    {
+        QR_PhysicsCore_PromoteFrozenChunksToStatic();
+    }
 }
 
 const qrayGamePhysics_t g_gameBridge = {
@@ -1190,6 +1834,14 @@ const qrayGamePhysics_t g_gameBridge = {
     &Bridge_GetRagdollBoneTransform,
     &Bridge_ApplyExplosion,
     &Bridge_ApplyHitRay,
+    &Bridge_SyncKinematicBrushes,
+    &Bridge_HasActiveBodies,
+    &Bridge_HasKinematicBrush,
+    &Bridge_WakeRagdollsInBox,
+    &Bridge_PopCrushedRagdoll,
+    &Bridge_IsRagdollPartSevered,
+    &Bridge_IsDeathAnimName,
+    &Bridge_SyncLiquidVolumes,
 };
 
 void Cmd_QrayPhysicsStats_f(const idCmdArgs &)
@@ -1212,6 +1864,26 @@ void Cmd_QrayPhysicsStats_f(const idCmdArgs &)
                    st.kinematic_brushes, st.active_chunks, st.dynamic_chunks, st.sleeping_chunks);
 }
 
+void Cmd_QrayPhysicsClearRagdolls_f(const idCmdArgs &)
+{
+    if (!g_initialized)
+    {
+        return;
+    }
+    std::vector<int> entnums;
+    entnums.reserve(g_activeRagdolls.size());
+    for (const auto &kv : g_activeRagdolls)
+    {
+        entnums.push_back(kv.first);
+    }
+    for (int entnum : entnums)
+    {
+        EraseActiveRagdollAndToken(entnum);
+    }
+    g_activeRagdolls.clear();
+    QR_PhysicsCore_ClearRagdollsOnly();
+}
+
 void EmitChunkBloodBurst(const float originQu[3], const float dir[3], float scale)
 {
     if (!originQu || !std::isfinite(originQu[0]) || !std::isfinite(originQu[1]) ||
@@ -1219,17 +1891,8 @@ void EmitChunkBloodBurst(const float originQu[3], const float dir[3], float scal
     {
         return;
     }
-    static const float kUp[3] = { 0.0f, 0.0f, 1.0f };
-    float forward[3] = { 0.0f, 0.0f, 1.0f };
-    if (dir)
-    {
-        const float lenSq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-        if (std::isfinite(lenSq) && lenSq > 1e-8f)
-        {
-            std::copy_n(dir, 3, forward);
-        }
-    }
-    QrayGameplayFx_SpawnBurst("gameplay/bloodimpact", originQu, forward, kUp, scale);
+    const int count = std::clamp(static_cast<int>(std::lround(48.0f * scale)), 10, 48);
+    QrayGameplayFx_SpawnBlood(originQu, dir, nullptr, count, QrayPointInLiquid(originQu), true);
 }
 
 // Blood from Jolt gore chunks: chunk spawn bursts are emitted from the bridge
@@ -1242,20 +1905,43 @@ void ProcessChunkBloodEvents(void)
     int burstBudget = kMaxChunkBloodBurstsPerFrame;
     int stainBudget = stainEnabled ? kMaxChunkBloodStainsPerFrame : 0;
     int probeBudget = kMaxChunkBloodProbesPerFrame;
+    int soundBudget = kMaxChunkSoundsPerFrame;
     qr_chunk_impact_t impact{};
     while (QR_PhysicsCore_PopChunkImpact(&impact))
     {
+        const float speed = std::clamp(std::isfinite(impact.speed_m_s) ? impact.speed_m_s : 0.0f,
+                                       0.0f, 30.0f);
         if (impact.is_weapon_prop)
         {
+            if (soundBudget > 0 && speed >= 0.4f)
+            {
+                const float volDb = std::clamp(-14.0f + speed * 1.4f - impact.bounce_index * 3.0f -
+                                                   (impact.in_liquid ? 6.0f : 0.0f),
+                                               -22.0f, 0.0f);
+                PlayPhysicsWorldSound(impact.pos_qu, "emetal_impacts", volDb);
+                --soundBudget;
+            }
             continue;
+        }
+        if (soundBudget > 0 && speed >= 0.35f)
+        {
+            static constexpr const char *kFleshShaders[3] = {
+                "bullet_impact_flesh", "shotgun_impact_flesh", "fist_impact_flesh"
+            };
+            const char *snd = impact.is_heavy_remnant
+                                  ? "bloodsplat"
+                                  : kFleshShaders[(impact.chunk_seq + impact.bounce_index) % 3u];
+            const float volDb = std::clamp(-12.0f + speed * 1.3f - impact.bounce_index * 3.0f -
+                                               (impact.in_liquid ? 5.0f : 0.0f),
+                                           -22.0f, 0.0f);
+            PlayPhysicsWorldSound(impact.pos_qu, snd, volDb);
+            --soundBudget;
         }
         if (burstBudget <= 0 && stainBudget <= 0)
         {
             continue;
         }
 
-        const float speed = std::clamp(std::isfinite(impact.speed_m_s) ? impact.speed_m_s : 0.0f,
-                                       0.0f, 30.0f);
         float hitPoint[3] = { impact.pos_qu[0], impact.pos_qu[1], impact.pos_qu[2] };
         float hitNormal[3] = { kUp[0], kUp[1], kUp[2] };
         bool haveSurface = false;
@@ -1267,7 +1953,7 @@ void ProcessChunkBloodEvents(void)
 
         if (burstBudget > 0)
         {
-            float scale = std::clamp(0.70f + speed * 0.10f, 0.70f, 1.50f);
+            float scale = std::clamp(0.40f + speed * 0.06f, 0.40f, 0.85f);
             if (impact.is_heavy_remnant)
             {
                 scale *= 1.15f;
@@ -1276,11 +1962,9 @@ void ProcessChunkBloodEvents(void)
             {
                 scale *= 0.60f;
             }
-            if (impact.in_liquid)
-            {
-                scale *= 0.70f;
-            }
-            EmitChunkBloodBurst(hitPoint, hitNormal, scale);
+            const int impactCount = std::clamp(static_cast<int>(std::lround(24.0f * scale)), 8, 32);
+            QrayGameplayFx_SpawnBlood(hitPoint, nullptr, hitNormal, impactCount,
+                                      impact.in_liquid != 0, false);
             --burstBudget;
         }
 
@@ -1309,7 +1993,7 @@ void ProcessChunkBloodEvents(void)
     }
 }
 
-void AppendChunkView(const qr_chunk_render_t &chunk, uint64_t baseId)
+void AppendChunkView(const qr_chunk_render_t &chunk, uint64_t baseId, bool isFrozen)
 {
     if (!chunk.active)
     {
@@ -1318,6 +2002,8 @@ void AppendChunkView(const qr_chunk_render_t &chunk, uint64_t baseId)
     RagdollRigAsset *asset = FindRagdollAssetByKey(chunk.model_key);
     CollectedChunkView collected;
     collected.view.transform = chunk.transform;
+    collected.view.isFrozen = isFrozen;
+    collected.view.cluster = (chunk.cluster > 0) ? static_cast<uint32_t>(chunk.cluster) : 0u;
     const auto skinIt = g_entitySkinOverrides.find(chunk.skinnum);
     if (skinIt != g_entitySkinOverrides.end())
     {
@@ -1344,8 +2030,11 @@ void AppendChunkView(const qr_chunk_render_t &chunk, uint64_t baseId)
         {
             return;
         }
+        const uint64_t surfTag = static_cast<uint64_t>(meatCap ? 0x1FFu : (surfaceIndex & 0xFFu));
         QrayChunkSurfaceView view{};
-        view.uniqueID = baseId | static_cast<uint64_t>(meatCap ? 0x1FFu : (surfaceIndex & 0xFFu));
+        view.uniqueID = baseId | surfTag;
+        view.meshKey = QrayComputeChunkMeshKey(isFrozen, g_chunkFrozenEpoch, chunk.slot_id,
+                                               static_cast<uint32_t>(surfTag));
         view.materialName = materialName;
         view.vertices = surf.vertices;
         view.numVertices = surf.num_vertices;
@@ -1388,7 +2077,7 @@ void CollectChunkViews(void)
         {
             const uint64_t baseId =
                 0x7100000000000000ull | (static_cast<uint64_t>(chunk.slot_id & 0xFFFFu) << 9);
-            AppendChunkView(chunk, baseId);
+            AppendChunkView(chunk, baseId, false);
         }
     }
 
@@ -1400,12 +2089,41 @@ void CollectChunkViews(void)
         {
             const uint64_t baseId =
                 0x7200000000000000ull | (static_cast<uint64_t>(chunk.slot_id & 0xFFFFFFFFFFull) << 9);
-            AppendChunkView(chunk, baseId);
+            AppendChunkView(chunk, baseId, true);
         }
     }
 }
 
 } // namespace
+
+bool QrayPhysics_ShouldIncludeWorldSurface(const EditorSurface &surf,
+                                           const D3MaterialDef *matDef,
+                                           const idMaterial *engineMat)
+{
+    if (surf.kind == EditorSurfaceKind::Sky || surf.kind == EditorSurfaceKind::Water ||
+        surf.kind == EditorSurfaceKind::Slime || surf.kind == EditorSurfaceKind::Lava ||
+        surf.kind == EditorSurfaceKind::Teleport || surf.isOverlayOnly ||
+        surf.vertices.empty() || surf.indices.size() < 3u)
+    {
+        return false;
+    }
+    if (matDef && matDef->IsPhysicsNonSolid())
+    {
+        return false;
+    }
+    if (engineMat)
+    {
+        const int contents = engineMat->GetContentFlags();
+        if ((contents & CONTENTS_SOLID) == 0 ||
+            (contents & (CONTENTS_WATER | CONTENTS_TRIGGER | CONTENTS_AREAPORTAL)) != 0 ||
+            engineMat->Coverage() == MC_TRANSLUCENT ||
+            engineMat->GetSurfaceType() == SURFTYPE_GLASS)
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
 void QrayPhysics_Init(void)
 {
@@ -1418,17 +2136,25 @@ void QrayPhysics_Init(void)
 
     qr_physics_config_t cfg{};
     cfg.meters_per_unit = 1.0f / kEditorUnitsPerMeter;
+    cfg.default_explosion_weapon_class = QRAY_WPN_EXPLOSIVE;
     cfg.weapon_impulse_scale = &QrayWeaponImpulseScale;
     cfg.compute_sever_count = &QrayComputeSeverCount;
     cfg.classify_hit = &QrayClassifyHit;
     QR_PhysicsCore_InitEx(&cfg);
+    QR_PhysicsCore_SetDismemberEnabled(r_qrayDismember.GetBool() ? 1 : 0);
     g_initialized = true;
+    g_wasPhysicsEnabled = r_qrayPhysics.GetBool();
     g_worldTris = 0;
+
+    ReloadDismemberPresets();
 
     if (!g_cmdRegistered && cmdSystem)
     {
         cmdSystem->AddCommand("qray_physics_stats", Cmd_QrayPhysicsStats_f, CMD_FL_RENDERER,
                               "print QuakeRay Jolt physics and dismemberment stats");
+        cmdSystem->AddCommand("qray_physics_clear_ragdolls", Cmd_QrayPhysicsClearRagdolls_f,
+                              CMD_FL_RENDERER,
+                              "retire all active Jolt ragdolls while keeping gore chunks");
         g_cmdRegistered = true;
     }
 }
@@ -1439,13 +2165,19 @@ void QrayPhysics_Shutdown(void)
     {
         return;
     }
+    ShutdownPhysicsAudioEmitters();
     g_activeRagdolls.clear();
     g_entitySkinOverrides.clear();
     g_nextEntitySkinToken = 1;
     g_chunkViews.clear();
-    QR_PhysicsCore_Shutdown();
+    g_pendingCrushedForGame.clear();
+    ResetChunkTrailStates();
+    ResetLiquidQueryCache();
+    BumpChunkFrozenEpoch();
+    QR_PhysicsCore_SetWorldMesh(nullptr);
     g_ragdollRigs.clear();
-    QR_DismemberPresets_Clear();
+    QR_DismemberPresets_Shutdown();
+    QR_PhysicsCore_Shutdown();
     g_initialized = false;
     g_worldTris = 0;
 }
@@ -1456,8 +2188,20 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
     {
         return;
     }
+    ShutdownPhysicsAudioEmitters();
+    g_activeRagdolls.clear();
+    g_chunkViews.clear();
     g_entitySkinOverrides.clear();
     g_nextEntitySkinToken = 1;
+    g_pendingCrushedForGame.clear();
+    ResetChunkTrailStates();
+    ResetLiquidQueryCache();
+    BumpChunkFrozenEpoch();
+    QR_PhysicsCore_ClearDynamic();
+    QR_PhysicsCore_ResetFrozenStaticPromotion();
+
+    const std::shared_ptr<const D3MaterialLibrary> matLib =
+        GetCachedD3MaterialLibrary(&QrayScene_GetAssets());
 
     std::vector<float> xyz;
     std::vector<uint32_t> indices;
@@ -1465,8 +2209,22 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
 
     for (const EditorSurface &surf : scene.surfaces)
     {
-        if (surf.kind == EditorSurfaceKind::Sky || surf.isOverlayOnly ||
-            surf.vertices.empty() || surf.indices.size() < 3u)
+        const D3MaterialDef *matDef =
+            matLib ? matLib->Find(NormalizeD3MaterialName(surf.textureName)) : nullptr;
+        const idMaterial *engineMat =
+            declManager ? declManager->FindMaterial(surf.textureName.c_str(), false) : nullptr;
+
+        const bool isLiquidSurf =
+            surf.kind == EditorSurfaceKind::Water || surf.kind == EditorSurfaceKind::Slime ||
+            surf.kind == EditorSurfaceKind::Lava ||
+            (matDef && (matDef->isWater || matDef->isLava)) ||
+            (engineMat && (engineMat->GetContentFlags() & CONTENTS_WATER) != 0);
+        if (isLiquidSurf && !surf.vertices.empty())
+        {
+            QrayBuildLiquidIslands(surf, g_staticLiquidIslands);
+        }
+
+        if (!QrayPhysics_ShouldIncludeWorldSurface(surf, matDef, engineMat))
         {
             continue;
         }
@@ -1498,7 +2256,9 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
 
     if (indices.size() < 3u || baseVert == 0u)
     {
+        QR_PhysicsCore_SetWorldMesh(nullptr);
         g_worldTris = 0;
+        ReloadDismemberPresets();
         return;
     }
 
@@ -1509,6 +2269,8 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
     desc.num_indices = static_cast<uint32_t>(indices.size());
     QR_PhysicsCore_SetWorldMesh(&desc);
     g_worldTris = indices.size() / 3u;
+
+    ReloadDismemberPresets();
 }
 
 void QrayPhysics_OnWorldFreed(void)
@@ -1517,12 +2279,28 @@ void QrayPhysics_OnWorldFreed(void)
     {
         return;
     }
+    ShutdownPhysicsAudioEmitters();
     g_activeRagdolls.clear();
     g_entitySkinOverrides.clear();
     g_nextEntitySkinToken = 1;
     g_chunkViews.clear();
+    g_pendingCrushedForGame.clear();
+    ResetChunkTrailStates();
+    ResetLiquidQueryCache();
+    BumpChunkFrozenEpoch();
     QR_PhysicsCore_ClearDynamic();
+    QR_PhysicsCore_ResetFrozenStaticPromotion();
+    QR_PhysicsCore_SetWorldMesh(nullptr);
     g_worldTris = 0;
+}
+
+void QrayPhysics_OnStaticRebuild(void)
+{
+    g_cmWaterState = 0;
+    if (g_initialized && r_qrayPhysics.GetBool())
+    {
+        QR_PhysicsCore_ResetFrozenStaticPromotion();
+    }
 }
 
 void AppendWireEdge(std::vector<QrVertex> &verts, std::vector<uint32_t> &indices,
@@ -1543,6 +2321,71 @@ void AppendWireEdge(std::vector<QrVertex> &verts, std::vector<uint32_t> &indices
     verts.push_back(v1);
     indices.push_back(base + 0u);
     indices.push_back(base + 1u);
+}
+
+void RotateVecByQuat(const float q[4], const float v[3], float out[3])
+{
+    const float qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+    const float tx = 2.0f * (qy * v[2] - qz * v[1]);
+    const float ty = 2.0f * (qz * v[0] - qx * v[2]);
+    const float tz = 2.0f * (qx * v[1] - qy * v[0]);
+    out[0] = v[0] + qw * tx + (qy * tz - qz * ty);
+    out[1] = v[1] + qw * ty + (qz * tx - qx * tz);
+    out[2] = v[2] + qw * tz + (qx * ty - qy * tx);
+}
+
+void TransformLocalPoint(const float pos[3], const float rot[4], const float local[3], float out[3])
+{
+    float r[3];
+    RotateVecByQuat(rot, local, r);
+    out[0] = pos[0] + r[0];
+    out[1] = pos[1] + r[1];
+    out[2] = pos[2] + r[2];
+}
+
+void AppendDebugCircle(std::vector<QrVertex> &verts, std::vector<uint32_t> &indices,
+                       const float pos[3], const float rot[4],
+                       const float centerLocal[3], const float axisU[3], const float axisV[3],
+                       float radius, uint32_t color, int segs = 12, float maxAngleRad = 6.283185307f)
+{
+    for (int s = 0; s < segs; ++s)
+    {
+        const float a0 = maxAngleRad * static_cast<float>(s) / static_cast<float>(segs);
+        const float a1 = maxAngleRad * static_cast<float>(s + 1) / static_cast<float>(segs);
+        const float c0 = std::cos(a0) * radius, sn0 = std::sin(a0) * radius;
+        const float c1 = std::cos(a1) * radius, sn1 = std::sin(a1) * radius;
+        const float l0[3] = {
+            centerLocal[0] + axisU[0] * c0 + axisV[0] * sn0,
+            centerLocal[1] + axisU[1] * c0 + axisV[1] * sn0,
+            centerLocal[2] + axisU[2] * c0 + axisV[2] * sn0,
+        };
+        const float l1[3] = {
+            centerLocal[0] + axisU[0] * c1 + axisV[0] * sn1,
+            centerLocal[1] + axisU[1] * c1 + axisV[1] * sn1,
+            centerLocal[2] + axisU[2] * c1 + axisV[2] * sn1,
+        };
+        float p0[3], p1[3];
+        TransformLocalPoint(pos, rot, l0, p0);
+        TransformLocalPoint(pos, rot, l1, p1);
+        AppendWireEdge(verts, indices, p0, p1, color);
+    }
+}
+
+uint32_t DebugColliderColor(const qr_physics_debug_collider_t &c)
+{
+    const bool sleeping = (c.flags & QR_PHYS_DEBUG_FLAG_SLEEPING) != 0u;
+    switch (c.category)
+    {
+    case QR_PHYS_DEBUG_CAT_RAGDOLL_PART:
+        return sleeping ? 0xFF80A040u : 0xFF40FF40u; // teal (sleep) / green (awake)
+    case QR_PHYS_DEBUG_CAT_CHUNK_DYNAMIC:
+    case QR_PHYS_DEBUG_CAT_CHUNK_FROZEN:
+        return sleeping ? 0xFF4070AAu : 0xFF40A0FFu; // orange-amber
+    case QR_PHYS_DEBUG_CAT_KINEMATIC_BRUSH:
+        return 0xFFFFFF40u; // cyan
+    default:
+        return 0xFFE0E0E0u;
+    }
 }
 
 void UploadDebugColliderWireframes(QrInstance inst, QrMaterial fallbackMat)
@@ -1585,23 +2428,78 @@ void UploadDebugColliderWireframes(QrInstance inst, QrMaterial fallbackMat)
     lineVerts.clear();
     lineIndices.clear();
 
-    constexpr uint32_t kWireColor = 0xFF40FF40u;
     static constexpr int kBoxEdges[12][2] = {
         { 0, 1 }, { 1, 3 }, { 3, 2 }, { 2, 0 },
         { 4, 5 }, { 5, 7 }, { 7, 6 }, { 6, 4 },
         { 0, 4 }, { 1, 5 }, { 2, 6 }, { 3, 7 },
     };
+    static constexpr float kAxisX[3] = { 1.0f, 0.0f, 0.0f };
+    static constexpr float kAxisY[3] = { 0.0f, 1.0f, 0.0f };
+    static constexpr float kAxisZ[3] = { 0.0f, 0.0f, 1.0f };
+    static constexpr float kZero[3] = { 0.0f, 0.0f, 0.0f };
+    static constexpr float kPi = 3.14159265358979323846f;
 
     for (uint32_t i = 0u; i < count; ++i)
     {
         const qr_physics_debug_collider_t &c = cols[i];
+        const uint32_t wireColor = DebugColliderColor(c);
         if (c.num_hull_edges > 0u &&
             c.first_hull_edge + c.num_hull_edges <= edges.size())
         {
             for (uint32_t e = 0u; e < c.num_hull_edges; ++e)
             {
                 const qr_physics_debug_segment_t &seg = edges[c.first_hull_edge + e];
-                AppendWireEdge(lineVerts, lineIndices, seg.p0_qu, seg.p1_qu, kWireColor);
+                AppendWireEdge(lineVerts, lineIndices, seg.p0_qu, seg.p1_qu, wireColor);
+            }
+            continue;
+        }
+        if (c.shape_type == QR_PHYS_DEBUG_SHAPE_CAPSULE && c.radius_qu > 0.0f)
+        {
+            const float top[3] = { 0.0f, c.half_height_qu, 0.0f };
+            const float bot[3] = { 0.0f, -c.half_height_qu, 0.0f };
+            const float negY[3] = { 0.0f, -1.0f, 0.0f };
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, top, kAxisX, kAxisZ, c.radius_qu, wireColor);
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, bot, kAxisX, kAxisZ, c.radius_qu, wireColor);
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, top, kAxisX, kAxisY, c.radius_qu, wireColor, 8, kPi);
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, top, kAxisZ, kAxisY, c.radius_qu, wireColor, 8, kPi);
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, bot, kAxisX, negY, c.radius_qu, wireColor, 8, kPi);
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, bot, kAxisZ, negY, c.radius_qu, wireColor, 8, kPi);
+            const float struts[4][2] = { { c.radius_qu, 0.0f }, { -c.radius_qu, 0.0f },
+                                         { 0.0f, c.radius_qu }, { 0.0f, -c.radius_qu } };
+            for (const auto &st : struts)
+            {
+                const float l0[3] = { st[0], -c.half_height_qu, st[1] };
+                const float l1[3] = { st[0], c.half_height_qu, st[1] };
+                float p0[3], p1[3];
+                TransformLocalPoint(c.pos_qu, c.rot_quat, l0, p0);
+                TransformLocalPoint(c.pos_qu, c.rot_quat, l1, p1);
+                AppendWireEdge(lineVerts, lineIndices, p0, p1, wireColor);
+            }
+            continue;
+        }
+        if (c.shape_type == QR_PHYS_DEBUG_SHAPE_SPHERE && c.radius_qu > 0.0f)
+        {
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, kZero, kAxisX, kAxisY, c.radius_qu, wireColor);
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, kZero, kAxisX, kAxisZ, c.radius_qu, wireColor);
+            AppendDebugCircle(lineVerts, lineIndices, c.pos_qu, c.rot_quat, kZero, kAxisY, kAxisZ, c.radius_qu, wireColor);
+            continue;
+        }
+        if (c.shape_type == QR_PHYS_DEBUG_SHAPE_BOX &&
+            c.half_extents_qu[0] > 0.0f && c.half_extents_qu[1] > 0.0f && c.half_extents_qu[2] > 0.0f)
+        {
+            const float hx = c.half_extents_qu[0], hy = c.half_extents_qu[1], hz = c.half_extents_qu[2];
+            const float localCorners[8][3] = {
+                { -hx, -hy, -hz }, { hx, -hy, -hz }, { -hx, hy, -hz }, { hx, hy, -hz },
+                { -hx, -hy,  hz }, { hx, -hy,  hz }, { -hx, hy,  hz }, { hx, hy,  hz },
+            };
+            float corners[8][3];
+            for (int k = 0; k < 8; ++k)
+            {
+                TransformLocalPoint(c.pos_qu, c.rot_quat, localCorners[k], corners[k]);
+            }
+            for (const auto &edge : kBoxEdges)
+            {
+                AppendWireEdge(lineVerts, lineIndices, corners[edge[0]], corners[edge[1]], wireColor);
             }
             continue;
         }
@@ -1615,7 +2513,7 @@ void UploadDebugColliderWireframes(QrInstance inst, QrMaterial fallbackMat)
         };
         for (const auto &edge : kBoxEdges)
         {
-            AppendWireEdge(lineVerts, lineIndices, corners[edge[0]], corners[edge[1]], kWireColor);
+            AppendWireEdge(lineVerts, lineIndices, corners[edge[0]], corners[edge[1]], wireColor);
         }
     }
 
@@ -1645,11 +2543,35 @@ void UploadDebugColliderWireframes(QrInstance inst, QrMaterial fallbackMat)
     qrUploadRasterizedGeometry(inst, &upload, nullptr, nullptr);
 }
 
-void QrayPhysics_StepAndUpload(float dtSec)
+void QrayPhysics_StepAndUpload(float dtSec, bool paused)
 {
-    if (!g_initialized || !r_qrayPhysics.GetBool())
+    if (!g_initialized)
     {
         return;
+    }
+
+    if (!r_qrayPhysics.GetBool())
+    {
+        if (g_wasPhysicsEnabled)
+        {
+            g_activeRagdolls.clear();
+            g_chunkViews.clear();
+            g_pendingCrushedForGame.clear();
+            g_entitySkinOverrides.clear();
+            g_nextEntitySkinToken = 1;
+            ResetChunkTrailStates();
+            QR_PhysicsCore_ClearDynamic();
+            BumpChunkFrozenEpoch();
+            g_wasPhysicsEnabled = false;
+        }
+        return;
+    }
+    g_wasPhysicsEnabled = true;
+
+    if (r_qrayDismember.IsModified())
+    {
+        QR_PhysicsCore_SetDismemberEnabled(r_qrayDismember.GetBool() ? 1 : 0);
+        r_qrayDismember.ClearModified();
     }
 
     QrInstance inst = QrayBackend_GetInstance();
@@ -1665,14 +2587,63 @@ void QrayPhysics_StepAndUpload(float dtSec)
         while (QR_PhysicsCore_PopChunkImpact(&staleImpact))
         {
         }
+        qr_wall_pin_event_t stalePin{};
+        while (QR_PhysicsCore_PopWallPinEvent(&stalePin))
+        {
+        }
+        UploadDebugColliderWireframes(inst, fallbackMat);
+        return;
+    }
+
+    if (paused || dtSec <= 0.0f)
+    {
+        CollectChunkViews();
+        PruneEntitySkinOverrides();
         UploadDebugColliderWireframes(inst, fallbackMat);
         return;
     }
 
     const float dt = std::clamp(dtSec, 0.001f, 0.05f);
+    UpdateLiquidAndClusterEnvironment();
     QR_PhysicsCore_Step(dt);
-    QR_PhysicsCore_UpdateChunks(dt, QR_MAX_ACTIVE_CHUNKS);
+
+    qr_ragdoll_crush_t crush{};
+    while (QR_PhysicsCore_PopCrushedRagdoll(&crush))
+    {
+        // Ragdoll squeezed by a mover burst into chunks inside the SDK; add gore, stain & sound.
+        const float crushBloodPos[3] = { crush.pos_qu[0], crush.pos_qu[1], crush.pos_qu[2] + 8.0f };
+        QrayGameplayFx_SpawnBlood(crushBloodPos, nullptr, nullptr, 48,
+                                  QrayPointInLiquid(crushBloodPos), true);
+        if (QrayStains_IsEnabled())
+        {
+            float hitPoint[3] = { crush.pos_qu[0], crush.pos_qu[1], crush.pos_qu[2] };
+            float hitNormal[3] = { 0.0f, 0.0f, 1.0f };
+            if (QrayStains_ProbeStaticSurface(crush.pos_qu, hitPoint, hitNormal))
+            {
+                const uint32_t seed = (g_chunkBloodSeedCounter++) * 0x9E3779B9u + 1u;
+                QrayStains_StampBloodSplat(hitPoint, hitNormal, 0.30f, seed, 1.0f);
+            }
+        }
+        PlayPhysicsWorldSound(crush.pos_qu, "sound_giblets", 0.0f);
+        EraseActiveRagdollAndToken(crush.entnum);
+        if (g_pendingCrushedForGame.size() < 64u)
+        {
+            PendingCrushEvent ev;
+            ev.entnum = crush.entnum;
+            std::copy_n(crush.pos_qu, 3, ev.posQu);
+            g_pendingCrushedForGame.push_back(ev);
+        }
+    }
+
+    // Wall-pinning is disabled in Doom 3 (PHYS-10 N/A); defensively drain the SDK queue.
+    qr_wall_pin_event_t unusedPin{};
+    while (QR_PhysicsCore_PopWallPinEvent(&unusedPin))
+    {
+    }
+
     QR_PhysicsCore_UpdateRagdollsSkinning(QR_MAX_ACTIVE_RAGDOLLS);
+    QR_PhysicsCore_UpdateChunks(dt, QR_MAX_ACTIVE_CHUNKS);
+    UpdateChunkBloodTrails();
     ProcessChunkBloodEvents();
 
     for (auto it = g_activeRagdolls.begin(); it != g_activeRagdolls.end();)
@@ -1683,7 +2654,9 @@ void QrayPhysics_StepAndUpload(float dtSec)
         }
         else
         {
-            it = g_activeRagdolls.erase(it);
+            const int deadEnt = it->first;
+            ++it;
+            EraseActiveRagdollAndToken(deadEnt);
         }
     }
 
@@ -1715,6 +2688,21 @@ bool QrayPhysics_GetDrawCollisionBoxes(void)
     return g_drawCollisionBoxes;
 }
 
+void QrayPhysics_SetDismemberEnabled(bool enabled)
+{
+    r_qrayDismember.SetBool(enabled);
+    r_qrayDismember.ClearModified();
+    if (g_initialized)
+    {
+        QR_PhysicsCore_SetDismemberEnabled(enabled ? 1 : 0);
+    }
+}
+
+bool QrayPhysics_GetDismemberEnabled(void)
+{
+    return r_qrayDismember.GetBool();
+}
+
 const qrayGamePhysics_t *QrayPhysics_GetGameBridge(void)
 {
     return &g_gameBridge;
@@ -1722,7 +2710,7 @@ const qrayGamePhysics_t *QrayPhysics_GetGameBridge(void)
 
 bool QrayPhysics_IsEntityRagdoll(int entityNum)
 {
-    if (!g_initialized)
+    if (!g_initialized || !r_qrayPhysics.GetBool())
     {
         return false;
     }
@@ -1734,9 +2722,32 @@ bool QrayPhysics_IsEntityRagdoll(int entityNum)
     return IsEntryRagdollRenderable(*entry);
 }
 
+bool QrayPhysics_GetEntityRagdollOrigin(int entityNum, float outOriginQu[3])
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !outOriginQu)
+    {
+        return false;
+    }
+    const ActiveRagdoll *entry = FindActiveRagdoll(entityNum);
+    if (!entry || !entry->asset)
+    {
+        return false;
+    }
+    qr_ragdoll_render_t render{};
+    if (!QR_PhysicsCore_GetRagdollRender(entityNum, entry->asset, &render) || !render.active)
+    {
+        return false;
+    }
+    for (int k = 0; k < 3; ++k)
+    {
+        outOriginQu[k] = render.pelvis_world_qu[k];
+    }
+    return true;
+}
+
 uint32_t QrayPhysics_GetRagdollSurfaceCount(int entityNum)
 {
-    if (!g_initialized)
+    if (!g_initialized || !r_qrayPhysics.GetBool())
     {
         return 0u;
     }
@@ -1773,7 +2784,7 @@ bool QrayPhysics_GetRagdollSurface(int entityNum, uint32_t surfaceIndex, QrayRag
     {
         *out = QrayRagdollSurface{};
     }
-    if (!g_initialized || !out)
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !out)
     {
         return false;
     }
@@ -1856,6 +2867,10 @@ bool QrayPhysics_GetRagdollSurface(int entityNum, uint32_t surfaceIndex, QrayRag
 
 uint32_t QrayPhysics_GetChunkViewCount(void)
 {
+    if (!g_initialized || !r_qrayPhysics.GetBool())
+    {
+        return 0u;
+    }
     return static_cast<uint32_t>(g_chunkViews.size());
 }
 
@@ -1865,10 +2880,11 @@ bool QrayPhysics_GetChunkView(uint32_t index, QrayChunkView *out)
     {
         *out = QrayChunkView{};
     }
-    if (!out || index >= g_chunkViews.size())
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !out || index >= g_chunkViews.size())
     {
         return false;
     }
     *out = g_chunkViews[index].view;
+    out->surfaces = g_chunkViews[index].surfaces.data();
     return true;
 }

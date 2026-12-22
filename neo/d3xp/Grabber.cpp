@@ -222,6 +222,10 @@ idGrabber::StartDrag
 ==============
 */
 void idGrabber::StartDrag( idEntity *grabEnt, int id ) {
+	if ( grabEnt->IsType( idAFEntity_Base::Type ) &&
+		 static_cast<idAFEntity_Base *>( grabEnt )->IsQrayRagdollActive() ) {
+		return;
+	}
 	int clipModelId = id;
 	idPlayer *thePlayer = owner.GetEntity();
 
@@ -497,7 +501,9 @@ int idGrabber::Update( idPlayer *player, bool hide ) {
 				if ( newEnt->IsType( idAFEntity_Gibbable::Type ) ) {
 					idAFEntity_Gibbable *afEnt = static_cast<idAFEntity_Gibbable*>(newEnt);
 
-					if ( grabbableAI( newEnt->spawnArgs.GetString( "classname" ) ) ) {
+					if ( afEnt->IsQrayRagdollActive() ) {
+						validAF = false;
+					} else if ( grabbableAI( newEnt->spawnArgs.GetString( "classname" ) ) ) {
 						// Make sure it's also active
 						if ( !afEnt->IsActive() ) {
 							validAF = false;

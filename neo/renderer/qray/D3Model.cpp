@@ -2,6 +2,7 @@
 
 #include "Assets.h"
 #include "D3Material.h"
+#include "QrayPhysicsPure.h"
 #include <qray/rig.h>
 
 #include <algorithm>
@@ -1832,11 +1833,13 @@ qr_rig_t *BuildD3Md5QrRigInternal(const D3ParsedMd5Rig &md5, const float *poseMa
     }
 
     const size_t numJoints = md5.joints.size();
+    std::vector<std::string> canonNames(numJoints);
     std::vector<qr_md5_joint_in_t> jointsIn(numJoints);
     std::vector<float> poses((secondPose ? 2u : 1u) * numJoints * 12u, 0.0f);
     for (size_t j = 0; j < numJoints; ++j)
     {
-        jointsIn[j].name = md5.joints[j].name.c_str();
+        canonNames[j] = QrayCanonicalizeD3BoneName(md5.joints[j].name.c_str());
+        jointsIn[j].name = canonNames[j].c_str();
         jointsIn[j].parent = md5.joints[j].parent;
         jointsIn[j].bind_mat12 = md5.joints[j].bindMat12;
         std::memcpy(&poses[j * 12u], md5.joints[j].bindMat12, sizeof(float) * 12u);
@@ -1921,6 +1924,12 @@ qr_rig_t *BuildD3Md5QrRigInternal(const D3ParsedMd5Rig &md5, const float *poseMa
     if (rig)
     {
         QR_Rig_ApplyDefaultPartRules(rig);
+        const uint32_t restoreCount = std::min<uint32_t>(rig->num_bones, static_cast<uint32_t>(numJoints));
+        for (uint32_t j = 0u; j < restoreCount; ++j)
+        {
+            std::strncpy(rig->bones[j].name, md5.joints[j].name.c_str(), sizeof(rig->bones[j].name) - 1u);
+            rig->bones[j].name[sizeof(rig->bones[j].name) - 1u] = '\0';
+        }
     }
     return rig;
 }

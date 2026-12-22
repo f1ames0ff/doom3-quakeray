@@ -73,9 +73,26 @@ idAF::idAF( void ) {
 	qrayScenario = QRAY_KILL_RAGDOLL;
 	qraySeverCount = 0;
 	qrayWeaponClass = QRAY_WPN_UNKNOWN;
+	qrayDismemberZone = 0;
 	qrayIsExplosion = false;
 	qrayHasQuad = false;
 	qrayIsDirectHit = false;
+	qrayHasHitPoint = false;
+	qrayHitPoint.Zero();
+	qrayLastHitTime = -1;
+	qrayPoseValid = false;
+	qrayPoseNumJoints = 0;
+	qrayPoseTime = -1;
+	qrayHeadOffsetValid = false;
+	qrayHeadLocalOrigin.Zero();
+	qrayHeadLocalAxis.Identity();
+	qrayPoseOrigin.Zero();
+	qrayPoseAxis.Identity();
+	qrayPoseVelocity.Zero();
+	qrayPrevValid = false;
+	qrayPrevTime = -1;
+	qrayPrevOrigin.Zero();
+	qrayPrevAxis.Identity();
 }
 
 /*
@@ -111,6 +128,8 @@ idAF::Restore
 ================
 */
 void idAF::Restore( idRestoreGame *savefile ) {
+	StopQrayRagdoll();
+
 	savefile->ReadObject( reinterpret_cast<idClass *&>( self ) );
 	savefile->ReadString( name );
 	savefile->ReadBool( hasBindConstraints );
@@ -460,23 +479,43 @@ idAF::ApplyImpulse
 ================
 */
 void idAF::ApplyImpulse( idEntity *ent, int id, const idVec3 &point, const idVec3 &impulse ) {
-	if ( qrayActive ) {
-		if ( qrayGamePhysics && qrayGamePhysics->ApplyHitRay && self ) {
-			idVec3 dir = impulse;
-			const float mag = dir.Normalize();
-			if ( mag > 0.0f ) {
-				const float start[3] = { point.x - dir.x * 8.0f, point.y - dir.y * 8.0f,
-				                         point.z - dir.z * 8.0f };
-				const float end[3] = { point.x + dir.x * 16.0f, point.y + dir.y * 16.0f,
-				                       point.z + dir.z * 16.0f };
-				qrayGamePhysics->ApplyHitRay( start, end, 4.0f, mag * 0.1f, qrayEntnum,
-				                              0, 0, 0u, 0 );
-			}
-		}
+	if ( !qrayActive ) {
+		SetupPose( self, gameLocal.time );
+		physicsObj.ApplyImpulse( BodyForClipModelId( id ), point, impulse );
 		return;
 	}
-	SetupPose( self, gameLocal.time );
-	physicsObj.ApplyImpulse( BodyForClipModelId( id ), point, impulse );
+	if ( qrayFullDismembered ) {
+		return;
+	}
+	// damage hits already went through ApplyQrayPostDeathHit this frame
+	if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->ApplyHitRay && self && qrayLastHitTime != gameLocal.time ) {
+		idVec3 dir = impulse;
+		const float mag = dir.Normalize();
+		if ( mag > 0.0f ) {
+			const float start[3] = { point.x - dir.x * 8.0f, point.y - dir.y * 8.0f,
+			                         point.z - dir.z * 8.0f };
+			const float end[3] = { point.x + dir.x * 16.0f, point.y + dir.y * 16.0f,
+			                       point.z + dir.z * 16.0f };
+			bool isExp = false;
+			int wc = ent ? QrayClassifyDamage( ent->spawnArgs.GetString( "def_damage", "" ), ent, isExp )
+						 : QRAY_WPN_UNKNOWN;
+			if ( wc == QRAY_WPN_UNKNOWN ) {
+				wc = QRAY_WPN_MELEE;
+			}
+			const float hitDmg = idMath::ClampFloat( 4.0f, 45.0f, mag * 0.01f );
+			const uint32_t seed = static_cast<uint32_t>( self->entityNumber ) * 747796405u +
+								  static_cast<uint32_t>( gameLocal.time ) * 277803737u + 1u;
+			qrayLastHitTime = gameLocal.time;
+			qrayGameHitRayResult_t res;
+			memset( &res, 0, sizeof( res ) );
+			qrayGamePhysics->ApplyHitRay( start, end, 4.0f, hitDmg, -1, wc, 0, seed,
+										  ( qrayAllowDismember && QrayIsDismemberWeaponClass( wc ) ) ? 1 : 0, &res );
+			if ( res.retiredCount > 0 ) {
+				Game_HideQrayRetiredEntities( res.retiredEnts, res.retiredCount );
+			}
+		}
+	}
 }
 
 /*
@@ -858,6 +897,8 @@ bool idAF::Load( idEntity *ent, const char *fileName ) {
 
 	assert( ent );
 
+	StopQrayRagdoll();
+
 	self = ent;
 	physicsObj.SetSelf( self );
 
@@ -1102,7 +1143,7 @@ idAF::SetQrayKillContext
 */
 void idAF::SetQrayKillContext( const idVec3 &dir, float damage, bool allowGib, bool allowDismember,
 							   int scenario, int severCount, int weaponClass, bool isExplosion,
-							   bool hasQuad, bool isDirectHit ) {
+							   bool hasQuad, bool isDirectHit, int dismemberZone ) {
 	qrayHasImpulse = true;
 	qrayImpulseDir = dir;
 	qrayImpulseDamage = damage;
@@ -1111,9 +1152,155 @@ void idAF::SetQrayKillContext( const idVec3 &dir, float damage, bool allowGib, b
 	qrayScenario = scenario;
 	qraySeverCount = severCount;
 	qrayWeaponClass = weaponClass;
+	qrayDismemberZone = dismemberZone;
 	qrayIsExplosion = isExplosion;
 	qrayHasQuad = hasQuad;
 	qrayIsDirectHit = isDirectHit;
+	if ( !qrayPoseValid ) {
+		CaptureQrayLivingPose();
+	}
+}
+
+/*
+================
+idAF::SetQrayHitPoint
+================
+*/
+void idAF::SetQrayHitPoint( const idVec3 &point ) {
+	qrayHasHitPoint = true;
+	qrayHitPoint = point;
+}
+
+/*
+================
+idAF::GetQrayLivingJointWorld
+
+World transform of a joint in the pose captured at the killing blow.
+================
+*/
+bool idAF::GetQrayLivingJointWorld( int joint, idVec3 &origin, idMat3 &axis ) const {
+	if ( !qrayPoseValid || !self || joint < 0 || joint >= qrayPoseNumJoints ) {
+		return false;
+	}
+	const renderEntity_t *re = self->GetRenderEntity();
+	if ( !re ) {
+		return false;
+	}
+	const idJointMat *jm = reinterpret_cast<const idJointMat *>( qrayPoseMats.Ptr() + joint * 12 );
+	origin = qrayPoseOrigin + jm->ToVec3() * qrayPoseAxis;
+	axis = jm->ToMat3() * qrayPoseAxis;
+	return true;
+}
+
+/*
+================
+idAF::UpdateQrayLivingPose
+
+Caches the last non-death pose and previous-tick root transform every living tick
+so ragdolls inherit real MOVETYPE_ANIM velocity and never spawn in scripted death anims.
+================
+*/
+void idAF::UpdateQrayLivingPose( void ) {
+	if ( !self || !IsLoaded() || qrayActive ) {
+		return;
+	}
+	idAnimator *anim = self->GetAnimator();
+	if ( !anim ) {
+		return;
+	}
+	if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->IsDeathAnimName ) {
+		const int channels[] = { ANIMCHANNEL_ALL, ANIMCHANNEL_TORSO, ANIMCHANNEL_LEGS };
+		for ( int i = 0; i < static_cast<int>( sizeof( channels ) / sizeof( channels[0] ) ); i++ ) {
+			idAnimBlend *cur = anim->CurrentAnim( channels[i] );
+			if ( !cur ) {
+				continue;
+			}
+			const int animNum = cur->AnimNum();
+			if ( animNum > 0 ) {
+				const char *name = anim->AnimName( animNum );
+				if ( name && qrayGamePhysics->IsDeathAnimName( name ) ) {
+					return;
+				}
+			}
+		}
+	}
+	if ( qrayPoseValid && gameLocal.time > qrayPoseTime ) {
+		qrayPrevOrigin = qrayPoseOrigin;
+		qrayPrevAxis = qrayPoseAxis;
+		qrayPrevTime = qrayPoseTime;
+		qrayPrevValid = true;
+	}
+	CaptureQrayLivingPose();
+}
+
+/*
+================
+idAF::CaptureQrayLivingPose
+
+Remembers the pose, transform and velocity of the monster at the moment of the killing
+blow, so the Jolt ragdoll starts from the living pose instead of the scripted death anim.
+================
+*/
+void idAF::CaptureQrayLivingPose( void ) {
+	qrayPoseValid = false;
+	if ( !self || !IsLoaded() ) {
+		return;
+	}
+	idAnimator *anim = self->GetAnimator();
+	renderEntity_t *re = self->GetRenderEntity();
+	if ( !anim || !re || anim->NumJoints() <= 0 ) {
+		return;
+	}
+	self->UpdateModelTransform();
+	anim->CreateFrame( gameLocal.time, true );
+	int numJoints = 0;
+	idJointMat *joints = NULL;
+	anim->GetJoints( &numJoints, &joints );
+	if ( numJoints <= 0 || !joints ) {
+		return;
+	}
+	qrayPoseMats.SetNum( numJoints * 12, false );
+	memcpy( qrayPoseMats.Ptr(), joints[0].ToFloatPtr(), sizeof( float ) * numJoints * 12 );
+	qrayPoseNumJoints = numJoints;
+	qrayPoseTime = gameLocal.time;
+	qrayPoseOrigin = re->origin;
+	qrayPoseAxis = re->axis;
+	qrayPoseVelocity = self->GetPhysics()->GetLinearVelocity();
+	qrayPoseValid = true;
+}
+
+/*
+================
+idAF::ApplyQrayPostDeathHit
+
+Shots and blasts against a corpse: pushes the hit part and can progressively sever limbs.
+================
+*/
+void idAF::ApplyQrayPostDeathHit( const idVec3 &hitPos, const idVec3 &dir, float damage, int weaponClass, bool hasQuad ) {
+	if ( !qrayActive || qrayFullDismembered || !self ) {
+		return;
+	}
+	if ( !qrayGamePhysics || qrayGamePhysics->version != QRAY_GAME_PHYSICS_API_VERSION ||
+		 !qrayGamePhysics->ApplyHitRay ) {
+		return;
+	}
+	idVec3 d = dir;
+	if ( d.Normalize() <= 0.0f ) {
+		d.Set( 0.0f, 0.0f, 1.0f );
+	}
+	const float start[3] = { hitPos.x - d.x * 16.0f, hitPos.y - d.y * 16.0f, hitPos.z - d.z * 16.0f };
+	const float end[3] = { hitPos.x + d.x * 32.0f, hitPos.y + d.y * 32.0f, hitPos.z + d.z * 32.0f };
+	const uint32_t seed = static_cast<uint32_t>( self->entityNumber ) * 747796405u +
+						  static_cast<uint32_t>( gameLocal.time ) * 277803737u + 1u;
+	qrayLastHitTime = gameLocal.time;
+	qrayGameHitRayResult_t res;
+	memset( &res, 0, sizeof( res ) );
+	qrayGamePhysics->ApplyHitRay( start, end, 4.0f, damage, -1, weaponClass, hasQuad ? 1 : 0, seed,
+								  ( qrayAllowDismember && QrayIsDismemberWeaponClass( weaponClass ) ) ? 1 : 0, &res );
+	if ( res.retiredCount > 0 ) {
+		Game_HideQrayRetiredEntities( res.retiredEnts, res.retiredCount );
+	}
 }
 
 /*
@@ -1157,13 +1344,16 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 	if ( numJoints <= 0 || !joints ) {
 		return false;
 	}
+	// prefer the last living pose over the scripted death animation frame
+	const bool useLivingPose = qrayPoseValid && qrayPoseNumJoints == numJoints;
+	const float *poseMats = useLivingPose ? qrayPoseMats.Ptr() : joints[0].ToFloatPtr();
 
 	qrayGameRagdollSpawn_t desc;
 	memset( &desc, 0, sizeof( desc ) );
 	desc.entnum = self->entityNumber;
 	desc.modelPath = modelName;
-	const idMat3 &axis = re->axis;
-	const idVec3 &origin = re->origin;
+	const idMat3 &axis = useLivingPose ? qrayPoseAxis : re->axis;
+	const idVec3 &origin = useLivingPose ? qrayPoseOrigin : re->origin;
 	desc.currEntityMat12[0]  = axis[0][0];
 	desc.currEntityMat12[1]  = axis[1][0];
 	desc.currEntityMat12[2]  = axis[2][0];
@@ -1177,10 +1367,30 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 	desc.currEntityMat12[10] = axis[2][2];
 	desc.currEntityMat12[11] = origin[2];
 	memcpy( desc.prevEntityMat12, desc.currEntityMat12, sizeof( desc.prevEntityMat12 ) );
+	desc.entityDt = 1.0f / 60.0f;
+	if ( useLivingPose && qrayPrevValid && qrayPoseTime > qrayPrevTime ) {
+		desc.prevEntityMat12[0]  = qrayPrevAxis[0][0];
+		desc.prevEntityMat12[1]  = qrayPrevAxis[1][0];
+		desc.prevEntityMat12[2]  = qrayPrevAxis[2][0];
+		desc.prevEntityMat12[3]  = qrayPrevOrigin[0];
+		desc.prevEntityMat12[4]  = qrayPrevAxis[0][1];
+		desc.prevEntityMat12[5]  = qrayPrevAxis[1][1];
+		desc.prevEntityMat12[6]  = qrayPrevAxis[2][1];
+		desc.prevEntityMat12[7]  = qrayPrevOrigin[1];
+		desc.prevEntityMat12[8]  = qrayPrevAxis[0][2];
+		desc.prevEntityMat12[9]  = qrayPrevAxis[1][2];
+		desc.prevEntityMat12[10] = qrayPrevAxis[2][2];
+		desc.prevEntityMat12[11] = qrayPrevOrigin[2];
+		desc.entityDt = idMath::ClampFloat( 0.004f, 0.1f, MS2SEC( qrayPoseTime - qrayPrevTime ) );
+	} else if ( useLivingPose ) {
+		// fallback when only one living sample exists
+		desc.prevEntityMat12[3]  = origin[0] - qrayPoseVelocity.x * desc.entityDt;
+		desc.prevEntityMat12[7]  = origin[1] - qrayPoseVelocity.y * desc.entityDt;
+		desc.prevEntityMat12[11] = origin[2] - qrayPoseVelocity.z * desc.entityDt;
+	}
 
 	desc.numJoints = numJoints;
-	desc.jointMats12 = joints[0].ToFloatPtr();
-	desc.entityDt = 1.0f / 60.0f;
+	desc.jointMats12 = poseMats;
 	const float rawMass = physicsObj.GetMass();
 	const bool isLargeBody = rawMass >= 350.0f || re->bounds.GetRadius() >= 115.0f;
 	desc.totalMassKg = isLargeBody ? 150.0f : 75.0f;
@@ -1193,19 +1403,34 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 	desc.damage = qrayImpulseDamage;
 	desc.allowGib = qrayAllowGib ? 1 : 0;
 	desc.allowDismember = qrayAllowDismember ? 1 : 0;
-	desc.allowWallPin = ( qrayAllowDismember && qrayScenario != QRAY_KILL_FULL ) ? 1 : 0;
+	desc.allowWallPin = 0;	// no nail/pin weapons in Doom 3
 	desc.disablePostDeathDismember = qrayAllowDismember ? 0 : 1;
 	desc.severCount = ( qrayScenario == QRAY_KILL_PARTIAL ) ? qraySeverCount : 0;
 	desc.severLimb = ( desc.severCount > 0 ) ? 1 : 0;
-	desc.dismemberZone = 0;
+	desc.dismemberZone = qrayDismemberZone;
 	desc.weaponClass = qrayWeaponClass;
 	desc.hasQuad = qrayHasQuad ? 1 : 0;
 	desc.cutSeed = static_cast<uint32_t>( self->entityNumber ) * 747796405u +
 				   static_cast<uint32_t>( gameLocal.time ) * 277803737u + 1u;
 	desc.skinName = re->customSkin ? re->customSkin->GetName() : NULL;
 	desc.customShaderName = re->customShader ? re->customShader->GetName() : NULL;
+	desc.ownerOrigin[0] = re->origin.x;
+	desc.ownerOrigin[1] = re->origin.y;
+	desc.ownerOrigin[2] = re->origin.z;
+	for ( int r = 0; r < 3; r++ ) {
+		desc.ownerAxis[r * 3 + 0] = re->axis[r][0];
+		desc.ownerAxis[r * 3 + 1] = re->axis[r][1];
+		desc.ownerAxis[r * 3 + 2] = re->axis[r][2];
+	}
+	for ( int i = 0; i < MAX_ENTITY_SHADER_PARMS && i < 12; i++ ) {
+		desc.ownerShaderParms[i] = re->shaderParms[i];
+	}
+	desc.ownerTimeGroup = re->timeGroup;
+	desc.ownerAllowSurfaceInViewID = re->allowSurfaceInViewID;
+	desc.ownerSuppressSurfaceInViewID = re->suppressSurfaceInViewID;
+	desc.ownerWeaponDepthHack = re->weaponDepthHack ? 1 : 0;
 	if ( qrayHasImpulse ) {
-		idVec3 center = re->origin + re->bounds.GetCenter() * re->axis;
+		idVec3 center = qrayHasHitPoint ? qrayHitPoint : ( origin + re->bounds.GetCenter() * axis );
 		desc.hitPosQu[0] = center.x;
 		desc.hitPosQu[1] = center.y;
 		desc.hitPosQu[2] = center.z;
@@ -1239,8 +1464,12 @@ bool idAF::StartQrayRagdoll( int inheritVelocityTime ) {
 
 	anim->ClearAllAnims( gameLocal.time, 0 );
 	anim->ClearAllJoints();
+	physicsObj.PutToRest();
 	physicsObj.DisableClip();
 	physicsObj.UnlinkClip();
+	if ( self ) {
+		self->BecomeInactive( TH_PHYSICS );
+	}
 
 	qrayActive = true;
 	qrayFullDismembered = fullDismember;
@@ -1276,6 +1505,63 @@ bool idAF::IsQrayRagdollAlive( void ) const {
 
 /*
 ================
+idAF::CaptureQrayHeadOffset
+
+Records the head entity's rigid offset relative to head_joint while still bound so
+UpdateQrayAttachedHead cancels out the joint's bind rotation (e.g. Shoulders' Maya axes)
+instead of tilting the head into the chest on ragdoll entry.
+================
+*/
+void idAF::CaptureQrayHeadOffset( idEntity *bodyEnt, idEntity *headEnt, const char *jointName ) {
+	idEntity *owner = bodyEnt ? bodyEnt : self;
+	if ( !headEnt || !jointName || !jointName[0] || !owner ) {
+		return;
+	}
+	if ( headEnt->GetBindMaster() == owner ) {
+		idPhysics *headPhys = headEnt->GetPhysics();
+		if ( headPhys && headPhys->IsType( idPhysics_Static::Type ) ) {
+			const idPhysics_Static *staticPhys = static_cast<const idPhysics_Static *>( headPhys );
+			if ( staticPhys->HasMaster() ) {
+				qrayHeadLocalOrigin = staticPhys->GetLocalOrigin();
+				qrayHeadLocalAxis = staticPhys->GetLocalAxis();
+				qrayHeadOffsetValid = true;
+				return;
+			}
+		}
+	}
+	if ( qrayActive ) {
+		// Animator was already cleared in StartQrayRagdoll(); never derive an offset from wiped joints.
+		return;
+	}
+	idAnimator *anim = owner->GetAnimator() ? owner->GetAnimator() : animator;
+	if ( !anim ) {
+		return;
+	}
+	const jointHandle_t joint = anim->GetJointHandle( jointName );
+	if ( joint == INVALID_JOINT ) {
+		return;
+	}
+	idVec3 jointLocalOrigin;
+	idMat3 jointLocalAxis;
+	if ( !anim->GetJointTransform( joint, gameLocal.time, jointLocalOrigin, jointLocalAxis ) ) {
+		return;
+	}
+	const renderEntity_t *re = owner->GetRenderEntity();
+	if ( !re ) {
+		return;
+	}
+	const idVec3 jointWorldOrigin = re->origin + jointLocalOrigin * re->axis;
+	const idMat3 jointWorldAxis = jointLocalAxis * re->axis;
+	const idMat3 invJointAxis = jointWorldAxis.Transpose();
+	const idVec3 headWorldOrigin = headEnt->GetPhysics()->GetOrigin();
+	const idMat3 headWorldAxis = headEnt->GetPhysics()->GetAxis();
+	qrayHeadLocalOrigin = ( headWorldOrigin - jointWorldOrigin ) * invJointAxis;
+	qrayHeadLocalAxis = headWorldAxis * invJointAxis;
+	qrayHeadOffsetValid = true;
+}
+
+/*
+================
 idAF::UpdateQrayAttachedHead
 
 Drives a separate attached head model (human/zombie heads are not part of the body mesh)
@@ -1290,20 +1576,35 @@ void idAF::UpdateQrayAttachedHead( idEntity *headEnt, const char *jointName ) {
 		 !qrayGamePhysics->GetRagdollBoneTransform ) {
 		return;
 	}
+	if ( qrayGamePhysics->IsRagdollPartSevered &&
+		 qrayGamePhysics->IsRagdollPartSevered( self->entityNumber, jointName ) ) {
+		headEnt->Hide();
+		return;
+	}
 	float mat12[12];
 	if ( !qrayGamePhysics->GetRagdollBoneTransform( self->entityNumber, jointName, mat12 ) ) {
+		// Never leave an attached head frozen in mid-air if its ragdoll part is missing/severed.
+		headEnt->Hide();
 		return;
+	}
+	if ( !qrayHeadOffsetValid && headEnt->GetBindMaster() == self ) {
+		CaptureQrayHeadOffset( self, headEnt, jointName );
 	}
 	if ( headEnt->GetBindMaster() ) {
 		headEnt->Unbind();
 	}
-	idVec3 origin( mat12[3], mat12[7], mat12[11] );
-	idMat3 axis;
-	axis[0][0] = mat12[0];  axis[1][0] = mat12[1];  axis[2][0] = mat12[2];
-	axis[0][1] = mat12[4];  axis[1][1] = mat12[5];  axis[2][1] = mat12[6];
-	axis[0][2] = mat12[8];  axis[1][2] = mat12[9];  axis[2][2] = mat12[10];
-	headEnt->SetOrigin( origin );
-	headEnt->SetAxis( axis );
+	idVec3 jointOrigin( mat12[3], mat12[7], mat12[11] );
+	idMat3 jointAxis;
+	jointAxis[0][0] = mat12[0];  jointAxis[1][0] = mat12[1];  jointAxis[2][0] = mat12[2];
+	jointAxis[0][1] = mat12[4];  jointAxis[1][1] = mat12[5];  jointAxis[2][1] = mat12[6];
+	jointAxis[0][2] = mat12[8];  jointAxis[1][2] = mat12[9];  jointAxis[2][2] = mat12[10];
+	if ( qrayHeadOffsetValid ) {
+		headEnt->SetOrigin( jointOrigin + qrayHeadLocalOrigin * jointAxis );
+		headEnt->SetAxis( qrayHeadLocalAxis * jointAxis );
+	} else {
+		headEnt->SetOrigin( jointOrigin );
+		headEnt->SetAxis( jointAxis );
+	}
 }
 
 /*
@@ -1321,6 +1622,8 @@ void idAF::StopQrayRagdoll( void ) {
 	qrayActive = false;
 	qrayFullDismembered = false;
 	qrayEntnum = -1;
+	qrayPoseValid = false;
+	qrayPrevValid = false;
 }
 
 /*

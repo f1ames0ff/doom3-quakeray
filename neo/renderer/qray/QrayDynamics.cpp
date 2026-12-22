@@ -1222,7 +1222,7 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
                                const idRenderEntityLocal *entDef, const viewDef_t *vd,
                                const float *shaderRegisters, uint32_t batchIdx,
                                bool isRigidStaticGeo, uint64_t explicitUid,
-                               QrMaterial fallbackMat)
+                               QrMaterial fallbackMat, bool exactNormals = false)
 {
     if (!mat || !geo || !geo->verts || !geo->indexes || geo->numVerts <= 0 || geo->numIndexes < 3 ||
         !mat->IsDrawn() || mat->IsFogLight() || mat->IsBlendLight() || mat->HasGui() ||
@@ -1506,7 +1506,8 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
 
     QrGeometryUploadInfo upload{};
     upload.uniqueID = uid;
-    upload.flags = 0u; // Smooth vertex normals provided; never pass EXACT_NORMALS_BIT or GENERATE_NORMALS_BIT on MD5
+    // Smooth vertex normals provided on MD5; meat caps use exact face normals.
+    upload.flags = exactNormals ? QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT : 0u;
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
     upload.passThroughType = passThrough;
 
@@ -1684,6 +1685,20 @@ bool EntityTouchesConnectedArea(const viewDef_t *vd, const idRenderEntityLocal *
         return true;
     }
     const int numAreas = vd->renderWorld->numPortalAreas;
+    if (entDef && QrayPhysics_IsEntityRagdoll(entDef->parms.entityNum))
+    {
+        float ragOriginQu[3];
+        if (QrayPhysics_GetEntityRagdollOrigin(entDef->parms.entityNum, ragOriginQu))
+        {
+            const int area = vd->renderWorld->PointInArea(
+                idVec3(ragOriginQu[0], ragOriginQu[1], ragOriginQu[2]));
+            if (area >= 0 && area < numAreas)
+            {
+                return vd->connectedAreas[area] != 0;
+            }
+            return true;
+        }
+    }
     for (const areaReference_t *ref = entDef ? entDef->entityRefs : nullptr; ref != nullptr;
          ref = ref->ownerNext)
     {
@@ -1894,7 +1909,7 @@ bool UploadQrayRagdollEntity(
         const float *shaderRegisters = EvaluateDynamicSurfaceRegisters(remappedMat, entDef, vd, regsScratch);
         if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, remappedMat, &tri, identity,
                                       entDef, vd, shaderRegisters, s + 0x100u, false,
-                                      0ull, fallbackMat))
+                                      0ull, fallbackMat, surf.meatCap))
         {
             ++g_lastUploadedSurfaces;
         }
@@ -1912,14 +1927,10 @@ void UploadQrayPhysicsChunks(
     {
         return;
     }
-    static std::vector<idDrawVert> chunkVerts;
-    static std::vector<glIndex_t> chunkIndices;
-    float identity[16] = {
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
-    };
+    static std::vector<QrVertex> chunkVertsMeters;
+    static std::vector<uint32_t> chunkIndicesScratch;
+    const float invUnitsPerMeter = 1.0f / kEditorUnitsPerMeter;
+    const int viewId = vd ? vd->renderView.viewID : 0;
 
     for (uint32_t c = 0u; c < chunkCount && g_lastUploadedSurfaces < kMaxDynamicGeometriesPerFrame; ++c)
     {
@@ -1949,7 +1960,8 @@ void UploadQrayPhysicsChunks(
         ownerDefStorage.parms.suppressSurfaceInViewID = chunk.ownerSuppressSurfaceInViewID;
         ownerDefStorage.parms.weaponDepthHack = chunk.ownerWeaponDepthHack;
         const idRenderEntityLocal *ownerDef = &ownerDefStorage;
-        const QrTransform &xf = chunk.transform;
+        const uint32_t entIdx = static_cast<uint32_t>(std::max(0, chunk.entityNum));
+
         for (uint32_t s = 0u; s < chunk.numSurfaces && g_lastUploadedSurfaces < kMaxDynamicGeometriesPerFrame; ++s)
         {
             const QrayChunkSurfaceView &surf = chunk.surfaces[s];
@@ -1988,65 +2000,149 @@ void UploadQrayPhysicsChunks(
                     }
                 }
             }
-
-            chunkVerts.resize(surf.numVertices);
-            for (uint32_t v = 0u; v < surf.numVertices; ++v)
+            if (!remappedMat || !remappedMat->IsDrawn() || remappedMat->IsFogLight() ||
+                remappedMat->IsBlendLight() || remappedMat->HasGui() || remappedMat->Spectrum() != 0)
             {
-                const QrVertex &src = surf.vertices[v];
-                idDrawVert &dst = chunkVerts[v];
-                dst.Clear();
-                dst.xyz.x = xf.matrix[0][0] * src.position[0] +
-                            xf.matrix[0][1] * src.position[1] +
-                            xf.matrix[0][2] * src.position[2] + xf.matrix[0][3];
-                dst.xyz.y = xf.matrix[1][0] * src.position[0] +
-                            xf.matrix[1][1] * src.position[1] +
-                            xf.matrix[1][2] * src.position[2] + xf.matrix[1][3];
-                dst.xyz.z = xf.matrix[2][0] * src.position[0] +
-                            xf.matrix[2][1] * src.position[1] +
-                            xf.matrix[2][2] * src.position[2] + xf.matrix[2][3];
-                dst.normal.x = xf.matrix[0][0] * src.normal[0] +
-                               xf.matrix[0][1] * src.normal[1] +
-                               xf.matrix[0][2] * src.normal[2];
-                dst.normal.y = xf.matrix[1][0] * src.normal[0] +
-                               xf.matrix[1][1] * src.normal[1] +
-                               xf.matrix[1][2] * src.normal[2];
-                dst.normal.z = xf.matrix[2][0] * src.normal[0] +
-                               xf.matrix[2][1] * src.normal[1] +
-                               xf.matrix[2][2] * src.normal[2];
-                const float nlen = dst.normal.LengthFast();
-                if (nlen > 1e-6f)
-                {
-                    dst.normal *= 1.0f / nlen;
-                }
-                dst.st.Set(src.texCoord[0], src.texCoord[1]);
-                dst.SetColor(0xFFFFFFFFu);
+                continue;
             }
 
-            chunkIndices.resize(surf.numIndices);
-            for (uint32_t i = 0u; i + 2u < surf.numIndices; i += 3u)
+            const DynMatMetaEntry &matMeta = GetOrBuildDynMatMeta(matLib, remappedMat);
+            if (matMeta.isToolNoDraw)
             {
-                // MeshCut emits CCW triangles; UploadDynamicSurfaceBatch expects Doom 3 winding.
-                chunkIndices[i + 0u] = static_cast<glIndex_t>(surf.indices[i + 0u]);
-                chunkIndices[i + 1u] = static_cast<glIndex_t>(surf.indices[i + 2u]);
-                chunkIndices[i + 2u] = static_cast<glIndex_t>(surf.indices[i + 1u]);
+                continue;
             }
-
-            srfTriangles_t tri{};
-            tri.numVerts = static_cast<int>(surf.numVertices);
-            tri.verts = chunkVerts.data();
-            tri.numIndexes = static_cast<int>(chunkIndices.size());
-            tri.indexes = chunkIndices.data();
-            tri.tangentsCalculated = true;
-            tri.facePlanesCalculated = false;
-            tri.generateNormals = false;
-
             const float *shaderRegisters =
                 EvaluateDynamicSurfaceRegisters(remappedMat, ownerDef, vd, regsScratch);
-            if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, remappedMat, &tri, identity,
-                                          ownerDef, vd, shaderRegisters, s + 0x200u, false,
-                                          surf.uniqueID, fallbackMat))
+            bool skipOverlay = false;
+            const QrGeometryPassThroughType passThrough = ClassifyDynamicPassThrough(
+                remappedMat, matMeta.d3Def, matMeta.normName, shaderRegisters, skipOverlay);
+            if (skipOverlay)
+            {
+                continue;
+            }
+            if (remappedMat->GetSort() >= static_cast<float>(SS_POST_PROCESS) &&
+                passThrough != QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT)
+            {
+                continue;
+            }
+
+            const ResolvedDynamicMaterial resolved = ResolveMaterialForDynamicSurface(
+                inst, runtime, assets, matMeta.d3Def, remappedMat, matMeta.normName, ownerDef,
+                shaderRegisters, fallbackMat);
+            if (resolved.hasEditorParams && !resolved.editorParams.enabled)
+            {
+                continue;
+            }
+
+            const bool twoSided =
+                (remappedMat->GetCullType() == CT_TWO_SIDED || remappedMat->ShouldCreateBackSides());
+            const uint32_t baseVerts = surf.numVertices;
+            chunkVertsMeters.resize(twoSided ? (static_cast<size_t>(baseVerts) * 2u) : baseVerts);
+            for (uint32_t v = 0u; v < baseVerts; ++v)
+            {
+                const QrVertex &src = surf.vertices[v];
+                QrVertex &dst = chunkVertsMeters[v];
+                dst.position[0] = src.position[0] * invUnitsPerMeter;
+                dst.position[1] = src.position[1] * invUnitsPerMeter;
+                dst.position[2] = src.position[2] * invUnitsPerMeter;
+                dst.normal[0] = src.normal[0];
+                dst.normal[1] = src.normal[1];
+                dst.normal[2] = src.normal[2];
+                d3dyn::Normalize3(dst.normal);
+                dst.texCoord[0] = src.texCoord[0];
+                dst.texCoord[1] = src.texCoord[1];
+                dst.packedColor = 0xFFFFFFFFu;
+                dst.cluster = chunk.cluster;
+                if (twoSided)
+                {
+                    QrVertex back = dst;
+                    back.normal[0] = -back.normal[0];
+                    back.normal[1] = -back.normal[1];
+                    back.normal[2] = -back.normal[2];
+                    chunkVertsMeters[baseVerts + v] = back;
+                }
+            }
+
+            const uint32_t *uploadIndices = surf.indices;
+            uint32_t uploadIndexCount = surf.numIndices;
+            if (twoSided)
+            {
+                chunkIndicesScratch.clear();
+                chunkIndicesScratch.reserve(static_cast<size_t>(surf.numIndices) * 2u);
+                for (uint32_t i = 0u; i + 2u < surf.numIndices; i += 3u)
+                {
+                    const uint32_t i0 = surf.indices[i + 0u];
+                    const uint32_t i1 = surf.indices[i + 1u];
+                    const uint32_t i2 = surf.indices[i + 2u];
+                    if (i0 >= baseVerts || i1 >= baseVerts || i2 >= baseVerts)
+                    {
+                        continue;
+                    }
+                    chunkIndicesScratch.push_back(i0);
+                    chunkIndicesScratch.push_back(i1);
+                    chunkIndicesScratch.push_back(i2);
+                    chunkIndicesScratch.push_back(baseVerts + i0);
+                    chunkIndicesScratch.push_back(baseVerts + i2);
+                    chunkIndicesScratch.push_back(baseVerts + i1);
+                }
+                uploadIndices = chunkIndicesScratch.data();
+                uploadIndexCount = static_cast<uint32_t>(chunkIndicesScratch.size());
+            }
+            if (uploadIndexCount < 3u)
+            {
+                continue;
+            }
+
+            QrGeometryUploadInfo upload{};
+            upload.uniqueID = surf.uniqueID ? surf.uniqueID
+                                            : ComputeD3DynamicSurfaceUid(entIdx, s + 0x200u);
+            upload.flags = surf.meatCap ? QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT : 0u;
+            upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+            upload.passThroughType = passThrough;
+            upload.visibilityType = ClassifyD3EntityVisibility(
+                ownerDef->parms.weaponDepthHack, ownerDef->parms.allowSurfaceInViewID,
+                ownerDef->parms.suppressSurfaceInViewID, viewId);
+            upload.layerColors[0] = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+            upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+            upload.texCoordScale[0] = 1.0f;
+            upload.texCoordScale[1] = 1.0f;
+            upload.defaultRoughness = surf.meatCap ? 0.35f : 0.7f;
+            upload.defaultMetallicity = 0.0f;
+            upload.geomMaterial.layerMaterials[0] = resolved.material;
+            // MeshCut emits CCW triangles and local vertices centered around chunk COM.
+            upload.vertexCount = static_cast<uint32_t>(chunkVertsMeters.size());
+            upload.pVertices = chunkVertsMeters.data();
+            upload.indexCount = uploadIndexCount;
+            upload.pIndices = uploadIndices;
+            upload.transform = chunk.transform;
+            upload.transform.matrix[0][3] *= invUnitsPerMeter;
+            upload.transform.matrix[1][3] *= invUnitsPerMeter;
+            upload.transform.matrix[2][3] *= invUnitsPerMeter;
+            upload.clusterOverride = chunk.cluster;
+
+            ApplyDynamicUploadMaterialParams(resolved, passThrough, upload);
+            FinalizeDynamicSurfaceEmissionAndFlags(runtime, matMeta.d3Def, ownerDef, entIdx, false,
+                                                   false, false, false, false, resolved, upload);
+            if (upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT)
+            {
+                upload.layerColors[2].data[1] = EditorMetersLength(upload.layerColors[2].data[1]);
+            }
+            if (surf.meshKey != 0ull &&
+                IsD3RigidInstancingEligible(true, false, false, true, 1.0f,
+                                            upload.passThroughType, upload.flags))
+            {
+                upload.instancedMeshKey = IsD3SdkInstancedOpaquePassThrough(upload.passThroughType)
+                                              ? surf.meshKey
+                                              : (surf.meshKey | (1ull << 50));
+            }
+
+            if (qrUploadGeometry(inst, &upload) == QR_SUCCESS)
             {
                 ++g_lastUploadedSurfaces;
+                if (upload.instancedMeshKey != 0ull)
+                {
+                    ++g_lastInstancedSurfaces;
+                }
             }
         }
     }

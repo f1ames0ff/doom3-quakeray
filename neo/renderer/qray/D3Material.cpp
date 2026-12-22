@@ -388,11 +388,22 @@ void ApplySurfaceKeywordClassification(D3MaterialDef &def)
     {
         def.isFogLight = true;
     }
-    if (!def.isSky && (ContainsAsciiInsensitive(lowerName, "/water") ||
-                       ContainsAsciiInsensitive(lowerName, "slime") ||
-                       ContainsAsciiInsensitive(lowerName, "liquid")))
+    const bool isLiquidDir = (lowerName.rfind("textures/liquid/", 0) == 0 ||
+                              lowerName.rfind("liquid/", 0) == 0);
+    if (!def.isSky && (def.isWater ||
+                       ContainsAsciiInsensitive(lowerName, "/water") ||
+                       isLiquidDir ||
+                       ContainsAsciiInsensitive(lowerName, "dm3_slime") ||
+                       (ContainsAsciiInsensitive(lowerName, "slime") &&
+                        (def.nonSolid || def.translucent))))
     {
         def.isWater = true;
+    }
+    if (!def.isSky && (def.isLava ||
+                       (ContainsAsciiInsensitive(lowerName, "lava") &&
+                        (isLiquidDir || def.nonSolid || def.translucent))))
+    {
+        def.isLava = true;
     }
     const bool isGlassExcluded =
         def.isSky || def.isDecal || def.isWater || def.isMirror || def.forceOpaque ||
@@ -795,6 +806,14 @@ void ParseMaterialBody(TokenCursor &cur, D3MaterialDef &def)
         {
             def.isWater = true;
         }
+        else if (key == "lava")
+        {
+            def.isLava = true;
+        }
+        else if (key == "nonsolid")
+        {
+            def.nonSolid = true;
+        }
         else if (key == "glass")
         {
             def.hasGlassKeyword = true;
@@ -1128,6 +1147,12 @@ bool D3MaterialDef::IsOverlayOnly() const
         }
     }
     return hasOverlayBlend;
+}
+
+bool D3MaterialDef::IsPhysicsNonSolid() const
+{
+    return IsHelperNoDraw() || IsOverlayOnly() || isSky || isWater || isLava ||
+           isDecal || nonSolid || isGlass || translucent;
 }
 
 std::string D3MaterialDef::PreferredAlbedoExpr() const

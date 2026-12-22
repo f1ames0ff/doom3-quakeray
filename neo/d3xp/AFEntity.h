@@ -170,6 +170,8 @@ public:
 
 	virtual bool			LoadAF( void );
 	bool					IsActiveAF( void ) const { return af.IsActive(); }
+	bool					IsQrayRagdollActive( void ) const { return af.IsQrayActive(); }
+	void					MarkQrayFullDismembered( void ) { af.MarkQrayFullDismembered(); }
 	const char *			GetAFName( void ) const { return af.GetName(); }
 	idPhysics_AF *			GetAFPhysics( void ) { return af.GetPhysics(); }
 
@@ -235,11 +237,17 @@ public:
 #ifdef _D3XP
 	bool					IsGibbed() { return gibbed; };
 #endif
+	void					SetQrayPendingImpact( const idVec3 &point, bool isDirectHit );
 
 protected:
 	idRenderModel *			skeletonModel;
 	int						skeletonModelDefHandle;
 	bool					gibbed;
+	idVec3					qrayPendingImpactPos;
+	int						qrayPendingImpactTime;
+	bool					qrayPendingDirectHit;
+	int						qrayAccumTime;
+	float					qrayAccumDamage;
 
 #ifdef _D3XP
 	bool					wasThrown;
