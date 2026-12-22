@@ -35,12 +35,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/tr_local.h"
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayGameplayFx.h"
-#endif
-
-#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayScene.h"
-#include "renderer/qray/QrayStains.h"
 #endif
 
 /*
@@ -522,15 +519,16 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 	if ( !idRenderModelDecal::CreateProjectionInfo( info, winding, projectionOrigin, parallel, fadeDepth, material, startTime ) ) {
 		return;
 	}
+#ifdef D3_QUAKERAY
+	// Collect up to two distinct non-static-world (mover brush) entities touched by this decal;
+	// 2 means "multiple" so the decal stays in world space instead of attaching.
+	const idRenderEntityLocal *qrayTouchedEntities[2] = { NULL, NULL };
+	int qrayNumTouchedEntities = 0;
+	bool qrayAnyTouched = false;
+#endif
 
 	// get the world areas touched by the projection volume
 	numAreas = BoundsInAreas( info.projectionBounds, areas, 10 );
-
-#ifdef D3_QUAKERAY
-	const bool convertToStain = QrayStains_ShouldConvertMaterial( material->GetName() );
-	bool stainAttempted = false;
-	bool stainStamped = false;
-#endif
 
 	// check all areas for models
 	for ( i = 0; i < numAreas; i++ ) {
@@ -559,22 +557,6 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 				continue;
 			}
 
-#ifdef D3_QUAKERAY
-			// Blood/scorch on static world geometry becomes a persistent RT
-			// surface stain instead of a raster decal. Moving brush entities
-			// keep classic decals because CPU stains only address static space.
-			if ( convertToStain &&
-				( model->IsStaticWorldModel() || QrayScene_IsBakedStaticEntity( def ) ) ) {
-				if ( !stainAttempted ) {
-					stainAttempted = true;
-					stainStamped = QrayStains_StampDecal( winding, projectionOrigin, parallel, fadeDepth, material );
-				}
-				if ( stainStamped ) {
-					continue;
-				}
-			}
-#endif
-
 			// transform the bounding planes, fade planes and texture axis into local space
 			idRenderModelDecal::GlobalProjectionInfoToLocal( localInfo, info, def->parms.origin, def->parms.axis );
 			localInfo.force = ( def->parms.customShader != NULL );
@@ -583,8 +565,26 @@ void idRenderWorldLocal::ProjectDecalOntoWorld( const idFixedWinding &winding, c
 				def->decals = idRenderModelDecal::Alloc();
 			}
 			def->decals->CreateDecal( model, localInfo );
+#ifdef D3_QUAKERAY
+			qrayAnyTouched = true;
+			if ( !model->IsStaticWorldModel() && !QrayScene_IsBakedStaticEntity( def ) &&
+			     qrayNumTouchedEntities < 2 ) {
+				if ( qrayNumTouchedEntities == 0 ) {
+					qrayTouchedEntities[0] = def;
+					qrayNumTouchedEntities = 1;
+				} else if ( qrayTouchedEntities[0] != def ) {
+					qrayTouchedEntities[1] = def;
+					qrayNumTouchedEntities = 2;
+				}
+			}
+#endif
 		}
 	}
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() && qrayAnyTouched ) {
+		::QrayDecals_RecordWorldProjection( info, qrayTouchedEntities, qrayNumTouchedEntities );
+	}
+#endif
 }
 
 /*
@@ -631,6 +631,11 @@ void idRenderWorldLocal::ProjectDecal( qhandle_t entityHandle, const idFixedWind
 		def->decals = idRenderModelDecal::Alloc();
 	}
 	def->decals->CreateDecal( model, localInfo );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		::QrayDecals_RecordEntityProjection( def, info );
+	}
+#endif
 }
 
 /*
@@ -662,6 +667,11 @@ void idRenderWorldLocal::ProjectOverlay( qhandle_t entityHandle, const idPlane l
 		def->overlay = idRenderModelOverlay::Alloc();
 	}
 	def->overlay->CreateOverlay( model, localTextureAxis, material );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		::QrayDecals_RecordOverlay( def, localTextureAxis, material );
+	}
+#endif
 }
 
 /*
@@ -682,6 +692,11 @@ void idRenderWorldLocal::RemoveDecals( qhandle_t entityHandle ) {
 
 	R_FreeEntityDefDecals( def );
 	R_FreeEntityDefOverlay( def );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		::QrayDecals_RemoveForEntity( def );
+	}
+#endif
 }
 
 /*
@@ -2208,6 +2223,8 @@ idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl
 ====================
 */
 void idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl( const char *declName, int startTime,
+														  const char *targetEntity,
+														  const char *targetClass,
 														  const idVec3 &origin, const idMat3 &axis,
 														  bool oneShot, float scale ) {
 #ifdef D3_QUAKERAY
@@ -2219,17 +2236,20 @@ void idRenderWorldLocal::QrayGameplayFx_EmitParticleDecl( const char *declName, 
 	const float org[3] = { origin.x, origin.y, origin.z };
 	const float fwd[3] = { forward.x, forward.y, forward.z };
 	const float upv[3] = { up.x, up.y, up.z };
-	::QrayGameplayFx_EmitParticleDecl( declName, startTime, org, fwd, upv, oneShot, scale );
+	::QrayGameplayFx_EmitParticleDecl( declName, startTime, targetEntity, targetClass, org, fwd,
+									   upv, oneShot, scale );
 #endif
 }
 
 /*
 ====================
-idRenderWorldLocal::QrayGameplayFx_SpawnBurst
+idRenderWorldLocal::QrayGameplayFx_Event
 ====================
 */
-void idRenderWorldLocal::QrayGameplayFx_SpawnBurst( const char *assetName, const idVec3 &origin,
-													const idMat3 &axis, float scale ) {
+void idRenderWorldLocal::QrayGameplayFx_Event( const char *eventName, const char *assetName,
+											   const char *targetEntity, const char *targetClass,
+											   const idVec3 &origin, const idMat3 &axis,
+											   float scale ) {
 #ifdef D3_QUAKERAY
 	if ( !R_UseQuakeRay() ) {
 		return;
@@ -2239,6 +2259,7 @@ void idRenderWorldLocal::QrayGameplayFx_SpawnBurst( const char *assetName, const
 	const float org[3] = { origin.x, origin.y, origin.z };
 	const float fwd[3] = { forward.x, forward.y, forward.z };
 	const float upv[3] = { up.x, up.y, up.z };
-	::QrayGameplayFx_SpawnBurst( assetName, org, fwd, upv, scale );
+	::QrayGameplayFx_Event( eventName, assetName, targetEntity, targetClass, org, fwd, upv,
+						   scale );
 #endif
 }

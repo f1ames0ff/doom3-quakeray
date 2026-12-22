@@ -25,6 +25,12 @@ void ResampleD3Rgba8(const std::vector<uint8_t> &src, int srcW, int srcH, int ds
 bool D3RgbaHasTransparentAlpha(const std::vector<uint8_t> &rgba);
 void ApplyD3LumaAlpha(std::vector<uint8_t> &rgba);
 
+std::string BuildD3CompressedImageProgramDdsPath(const std::string &imageExpr);
+
+bool CanResolveD3ImageFromAssets(const EditorAssetSource *assets, const std::string &imageExpr);
+
+bool ExtractD3HeightmapPath(const std::string &bumpExpr, std::string &outHeightPath);
+
 bool LoadD3ImageFromAssets(const EditorAssetSource *assets, const std::string &imageExpr,
                            std::vector<uint8_t> &outRgba, uint32_t &outWidth, uint32_t &outHeight,
                            std::string &outResolvedPath, bool *outIsRxgbNormal = nullptr);

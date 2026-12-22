@@ -2245,14 +2245,14 @@ void idWeapon::PresentWeapon( bool showViewModel ) {
 			muzzleAxis = playerViewAxis;
 		}
 		// spit out a particle
-		if ( !gameLocal.smokeParticles->EmitSmoke( weaponSmoke, weaponSmokeStartTime, gameLocal.random.RandomFloat(), muzzleOrigin, muzzleAxis, timeGroup /*_D3XP*/ ) ) {
+		if ( !gameLocal.smokeParticles->EmitSmoke( weaponSmoke, weaponSmokeStartTime, gameLocal.random.RandomFloat(), muzzleOrigin, muzzleAxis, timeGroup /*_D3XP*/ , owner ? owner->GetName() : NULL, owner ? owner->spawnArgs.GetString( "classname" ) : NULL) ) {
 			weaponSmokeStartTime = ( continuousSmoke ) ? gameLocal.time : 0;
 		}
 	}
 
 	if ( showViewModel && strikeSmoke && strikeSmokeStartTime != 0 ) {
 		// spit out a particle
-		if ( !gameLocal.smokeParticles->EmitSmoke( strikeSmoke, strikeSmokeStartTime, gameLocal.random.RandomFloat(), strikePos, strikeAxis, timeGroup /*_D3XP*/ ) ) {
+		if ( !gameLocal.smokeParticles->EmitSmoke( strikeSmoke, strikeSmokeStartTime, gameLocal.random.RandomFloat(), strikePos, strikeAxis, timeGroup /*_D3XP*/ , owner ? owner->GetName() : NULL, owner ? owner->spawnArgs.GetString( "classname" ) : NULL) ) {
 			strikeSmokeStartTime = 0;
 		}
 	}
@@ -2272,7 +2272,7 @@ void idWeapon::PresentWeapon( bool showViewModel ) {
 						muzzleOrigin = playerViewOrigin;
 						muzzleAxis = playerViewAxis;
 					}
-					if ( !gameLocal.smokeParticles->EmitSmoke( part->particle, part->startTime, gameLocal.random.RandomFloat(), muzzleOrigin, muzzleAxis, timeGroup /*_D3XP*/ ) ) {
+					if ( !gameLocal.smokeParticles->EmitSmoke( part->particle, part->startTime, gameLocal.random.RandomFloat(), muzzleOrigin, muzzleAxis, timeGroup /*_D3XP*/ , owner ? owner->GetName() : NULL, owner ? owner->spawnArgs.GetString( "classname" ) : NULL) ) {
 						part->active = false;	// all done
 						part->startTime = 0;
 					}
@@ -3379,8 +3379,13 @@ void idWeapon::Event_LaunchProjectiles( int num_projectiles, float spread, float
 		muzzleAxis = playerViewAxis;
 	}
 
-	// Doom 3 already drives the view-weapon muzzle flash light and barrel shader.
-	// Avoid spawning additive QuakeRay bursts directly at playerViewOrigin.
+	if ( gameRenderWorld ) {
+		gameRenderWorld->QrayGameplayFx_Event( "weapon.muzzleflash",
+											   weaponDef ? weaponDef->GetName() : "",
+											   owner ? owner->GetName() : NULL,
+											   owner ? owner->spawnArgs.GetString( "classname" ) : NULL,
+											   muzzleOrigin, muzzleAxis, 1.0f );
+	}
 
 	// add some to the kick time, incrementally moving repeat firing weapons back
 	if ( kick_endtime < gameLocal.realClientTime ) {
@@ -3556,6 +3561,14 @@ void idWeapon::Event_LaunchProjectilesEllipse( int num_projectiles, float spread
 		// go straight out of the view
 		muzzleOrigin = playerViewOrigin;
 		muzzleAxis = playerViewAxis;
+	}
+
+	if ( gameRenderWorld ) {
+		gameRenderWorld->QrayGameplayFx_Event( "weapon.muzzleflash",
+											   weaponDef ? weaponDef->GetName() : "",
+											   owner ? owner->GetName() : NULL,
+											   owner ? owner->spawnArgs.GetString( "classname" ) : NULL,
+											   muzzleOrigin, muzzleAxis, 1.0f );
 	}
 
 	// add some to the kick time, incrementally moving repeat firing weapons back

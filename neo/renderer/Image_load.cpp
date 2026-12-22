@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #ifdef D3_QUAKERAY
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayGpuContext.h"
 #endif
 
 /*
@@ -1985,6 +1986,16 @@ void idImage::BindFragment() {
 }
 
 
+#ifdef D3_QUAKERAY
+static void QrayCopyFramebufferToImage( const char *imageName, int &imageWidth, int &imageHeight ) {
+	if ( cvarSystem->GetCVarBool( "g_lowresFullscreenFX" ) ) {
+		imageWidth = 512;
+		imageHeight = 512;
+	}
+	QrayGpuContext_QueueCopyRender( imageName, imageWidth, imageHeight );
+}
+#endif
+
 /*
 ====================
 CopyFramebuffer
@@ -1993,6 +2004,7 @@ CopyFramebuffer
 void idImage::CopyFramebuffer( int x, int y, int imageWidth, int imageHeight, bool useOversizedBuffer ) {
 #ifdef D3_QUAKERAY
 	if ( R_UseQuakeRay() ) {
+		QrayCopyFramebufferToImage( imgName.c_str(), imageWidth, imageHeight );
 		return;
 	}
 #endif

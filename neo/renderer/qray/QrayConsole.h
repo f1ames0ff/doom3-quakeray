@@ -1,7 +1,7 @@
 #ifndef __QRAY_CONSOLE_H__
 #define __QRAY_CONSOLE_H__
 
-#include "renderer/qray/D3QrayParamRegistry.h"
+#include <stdint.h>
 
 class EditorSceneRuntime;
 typedef struct QrInstance_T *QrInstance;
@@ -20,7 +20,9 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
 // triggering static/DTAL rebuilds when required.
 void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInstance inst);
 
-// Reads the host-only runtime flags mirrored into legacy r_qray*/s_qray* CVars.
-QrayHostExtras QrayConsole_ReadHostExtras(void);
+// Active GI/denoiser/specular debug draw flags (QrDebugDrawFlagBits) and optional
+// independent second-bounce override (-1 = auto from gi_level >= 1.5, 0 = off, 1 = on).
+uint32_t QrayConsole_GetDebugDrawFlags(void);
+int32_t QrayConsole_GetSecondBounceOverride(void);
 
 #endif // __QRAY_CONSOLE_H__

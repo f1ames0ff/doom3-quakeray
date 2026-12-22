@@ -6844,17 +6844,6 @@ void idPlayer::Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &di
 			damage = 1;
 		}
 
-		if ( entityNumber == gameLocal.localClientNum && renderSystem &&
-			 !g_skipViewEffects.GetBool() && attacker && attacker != gameLocal.world &&
-			 attacker != this && !damageDef->dict.GetBool( "no_air" ) &&
-			 !damageDef->dict.GetBool( "burn" ) && !damageDef->dict.GetBool( "telefrag" ) &&
-			 !damageDef->dict.GetBool( "gib" ) && !damageDef->dict.GetBool( "gibNonSolid" ) &&
-			 !damageDef->dict.GetBool( "no_sound" ) ) {
-			const int dropCount = ( damage >= 40 ) ? 3 : ( ( damage >= 15 ) ? 2 : 1 );
-			const float sizeScale = 0.75f + 0.5f * ( float )idMath::ClampInt( 0, 60, damage ) / 60.0f;
-			renderSystem->QrayScreenLiquidBloodSplash( dropCount, sizeScale, 0.18f );
-		}
-
 		health -= damage;
 
 		if ( health <= 0 ) {

@@ -28,7 +28,6 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "sys/platform.h"
 #include "renderer/RenderWorld.h"
-#include "renderer/RenderSystem.h"
 
 #include "gamesys/SysCvar.h"
 #include "gamesys/SaveGame.h"
@@ -229,10 +228,6 @@ void idPlayerView::ClearEffects() {
 
 	fadeTime = 0;
 	bfgVision = false;
-
-	if ( renderSystem ) {
-		renderSystem->QrayResetScreenLiquids();
-	}
 }
 
 /*

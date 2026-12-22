@@ -8,24 +8,28 @@
 #include "renderer/RenderWorld_local.h"
 #include "renderer/Image.h"
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayGpuContext.h"
 #include "renderer/qray/QrayAudio.h"
 #include "renderer/qray/QrayConsole.h"
+#include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayScene.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayGameplayFxInternal.h"
-#include "renderer/qray/QrayStains.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
+#include "renderer/qray/QrayProfiler.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3EditorAdapter.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
+#include "renderer/qray/D3SpatialHelpers.h"
 #include "sys/sys_imgui.h"
 #include "sys/qray_surface_x11.h"
 
 #include <qray/qray.h>
+#include <qray/profiler.h>
 #include <EditorDtalPipeline.h>
 #include <EditorSceneRuntime.h>
 #include <EditorSettings.h>
@@ -38,7 +42,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,17 +54,6 @@ idCVar r_backend("r_backend", "qray", CVAR_RENDERER | CVAR_ARCHIVE,
                  "rendering backend: qray (Vulkan path tracer) or opengl");
 idCVar r_qrayNoTextures("r_qrayNoTextures", "0", CVAR_RENDERER,
                         "render QuakeRay lighting with flat white albedo (gray mode)");
-idCVar r_qrayScreenLiquids("r_qrayScreenLiquids", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
-                           "enable QuakeRay screen liquids (blood droplets running down the screen)");
-idCVar r_qrayScreenLiquidsIntensity("r_qrayScreenLiquidsIntensity", "1.0",
-                                    CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
-                                    "screen blood droplet refraction/absorption intensity (0..2)");
-idCVar r_qrayScreenLiquidsDuration("r_qrayScreenLiquidsDuration", "9.0",
-                                   CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
-                                   "screen blood droplet drain duration in seconds (1..24)");
-idCVar r_qrayScreenLiquidsDensity("r_qrayScreenLiquidsDensity", "1.0",
-                                  CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
-                                  "screen blood droplet coverage density (0.25..2.0)");
 
 namespace
 {
@@ -70,6 +62,8 @@ bool g_useQuakeRay = true;
 QrInstance g_instance = nullptr;
 QrMaterial g_whiteMaterial = QR_NULL_HANDLE;
 bool g_frameStarted = false;
+bool g_main3DViewUploadedThisFrame = false;
+std::array<float, 3> g_smokeWindDir = kD3DefaultSmokeWindDir;
 bool g_presentFallbackLogged = false;
 bool g_cmdRegistered = false;
 bool g_inExecuteBackEnd = false;
@@ -98,20 +92,9 @@ struct Main3DViewSnapshot
 
 Main3DViewSnapshot g_main3DView;
 
-EditorRenderSettings g_editorSettings;
-EditorSunState g_editorSun;
 EditorFrameParams g_frameParams;
-
-QrPostEffectsScreenLiquidsParams g_screenLiquidsParams = {};
-struct PendingBloodSplash
-{
-    int count = 0;
-    float sizeScale = 1.0f;
-    float cooldownSec = 0.0f;
-};
-std::mutex g_screenLiquidsMutex;
-std::vector<PendingBloodSplash> g_pendingBloodSplashes;
-bool g_screenLiquidsResetPending = false;
+float g_prevFrameTime = -1.0f;
+int g_prevViewId = -1;
 
 // Persistent host readback buffer kept alive strictly longer than QrInstance (Pitfall 27).
 std::vector<uint8_t> g_readbackPixels;
@@ -141,7 +124,7 @@ double ElapsedMs(std::chrono::steady_clock::time_point start,
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
 
-void Cmd_QrayStats_f(const idCmdArgs &)
+void Cmd_QrayStats_f(const idCmdArgs &args)
 {
     if (!common)
     {
@@ -152,6 +135,17 @@ void Cmd_QrayStats_f(const idCmdArgs &)
         common->Printf("QuakeRay: instance not initialized (r_backend=%s)\n", r_backend.GetString());
         return;
     }
+
+    if (args.Argc() >= 2)
+    {
+        QrayProfiler_SetOverlayEnabled(atoi(args.Argv(1)) != 0);
+    }
+    else
+    {
+        QrayProfiler_ToggleOverlay();
+    }
+    common->Printf("QuakeRay profiler overlay: %s (tab %d)\n",
+                   QrayProfiler_IsOverlayEnabled() ? "on" : "off", QrayProfiler_GetTab());
 
     const bool hasFsr4Up =
         qrIsRenderUpscaleTechniqueAvailable(g_instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
@@ -173,30 +167,51 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                        fs.dynamicBlasBuilds);
     }
 
-    QrScreenLiquidsStatus sl{};
-    if (qrGetScreenLiquidsStatus(g_instance, &sl) == QR_SUCCESS)
-    {
-        common->Printf("  ScreenLiquids: bloodDrops=%u acidDrops=%u waterEmerge=%d acidEmerge=%d\n",
-                       sl.activeBloodDropCount, sl.activeAcidDropCount,
-                       sl.waterEmergeActive ? 1 : 0, sl.acidEmergeActive ? 1 : 0);
-    }
-
     QrLightGridStats lg{};
     if (qrGetLightGridStats(g_instance, &lg) == QR_SUCCESS)
     {
         common->Printf("  LightGrid: enabled=%u sources=%u occupied=%u/%u fast=%u tail=%u build=%.2fms\n",
                        lg.enabled, lg.sources, lg.occupiedCells, lg.cells, lg.fastEntries,
-                       lg.tailEntries, lg.buildMs);
+                       lg.tailEntries, static_cast<double>(lg.buildMs));
     }
 
     QrIdTech8GpuTimings t8{};
     if (qrGetIdTech8GpuTimings(g_instance, &t8) == QR_SUCCESS && t8.valid)
     {
-        common->Printf("  GPU(idTech8): total=%.2fms async=%u lg=%.2fms fg=%.2fms giDen=%.2fms direct=%.2fms compose=%.2fms fbMB=%.1f\n",
-                       t8.frameTotalMs, static_cast<unsigned>(t8.asyncComputeActive),
-                       t8.lightGridMs, t8.finalGatherMs, t8.giDenoiseMs, t8.directRestirMs,
-                       t8.streamlinedComposeMs,
+        common->Printf("  GPU(idTech8): total=%.2fms async=%u debugFlags=0x%x fbMB=%.1f\n",
+                       static_cast<double>(t8.frameTotalMs),
+                       static_cast<unsigned>(t8.asyncComputeActive),
+                       static_cast<unsigned>(QrayConsole_GetDebugDrawFlags()),
                        static_cast<double>(t8.framebufferAllocatedBytes) / (1024.0 * 1024.0));
+        common->Printf("    LG=%.2fms LV(trace=%.2f shade=%.2f integ=%.2f) WRC=%.2fms FG=%.2fms GIDen=%.2fms GIUp=%.2fms\n",
+                       static_cast<double>(t8.lightGridMs),
+                       static_cast<double>(t8.lightVolumeTraceMs),
+                       static_cast<double>(t8.lightVolumeShadeMs),
+                       static_cast<double>(t8.lightVolumeIntegrateMs),
+                       static_cast<double>(t8.wrcWarmupMs),
+                       static_cast<double>(t8.finalGatherMs),
+                       static_cast<double>(t8.giDenoiseMs),
+                       static_cast<double>(t8.giUpscaleMs));
+        common->Printf("    IndSpec(hiz=%.2f trace=%.2f up=%.2f) SSDO(trace=%.2f den=%.2f) Frox=%.2fms Direct=%.2fms Compose=%.2fms\n",
+                       static_cast<double>(t8.indSpecHiZMs),
+                       static_cast<double>(t8.indSpecTraceMs),
+                       static_cast<double>(t8.indSpecUpscaleMs),
+                       static_cast<double>(t8.ssdoTraceMs),
+                       static_cast<double>(t8.ssdoDenoiseMs),
+                       static_cast<double>(t8.froxelsMs),
+                       static_cast<double>(t8.directRestirMs),
+                       static_cast<double>(t8.streamlinedComposeMs));
+    }
+
+    if (fs.gpuTimingValid)
+    {
+        common->Printf("  GPU(passes):");
+        for (uint32_t i = 0; i < QR_GPU_PASS_COUNT; ++i)
+        {
+            const char *passName = qrGetGpuPassName(i);
+            common->Printf(" %s=%.2fms", (passName && passName[0]) ? passName : "?", fs.gpuPassMs[i]);
+        }
+        common->Printf("\n");
     }
 
     QrComposePostGpuTimings cp{};
@@ -207,20 +222,21 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                        cp.composeOpticalMs, cp.postFinishMs, cp.postCopyMs);
     }
 
-    QrSurfaceStainStats stainStats{};
-    if (qrGetSurfaceStainStats(g_instance, &stainStats) == QR_SUCCESS)
+    if (fs.cpuTimingValid)
     {
-        uint32_t pending = 0u;
-        uint32_t journal = 0u;
-        QrayStains_GetCounts(pending, journal);
-        common->Printf("  Stains: activeTiles=%u/%u queued=%u journal=%u\n",
-                       stainStats.activeTiles, stainStats.maxTiles, pending, journal);
+        common->Printf("  CPU(sdk):");
+        for (uint32_t i = 0; i < QR_CPU_PASS_COUNT; ++i)
+        {
+            const char *passName = qrGetCpuPassName(i);
+            common->Printf(" %s=%.2fms", (passName && passName[0]) ? passName : "?", fs.cpuPassMs[i]);
+        }
+        common->Printf("\n");
     }
 
     const EditorSceneRuntime &rt = QrayScene_GetRuntime();
     uint64_t ignoreFpvLightId = 0ull;
     QrayLights_GetIgnoreFpvShadowLightId(&ignoreFpvLightId);
-    common->Printf("  Scene: staticSurfs=%zu overlays=%zu bakedStatic=%zu lastDynSurfs=%u rigidHits=%u instanced=%u rigidCache=%u fpvSurfs=%u lastFx=%u staticAreaLights=%zu dynAreaLights=%zu authoredLights=%zu lastLights=%u ignoreFpvLight=%llu worldReady=%d tonemap=%s minLum=%.3f skyType=%d\n",
+    common->Printf("  Scene: staticSurfs=%zu overlays=%zu bakedStatic=%zu lastDynSurfs=%u rigidHits=%u instanced=%u rigidCache=%u fpvSurfs=%u lastFx=%u staticAreaLights=%zu dynAreaLights=%zu authoredLights=%zu lastLights=%u fogVols=%u skyCubemap=%d ignoreFpvLight=%llu worldReady=%d tonemap=%s minLum=%.3f skyType=%d\n",
                    rt.scene.surfaces.size(), rt.scene.overlaySurfaces.size(),
                    QrayScene_GetBakedStaticEntityCount(),
                    QrayDynamics_GetLastUploadedSurfaces(),
@@ -232,6 +248,8 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                    QrayDynamics_GetEmissiveLights().size(),
                    rt.scene.lights.size() + rt.customLights.size(),
                    QrayLights_GetLastUploadedLights(),
+                   QrayLights_GetLastUploadedFogVolumes(),
+                   QrayScene_HasSkyCubemap() ? 1 : 0,
                    static_cast<unsigned long long>(ignoreFpvLightId),
                    QrayScene_HasLoadedWorld() ? 1 : 0,
                    QrayScene_GetTonemapName(), QrayScene_GetMinLuminance(), rt.settings.skyType);
@@ -240,16 +258,16 @@ void Cmd_QrayStats_f(const idCmdArgs &)
                    g_cpuStageTimings.physMs, g_cpuStageTimings.lightsMs,
                    g_cpuStageTimings.fxMs, g_cpuStageTimings.audioMs,
                    g_cpuStageTimings.drawMs);
+    common->Printf("  Profiler: overlay=%d tab=%d record=%d scopes=%u counters=%u\n",
+                   QrayProfiler_IsOverlayEnabled() ? 1 : 0, QrayProfiler_GetTab(),
+                   qrProfilerRecordActive() == QR_TRUE ? 1 : 0,
+                   qrProfilerGetScopeCount(), qrProfilerGetCounterCount());
+    QrayGpuContext_PrintSummary();
 }
 
-void Cmd_QrayClearStains_f(const idCmdArgs &)
+void Cmd_QrayGpuInfo_f(const idCmdArgs &)
 {
-    if (!common)
-    {
-        return;
-    }
-    QrayStains_ClearAll();
-    common->Printf("QuakeRay: surface stains cleared\n");
+    QrayGpuContext_PrintSummary();
 }
 
 void Cmd_QrayProbe_f(const idCmdArgs &)
@@ -295,6 +313,48 @@ void Cmd_QrayProbe_f(const idCmdArgs &)
             common->Printf("  LightGrid: enabled=%u sources=%u occupied=%u/%u fast=%u tail=%u\n",
                            lg.enabled, lg.sources, lg.occupiedCells, lg.cells,
                            lg.fastEntries, lg.tailEntries);
+            if (lg.enabled && lg.cells > 0u && lg.occupiedCells > 0u)
+            {
+                uint64_t listIds[32] = {};
+                uint32_t listCount = 0u;
+                uint32_t probeCell = 0u;
+                bool foundCell = false;
+                const uint32_t scanLimit = std::min<uint32_t>(lg.cells, 4096u);
+                for (uint32_t c = 0u; c < scanLimit && !foundCell; ++c)
+                {
+                    listCount = 0u;
+                    if (qrGetLightGridList(g_instance, c, listIds, 32u, &listCount) == QR_SUCCESS &&
+                        listCount > 0u)
+                    {
+                        probeCell = c;
+                        foundCell = true;
+                    }
+                }
+                if (!foundCell)
+                {
+                    listCount = 0u;
+                    qrGetLightGridList(g_instance, 0u, listIds, 32u, &listCount);
+                    probeCell = 0u;
+                }
+                QrLightGridTailEntry tailEntries[16] = {};
+                float tailBeta = 0.0f;
+                uint32_t tailCount = 0u;
+                qrGetLightGridTail(g_instance, probeCell, tailEntries, &tailBeta, 16u, &tailCount);
+                common->Printf("  LightGridSample: cell=%u fast=%u tail=%u beta=%.4f",
+                               probeCell, listCount, tailCount,
+                               static_cast<double>(tailBeta));
+                if (listCount > 0u)
+                {
+                    common->Printf(" ids=[");
+                    for (uint32_t k = 0u; k < std::min<uint32_t>(listCount, 4u); ++k)
+                    {
+                        common->Printf("%s0x%llx", k ? "," : "",
+                                       static_cast<unsigned long long>(listIds[k]));
+                    }
+                    common->Printf("]");
+                }
+                common->Printf("\n");
+            }
         }
     }
 }
@@ -408,7 +468,7 @@ std::string EnsureTrailingSlash(std::string s)
     return s;
 }
 
-void RebindFrameParamPointers()
+void RebindFrameParamPointers(const EditorRenderSettings &settings)
 {
     g_frameParams.postEffects.pChromaticAberration = &g_frameParams.chromaticAberration;
     g_frameParams.postEffects.pBloom = &g_frameParams.bloomEffect;
@@ -418,66 +478,11 @@ void RebindFrameParamPointers()
     g_frameParams.postEffects.pColorGrading = &g_frameParams.colorGrading;
     g_frameParams.postEffects.pDistortion = &g_frameParams.distortion;
     g_frameParams.postEffects.pMotionBlur = &g_frameParams.motionBlur;
-    // ScreenLiquids owns water/acid/screen drop outputs; keep legacy drop pointers null
-    // so the SDK can inject its managed layers.
-    g_frameParams.postEffects.pWaterDrops = nullptr;
-    g_frameParams.postEffects.pBloodDrops = nullptr;
-    g_frameParams.postEffects.pAcidDrops = nullptr;
-    g_frameParams.postEffects.pScreenDrops = nullptr;
-    g_frameParams.postEffects.pScreenLiquids = nullptr;
+    g_frameParams.postEffects.pWaterDrops = &g_frameParams.waterDrops;
+    g_frameParams.postEffects.pBloodDrops = &g_frameParams.waterDrops;
+    g_frameParams.postEffects.pAcidDrops = &g_frameParams.waterDrops;
     g_frameParams.postEffects.pUnderwater = &g_frameParams.underwater;
-    g_frameParams.postEffects.localExposure = g_editorSettings.localExposure;
-}
-
-void BuildScreenLiquidsParams(QrPostEffectsScreenLiquidsParams &out)
-{
-    std::memset(&out, 0, sizeof(out));
-    out.waterEnabled = QR_FALSE;
-    out.waterIntensity = 0.0f;
-    out.acidEnabled = QR_FALSE;
-    out.acidIntensity = 0.0f;
-    out.bloodEnabled = (r_qrayScreenLiquids.GetBool() && r_qrayScreenLiquidsIntensity.GetFloat() > 0.0f)
-                           ? QR_TRUE
-                           : QR_FALSE;
-    out.bloodIntensity = std::clamp(r_qrayScreenLiquidsIntensity.GetFloat(), 0.0f, 2.0f);
-    out.bloodDuration = std::clamp(r_qrayScreenLiquidsDuration.GetFloat(), 1.0f, 24.0f);
-    out.bloodDensity = std::clamp(r_qrayScreenLiquidsDensity.GetFloat(), 0.25f, 2.0f);
-    // Zero bloodTint selects the SDK's canonical arterial blood tint.
-    out.flags = 0;
-}
-
-void FlushScreenLiquidsEvents(QrInstance inst)
-{
-    std::vector<PendingBloodSplash> splashes;
-    bool reset = false;
-    {
-        std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
-        reset = g_screenLiquidsResetPending;
-        g_screenLiquidsResetPending = false;
-        splashes.swap(g_pendingBloodSplashes);
-    }
-    if (!inst)
-    {
-        return;
-    }
-    if (reset)
-    {
-        qrResetScreenLiquids(inst);
-    }
-    for (const PendingBloodSplash &splash : splashes)
-    {
-        if (splash.count <= 0)
-        {
-            continue;
-        }
-        QrScreenLiquidSplashInfo info{};
-        info.kind = QR_SCREEN_LIQUID_DROP_BLOOD;
-        info.count = static_cast<uint32_t>(std::min(splash.count, static_cast<int>(QR_MAX_SCREEN_LIQUID_DROPS)));
-        info.sizeScale = splash.sizeScale;
-        info.cooldownSec = splash.cooldownSec;
-        info.flags = 0;
-        qrAddScreenLiquidSplash(inst, &info);
-    }
+    g_frameParams.postEffects.localExposure = settings.localExposure;
 }
 
 bool BeginQrayFrame()
@@ -613,27 +618,34 @@ void EndQrayFrameUiOnly()
     const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
     const float viewerPos[3] = { 0.0f, 0.0f, 0.0f };
 
-    BuildEditorFrameParams(g_editorSettings, sunDir, moonDir, 0.0f, 0.0f, viewerPos, nullptr,
-                           g_frameParams);
-    g_frameParams.textures.surfaceStainWetReflections = QR_TRUE;
-    RebindFrameParamPointers();
-
-    const uint32_t evenWidth = static_cast<uint32_t>(std::max(2, glConfig.vidWidth & ~1));
-    const uint32_t height = static_cast<uint32_t>(std::max(1, glConfig.vidHeight));
     if (!QrayScene_IsUploading())
     {
         QrayScene_SyncSettings();
     }
-    ApplyEditorResolutionParams(g_instance, QrayScene_GetRuntime().settings, evenWidth, height,
+    const EditorRenderSettings &uiSettings = QrayScene_GetRuntime().settings;
+
+    BuildEditorFrameParams(uiSettings, sunDir, moonDir, 0.0f, 0.0f, viewerPos, nullptr,
+                           g_frameParams);
+    RebindFrameParamPointers(uiSettings);
+    float customMinLum = 0.0f;
+    if (QrayScene_HasCustomMinLuminance(&customMinLum))
+    {
+        g_frameParams.tonemap.minAdaptedLuminance = customMinLum;
+    }
+
+    const uint32_t evenWidth = static_cast<uint32_t>(std::max(2, glConfig.vidWidth & ~1));
+    const uint32_t height = static_cast<uint32_t>(std::max(1, glConfig.vidHeight));
+    ApplyEditorResolutionParams(g_instance, uiSettings, evenWidth, height,
                                 g_frameParams.resolution);
 
     QrDrawFrameInfo drawInfo{};
     std::memcpy(drawInfo.view, kIdentityView, sizeof(kIdentityView));
     drawInfo.worldUpVector = { { 0.0f, 0.0f, 1.0f } };
     drawInfo.fovYRadians = 1.04719755f;
-    drawInfo.cameraNear = 0.05f;
-    drawInfo.cameraFar = 250.0f;
-    drawInfo.rayLength = 250.0f;
+    // Supply Quake-unit distances because EditorDrawFrame converts once at 40 u/m -> 0.05/250/250 m.
+    drawInfo.cameraNear = 2.0f;
+    drawInfo.cameraFar = 10000.0f;
+    drawInfo.rayLength = 10000.0f;
     drawInfo.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
@@ -654,17 +666,137 @@ void EndQrayFrameUiOnly()
     drawInfo.pLevelFogParams = &g_frameParams.fog;
     drawInfo.postEffectParams = g_frameParams.postEffects;
     drawInfo.renderUiOnly = QR_TRUE;
-    drawInfo.enableCpuProfiling = QR_FALSE;
+    drawInfo.enableCpuProfiling = QrayProfiler_IsFrameCaptured() ? QR_TRUE : QR_FALSE;
 
     TryIssuePendingReadback();
 
-    const QrResult res = qrDrawFrame(g_instance, &drawInfo);
+    const double drawStart = QrayProfiler_BeginDrawFrame();
+    const QrResult res = EditorDrawFrame(g_instance, &drawInfo);
+    QrayProfiler_EndDrawFrame(drawStart);
+    QrayProfiler_RecordFrameStats();
     g_acquireWorker.WaitIdle();
     if (res != QR_SUCCESS)
     {
-        common->Warning("QuakeRay: qrDrawFrame(renderUiOnly) returned %d\n", static_cast<int>(res));
+        common->Warning("QuakeRay: EditorDrawFrame(renderUiOnly) returned %d\n", static_cast<int>(res));
     }
     g_frameStarted = false;
+    g_main3DViewUploadedThisFrame = false;
+    QrayGpuContext_DrainCompletedCaptures();
+    QrayGpuContext_SyncHooksAfterFrame(g_instance);
+}
+
+static_assert(static_cast<uint32_t>(RC_DRAW_VIEW) == QrayBackend_kDrawViewCommandId,
+              "RC_DRAW_VIEW command id mismatch");
+static_assert(static_cast<uint32_t>(RC_COPY_RENDER) == QrayBackend_kCopyRenderCommandId,
+              "RC_COPY_RENDER command id mismatch");
+static_assert(static_cast<uint32_t>(RC_SWAP_BUFFERS) == QrayBackend_kSwapBuffersCommandId,
+              "RC_SWAP_BUFFERS command id mismatch");
+
+const drawSurfsCommand_t *FindLastPrimaryWorldView(const void *rawCmds,
+                                                   const emptyCommand_t *stopBefore)
+{
+    std::vector<uint32_t> ids;
+    std::vector<uint8_t> eligible;
+    std::vector<const drawSurfsCommand_t *> views;
+    for (const emptyCommand_t *c = static_cast<const emptyCommand_t *>(rawCmds);
+         c && c != stopBefore; c = reinterpret_cast<const emptyCommand_t *>(c->next))
+    {
+        ids.push_back(static_cast<uint32_t>(c->commandId));
+        if (c->commandId == RC_DRAW_VIEW)
+        {
+            const drawSurfsCommand_t *drawCmd = reinterpret_cast<const drawSurfsCommand_t *>(c);
+            const viewDef_t *vd = drawCmd->viewDef;
+            const bool ok = vd && vd->viewEntitys != nullptr && !vd->isSubview &&
+                            vd->superView == nullptr && !vd->isMirror && !vd->isXraySubview;
+            eligible.push_back(ok ? 1u : 0u);
+            views.push_back(ok ? drawCmd : nullptr);
+        }
+        else
+        {
+            eligible.push_back(0u);
+            views.push_back(nullptr);
+        }
+    }
+    const int idx = QrayBackend_SelectPrimaryWorldViewIndex(ids.data(), eligible.data(), ids.size());
+    if (idx < 0 || static_cast<size_t>(idx) >= views.size())
+    {
+        return nullptr;
+    }
+    return views[static_cast<size_t>(idx)];
+}
+
+void ApplyHostSkyAndFogFrameOverrides(EditorSceneRuntime &runtime, QrDrawFrameInfo &drawInfo)
+{
+    QrDrawFrameSkyParams &sky = g_frameParams.sky;
+    const EditorRenderSettings &settings = runtime.settings;
+
+    // Native Vulkan cubemap sky (qrCreateCubemap) replaces the downscaled raster skybox pass.
+    // Note: skyCubemapRotationTransform is a rotation for CUBEMAP and is NEVER a cloud block
+    // outside QR_SKY_TYPE_PROCEDURAL.
+    if (settings.skyType == QR_SKY_TYPE_CUBEMAP && QrayScene_HasSkyCubemap())
+    {
+        const float visibleSkyScale = std::max(
+            0.0f, settings.skyScale * settings.skyBrightness * settings.brightness);
+        sky.skyType = QR_SKY_TYPE_CUBEMAP;
+        sky.skyCubemap = QrayScene_GetSkyCubemap();
+        std::memset(&sky.skyCubemapRotationTransform, 0, sizeof(sky.skyCubemapRotationTransform));
+        sky.skyCubemapRotationTransform.matrix[0][0] = 1.0f;
+        sky.skyCubemapRotationTransform.matrix[1][1] = 1.0f;
+        sky.skyCubemapRotationTransform.matrix[2][2] = 1.0f;
+        // PopulateDrawFrame already emitted the RASTERIZED_GEOMETRY calibration multiplier
+        // (lumNorm * kSkyRadianceScale / skyBrightness); multiply by visibleSkyScale to get
+        // identical radiance for unscaled native cubemap faces.
+        sky.skyColorMultiplier *= visibleSkyScale;
+    }
+
+    // Sync procedural sun with a Doom 3 parallel light when no authored/editor sun is active.
+    if (sky.skyType == QR_SKY_TYPE_PROCEDURAL && !QrayScene_HasActiveSun())
+    {
+        float toSun[3] = { 0.0f, 0.0f, 1.0f };
+        float sunRgb[3] = { 1.0f, 1.0f, 1.0f };
+        if (QrayLights_GetUploadedParallelSun(toSun, sunRgb))
+        {
+            const float maxCh = std::max({ sunRgb[0], sunRgb[1], sunRgb[2], 1e-4f });
+            sky.proceduralAtmosphereConfigured = QR_TRUE;
+            sky.proceduralSunEnabled = QR_TRUE;
+            sky.proceduralSunDirection = { { toSun[0], toSun[1], toSun[2] } };
+            sky.proceduralSunTint = { {
+                std::clamp(sunRgb[0] / maxCh, 0.0f, 1.0f),
+                std::clamp(sunRgb[1] / maxCh, 0.0f, 1.0f),
+                std::clamp(sunRgb[2] / maxCh, 0.0f, 1.0f),
+            } };
+            sky.proceduralSunStrength =
+                std::clamp(maxCh * 0.25f, 0.25f, 8.0f);
+        }
+    }
+
+    // Raster-sky bright-point god rays when no directional light source exists.
+    if (sky.skyType == QR_SKY_TYPE_RASTERIZED_GEOMETRY && sky.godRaysEnabled != 0 &&
+        !QrayScene_HasActiveSun() && !QrayLights_HasUploadedParallelSun())
+    {
+        float skyDir[3] = { 0.0f, 0.0f, 1.0f };
+        float skyCol[3] = { 0.0f, 0.0f, 0.0f };
+        if (QrayScene_GetSkyBrightPoint(settings.godRaysSkyThreshold, skyDir, skyCol))
+        {
+            sky.godRaysFromSkyTexture = QR_TRUE;
+            sky.godRaysSkyDirection = { { skyDir[0], skyDir[1], skyDir[2] } };
+            sky.godRaysSkyColor = { { skyCol[0], skyCol[1], skyCol[2] } };
+        }
+    }
+
+    // Level distance fog: linearize color and omit the block entirely when density is zero.
+    if (g_frameParams.fog.density <= 0.0f)
+    {
+        drawInfo.pLevelFogParams = nullptr;
+    }
+    else
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            g_frameParams.fog.color.data[c] =
+                D3SrgbToLinear(std::clamp(g_frameParams.fog.color.data[c], 0.0f, 1.0f));
+        }
+    }
 }
 
 void EndQrayFrameWorld3D()
@@ -703,11 +835,21 @@ void EndQrayFrameWorld3D()
     drawInfo.view[14] = (f[0] * e[0] + f[1] * e[1] + f[2] * e[2]);
     drawInfo.view[15] = 1.0f;
 
+    EditorSceneRuntime &runtime = QrayScene_GetRuntime();
+    const bool hasSceneBounds =
+        !runtime.scene.surfaces.empty() &&
+        runtime.scene.boundsMin[0] <= runtime.scene.boundsMax[0] &&
+        runtime.scene.boundsMin[1] <= runtime.scene.boundsMax[1] &&
+        runtime.scene.boundsMin[2] <= runtime.scene.boundsMax[2];
+    const float rayEnvelopeQu = ComputeD3SceneRayEnvelopeUnits(
+        runtime.scene.boundsMin, runtime.scene.boundsMax, hasSceneBounds,
+        g_main3DView.origin, kEditorUnitsPerMeter);
+
     drawInfo.worldUpVector = { { 0.0f, 0.0f, 1.0f } };
     drawInfo.fovYRadians = g_main3DView.fovYDeg * (3.14159265358979323846f / 180.0f);
     drawInfo.cameraNear = g_main3DView.cramZNear ? 1.0f : 2.5f;
-    drawInfo.cameraFar = 32768.0f;
-    drawInfo.rayLength = 32768.0f;
+    drawInfo.cameraFar = rayEnvelopeQu;
+    drawInfo.rayLength = rayEnvelopeQu;
     drawInfo.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
                                 QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
@@ -715,24 +857,31 @@ void EndQrayFrameWorld3D()
     drawInfo.disableRasterization = QR_FALSE;
     drawInfo.currentTime = static_cast<double>(g_main3DView.floatTime);
     drawInfo.renderUiOnly = QR_FALSE;
-    drawInfo.enableCpuProfiling = QR_FALSE;
+    drawInfo.enableCpuProfiling = QrayProfiler_IsFrameCaptured() ? QR_TRUE : QR_FALSE;
 
-    EditorSceneRuntime &runtime = QrayScene_GetRuntime();
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
-    g_frameParams.textures.surfaceStainWetReflections = QR_TRUE;
-    BuildScreenLiquidsParams(g_screenLiquidsParams);
-    g_frameParams.postEffects.pWaterDrops = nullptr;
-    g_frameParams.postEffects.pBloodDrops = nullptr;
-    g_frameParams.postEffects.pAcidDrops = nullptr;
-    g_frameParams.postEffects.pScreenDrops = nullptr;
-    g_frameParams.postEffects.pScreenLiquids = &g_screenLiquidsParams;
-    drawInfo.postEffectParams = g_frameParams.postEffects;
-    FlushScreenLiquidsEvents(g_instance);
+    ApplyHostSkyAndFogFrameOverrides(runtime, drawInfo);
+    g_frameParams.reflectRefract.glassParticles =
+        QrayEffects_GetGlassParticlesEnabled() ? 1u : 0u;
     float customMinLum = 0.0f;
     if (QrayScene_HasCustomMinLuminance(&customMinLum))
     {
         g_frameParams.tonemap.minAdaptedLuminance = customMinLum;
+    }
+    const int32_t secondBounceOverride = QrayConsole_GetSecondBounceOverride();
+    if (secondBounceOverride >= 0)
+    {
+        g_frameParams.illumination.enableSecondBounceForIndirect =
+            (secondBounceOverride != 0) ? QR_TRUE : QR_FALSE;
+    }
+
+    QrDrawFrameDebugParams debugParams{};
+    const uint32_t debugDrawFlags = QrayConsole_GetDebugDrawFlags();
+    if (debugDrawFlags != 0u)
+    {
+        debugParams.drawFlags = debugDrawFlags;
+        drawInfo.pDebugParams = &debugParams;
     }
 
     uint64_t ignoreFpvShadowLightId = 0ull;
@@ -743,7 +892,10 @@ void EndQrayFrameWorld3D()
 
     TryIssuePendingReadback();
 
+    const double drawStart = QrayProfiler_BeginDrawFrame();
     const QrResult res = EditorDrawFrame(g_instance, &drawInfo);
+    QrayProfiler_EndDrawFrame(drawStart);
+    QrayProfiler_RecordFrameStats();
     g_acquireWorker.WaitIdle();
     g_frameParams.illumination.lightUniqueIdIgnoreFirstPersonViewerShadows = nullptr;
     if (res != QR_SUCCESS)
@@ -751,7 +903,10 @@ void EndQrayFrameWorld3D()
         common->Warning("QuakeRay: EditorDrawFrame(3D) returned %d\n", static_cast<int>(res));
     }
     g_frameStarted = false;
+    g_main3DViewUploadedThisFrame = false;
     g_main3DView.active = false;
+    QrayGpuContext_DrainCompletedCaptures();
+    QrayGpuContext_SyncHooksAfterFrame(g_instance);
 }
 
 bool WaitAndCopyReadbackRgba8(int dstW, int dstH, std::vector<uint8_t> &outRgba)
@@ -881,6 +1036,55 @@ void ConfigureDynamicBlasControls(QrInstance inst)
     common->Printf("QuakeRay: dynamic BLAS refit/sorted-reuse enabled (headroom=25%%), async frame acquire ready\n");
 }
 
+bool BatchHasCopyRender(const emptyCommand_t *cmds)
+{
+    for (const emptyCommand_t *scout = cmds; scout;
+         scout = reinterpret_cast<const emptyCommand_t *>(scout->next))
+    {
+        if (scout->commandId == RC_COPY_RENDER)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void HandleCopyRenderCommand(const void *rawCmd)
+{
+    const copyRenderCommand_t *copyCmd = static_cast<const copyRenderCommand_t *>(rawCmd);
+    if (!copyCmd->image || copyCmd->imageWidth <= 0 || copyCmd->imageHeight <= 0)
+    {
+        return;
+    }
+    QrayGpuContext_QueueCopyRender(copyCmd->image->imgName.c_str(),
+                                   copyCmd->imageWidth, copyCmd->imageHeight);
+    if (!g_frameStarted && BeginQrayFrame())
+    {
+        EndQrayFrameUiOnly();
+    }
+}
+
+bool CreateQrayInstanceWithGpuContext(const QrInstanceCreateInfo &info, QrInstance &outInstance)
+{
+    common->Printf("QuakeRay: creating instance with GPU requirements (ABI %s, SDK %s)\n",
+                   QR_API_VERSION, QR_SDK_VERSION);
+    common->Printf("QuakeRay: shaders=%s\n",
+                   info.pShaderFolderPath ? info.pShaderFolderPath : "");
+    const QrResult createRes = QrayGpuContext_CreateInstanceAndInit(info, &outInstance);
+    if (createRes != QR_SUCCESS || !outInstance)
+    {
+        if (createRes != QR_SUCCESS)
+        {
+            common->Warning("QuakeRay: GPU context creation failed (%d: %s)\n",
+                            static_cast<int>(createRes), qrGetResultDescription(createRes));
+        }
+        outInstance = nullptr;
+        return false;
+    }
+    QrayGpuContext_PopulateGlConfig();
+    return true;
+}
+
 } // namespace
 
 void QrayBackend_LatchFromCvar(void)
@@ -902,11 +1106,6 @@ bool QrayBackend_Init(void)
     }
 
     RegisterD3EditorFormatAdapter();
-    {
-        std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
-        g_pendingBloodSplashes.clear();
-        g_screenLiquidsResetPending = false;
-    }
     g_frameStarted = false;
     g_presentFallbackLogged = false;
 
@@ -939,7 +1138,7 @@ bool QrayBackend_Init(void)
     xlibSurface.window = xWindow;
 
     QrInstanceCreateInfo info{};
-    info.pAppName = "dhewm3-QuakeRay";
+    info.pAppName = "d3qray";
     info.pAppGUID = "{5D4E65C3-7A7B-4D4B-94B0-7E311579F4D3}";
     info.pXlibSurfaceCreateInfo = &xlibSurface;
     info.pConfigPath = configPath.c_str();
@@ -955,7 +1154,7 @@ bool QrayBackend_Init(void)
     info.rasterizedMaxVertexCount = 1u << 18;
     info.rasterizedMaxIndexCount = 1u << 19;
     info.rasterizedVertexColorGamma = QR_TRUE;
-    info.rasterizedSkyCubemapSize = 256;
+    info.rasterizedSkyCubemapSize = 512;
     info.maxTextureCount = 4096;
     info.textureSamplerForceMinificationFilterLinear = QR_TRUE;
     info.textureSamplerForceNormalMapFilterLinear = QR_TRUE;
@@ -970,33 +1169,61 @@ bool QrayBackend_Init(void)
                                        : nullptr;
     info.pbrTextureSwizzling = QR_TEXTURE_SWIZZLING_ROUGHNESS_METALLIC_EMISSIVE;
     info.effectWipeIsUsed = QR_FALSE;
-    info.godRaysQuality = 1;
+    // Note: RHI consumes per-frame QrDrawFrameSkyParams::godRaysQuality; this create-time value
+    // is not used for step scaling, kept at the documented default (2).
+    info.godRaysQuality = 2;
 
-    common->Printf("QuakeRay: creating instance (ABI %s, SDK %s)\n", QR_API_VERSION, QR_SDK_VERSION);
-    common->Printf("QuakeRay: shaders=%s\n", shaderDir.c_str());
-
-    const QrResult createRes = qrCreateInstance(&info, &g_instance);
-    if (createRes != QR_SUCCESS || !g_instance)
+    if (!CreateQrayInstanceWithGpuContext(info, g_instance))
     {
-        common->Warning("QuakeRay: qrCreateInstance failed (%d)\n", static_cast<int>(createRes));
-        g_instance = nullptr;
+        g_acquireWorker.Stop();
         return false;
     }
 
-    QrSpatialConvention conv{};
-    conv.size = sizeof(QrSpatialConvention);
-    conv.version = QR_SPATIAL_CONVENTION_VERSION;
-    conv.sceneXAxis = QR_AXIS_POSITIVE_X;
-    conv.sceneYAxis = QR_AXIS_POSITIVE_Y;
-    conv.sceneZAxis = QR_AXIS_POSITIVE_Z;
-    conv.hostIsRightHanded = QR_TRUE;
+    const QrSpatialConvention conv = MakeD3SpatialConvention();
     const QrResult spatialRes = qrSetSpatialConvention(g_instance, &conv);
     if (spatialRes != QR_SUCCESS)
     {
         common->Warning("QuakeRay: qrSetSpatialConvention failed (%d)\n", static_cast<int>(spatialRes));
+        qrDestroyInstance(g_instance);
+        g_instance = nullptr;
+        return false;
+    }
+    QrSpatialConvention readback = MakeD3SpatialConventionReadbackBuffer();
+    const QrResult readbackRes = qrGetSpatialConvention(g_instance, &readback);
+    if (readbackRes != QR_SUCCESS || !ValidateD3SpatialConventionReadback(conv, readback))
+    {
+        common->Warning("QuakeRay: qrGetSpatialConvention verification failed (%d)\n",
+                        static_cast<int>(readbackRes));
+        qrDestroyInstance(g_instance);
+        g_instance = nullptr;
+        return false;
+    }
+
+    QrFloat3D windDir{};
+    SanitizeD3SmokeWindDirection(g_smokeWindDir.data(), windDir);
+    const QrResult windRes = qrSetSmokeWindDirection(g_instance, &windDir);
+    if (windRes != QR_SUCCESS)
+    {
+        common->Warning("QuakeRay: qrSetSmokeWindDirection failed (%d)\n",
+                        static_cast<int>(windRes));
+    }
+    else
+    {
+        QrFloat3D windReadback{};
+        const QrResult windGetRes = qrGetSmokeWindDirection(g_instance, &windReadback);
+        const float windLenSq =
+            windReadback.data[0] * windReadback.data[0] +
+            windReadback.data[1] * windReadback.data[1] +
+            windReadback.data[2] * windReadback.data[2];
+        if (windGetRes != QR_SUCCESS || !std::isfinite(windLenSq) || windLenSq <= 1e-6f)
+        {
+            common->Warning("QuakeRay: qrGetSmokeWindDirection verification failed (%d)\n",
+                            static_cast<int>(windGetRes));
+        }
     }
 
     ConfigureDynamicBlasControls(g_instance);
+    QrayProfiler_Init();
     g_acquireWorker.Start();
 
     const bool hasFsr4Up =
@@ -1031,11 +1258,11 @@ bool QrayBackend_Init(void)
     if (!g_cmdRegistered && cmdSystem)
     {
         cmdSystem->AddCommand("qray_stats", Cmd_QrayStats_f, CMD_FL_RENDERER,
-                              "print QuakeRay path-tracer and LightGrid stats");
+                              "toggle QuakeRay profiler overlay (0|1) and print stats");
+        cmdSystem->AddCommand("qray_gpu_info", Cmd_QrayGpuInfo_f, CMD_FL_RENDERER,
+                              "print QuakeRay shared GPU context, Vulkan device, queues and hook stats");
         cmdSystem->AddCommand("qray_probe", Cmd_QrayProbe_f, CMD_FL_RENDERER,
                               "raycast view center against static QuakeRay scene geometry");
-        cmdSystem->AddCommand("qray_clearStains", Cmd_QrayClearStains_f, CMD_FL_RENDERER,
-                              "clear persistent QuakeRay surface stains");
         g_cmdRegistered = true;
     }
 
@@ -1049,17 +1276,16 @@ void QrayBackend_Shutdown(void)
 {
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
-    {
-        std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
-        g_pendingBloodSplashes.clear();
-        g_screenLiquidsResetPending = false;
-    }
+    g_prevFrameTime = -1.0f;
+    g_prevViewId = -1;
     QrayPhysics_Shutdown();
     if (!g_instance)
     {
         g_acquireWorker.Stop();
+        QrayGpuContext_Shutdown(nullptr);
         QrayScene_DestroyGpuResources();
         QrayUi_DestroyGpuResources();
+        QrayProfiler_Shutdown();
         return;
     }
 
@@ -1069,7 +1295,9 @@ void QrayBackend_Shutdown(void)
     }
 
     g_acquireWorker.Stop();
-    QrayStains_OnBackendReset();
+    // Release host NVRHI resources, remove GPU frame hooks and invalidate the borrowed context
+    // before destroying SDK resources and the QrInstance.
+    QrayGpuContext_Shutdown(g_instance);
     QrayScene_DestroyGpuResources();
     QrayUi_DestroyGpuResources();
 
@@ -1087,6 +1315,8 @@ void QrayBackend_Shutdown(void)
     qrDestroyInstance(g_instance);
     g_instance = nullptr;
     g_frameStarted = false;
+    g_main3DViewUploadedThisFrame = false;
+    QrayProfiler_Shutdown();
 
     // Release host readback buffer only after qrDestroyInstance (Pitfall 27).
     g_readbackPendingRequest = false;
@@ -1117,28 +1347,47 @@ void QrayBackend_ClearViewPose(void)
 {
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
+    g_main3DViewUploadedThisFrame = false;
+    g_prevFrameTime = -1.0f;
+    g_prevViewId = -1;
 }
 
-void QrayBackend_ScreenLiquidBloodSplash(int count, float sizeScale, float cooldownSec)
+void QrayBackend_SetSmokeWindDirection(const float dir[3])
 {
-    if (count <= 0 || !std::isfinite(sizeScale) || !std::isfinite(cooldownSec))
+    if (dir && std::isfinite(dir[0]) && std::isfinite(dir[1]) && std::isfinite(dir[2]) &&
+        (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) > 1e-8f)
+    {
+        g_smokeWindDir[0] = dir[0];
+        g_smokeWindDir[1] = dir[1];
+        g_smokeWindDir[2] = dir[2];
+    }
+    else
+    {
+        g_smokeWindDir = kD3DefaultSmokeWindDir;
+    }
+
+    if (g_instance)
+    {
+        QrFloat3D sanitized{};
+        SanitizeD3SmokeWindDirection(g_smokeWindDir.data(), sanitized);
+        const QrResult res = qrSetSmokeWindDirection(g_instance, &sanitized);
+        if (res != QR_SUCCESS && common)
+        {
+            common->Warning("QuakeRay: qrSetSmokeWindDirection failed (%d)\n",
+                            static_cast<int>(res));
+        }
+    }
+}
+
+void QrayBackend_GetSmokeWindDirection(float outDir[3])
+{
+    if (!outDir)
     {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
-    if (g_pendingBloodSplashes.size() >= 16u)
-    {
-        return;
-    }
-    g_pendingBloodSplashes.push_back({ count, std::clamp(sizeScale, 0.5f, 1.5f),
-                                       std::clamp(cooldownSec, 0.0f, 5.0f) });
-}
-
-void QrayBackend_ResetScreenLiquids(void)
-{
-    std::lock_guard<std::mutex> lock(g_screenLiquidsMutex);
-    g_pendingBloodSplashes.clear();
-    g_screenLiquidsResetPending = true;
+    outDir[0] = g_smokeWindDir[0];
+    outDir[1] = g_smokeWindDir[1];
+    outDir[2] = g_smokeWindDir[2];
 }
 
 void QrayBackend_CreateOrUpdateImage(idImage *img, const unsigned char *rgba, int width, int height,
@@ -1241,13 +1490,59 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
         QrayScene_EnsureGpuUploaded();
     }
 
-    for (; cmds; cmds = reinterpret_cast<const emptyCommand_t *>(cmds->next))
+    QrayGpuContext_PrepareForCommandBatch(g_instance, g_frameStarted, BatchHasCopyRender(cmds));
+
+    auto isEligibleMain3DView = [](const viewDef_t *vd) -> bool {
+        return vd && vd->viewEntitys != nullptr && !vd->isSubview && vd->superView == nullptr &&
+               !vd->isMirror && !vd->isXraySubview && QrayScene_IsWorldReady(vd->renderWorld);
+    };
+
+    // Pre-scan the command list so d3xp portalSky/CamShot pre-passes never trigger a second 3D upload.
+    std::vector<D3ViewCandidate> viewCandidates;
+    {
+        int scanOrd = 0;
+        for (const emptyCommand_t *scan = cmds; scan;
+             scan = reinterpret_cast<const emptyCommand_t *>(scan->next), ++scanOrd)
+        {
+            if (scan->commandId == RC_COPY_RENDER)
+            {
+                if (!viewCandidates.empty())
+                {
+                    viewCandidates.back().followedByCopyRender = true;
+                }
+                continue;
+            }
+            if (scan->commandId == RC_SWAP_BUFFERS)
+            {
+                break;
+            }
+            if (scan->commandId != RC_DRAW_VIEW)
+            {
+                continue;
+            }
+            const drawSurfsCommand_t *drawCmd = reinterpret_cast<const drawSurfsCommand_t *>(scan);
+            const viewDef_t *vd = drawCmd->viewDef;
+            if (!isEligibleMain3DView(vd))
+            {
+                continue;
+            }
+            const int64_t vpW = std::max<int64_t>(1, vd->viewport.x2 + 1 - vd->viewport.x1);
+            const int64_t vpH = std::max<int64_t>(1, vd->viewport.y2 + 1 - vd->viewport.y1);
+            viewCandidates.push_back(D3ViewCandidate{ scanOrd, vpW * vpH, false });
+        }
+    }
+    const int primary3DOrd = SelectD3Primary3DViewIndex(viewCandidates);
+
+    int cmdOrd = 0;
+    for (; cmds; cmds = reinterpret_cast<const emptyCommand_t *>(cmds->next), ++cmdOrd)
     {
         switch (cmds->commandId)
         {
         case RC_NOP:
         case RC_SET_BUFFER:
+            break;
         case RC_COPY_RENDER:
+            HandleCopyRenderCommand(cmds);
             break;
 
         case RC_DRAW_VIEW:
@@ -1265,11 +1560,30 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     QrayUi_SubmitViewDef(vd);
                 }
             }
-            else if (!vd->isSubview && vd->superView == nullptr && !vd->isMirror &&
-                     !vd->isXraySubview && QrayScene_IsWorldReady(vd->renderWorld))
+            else if (isEligibleMain3DView(vd) && cmdOrd == primary3DOrd &&
+                     !g_main3DViewUploadedThisFrame)
             {
+                // On d3xp portalSky maps, the command list contains an auxiliary portalView,
+                // RC_COPY_RENDER, and then the primary player view before RC_SWAP_BUFFERS.
+                // Only the last primary 3D view owns per-frame scene/light/clock uploads so
+                // nothing uploads twice or resets dynamic IDs/light clocks.
+                const emptyCommand_t *segmentEnd = nullptr;
+                for (const emptyCommand_t *peek = cmds; peek;
+                     peek = reinterpret_cast<const emptyCommand_t *>(peek->next))
+                {
+                    if (peek->commandId == RC_SWAP_BUFFERS)
+                    {
+                        segmentEnd = peek;
+                        break;
+                    }
+                }
+                if (drawCmd != FindLastPrimaryWorldView(cmds, segmentEnd))
+                {
+                    break;
+                }
                 if (BeginQrayFrame())
                 {
+                    g_main3DViewUploadedThisFrame = true;
                     const renderView_t &rv = vd->renderView;
                     g_main3DView.origin[0] = rv.vieworg.x;
                     g_main3DView.origin[1] = rv.vieworg.y;
@@ -1308,35 +1622,40 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
 
                     EditorSceneRuntime &runtime = QrayScene_GetRuntime();
                     EditorAssetSource &assets = QrayScene_GetAssets();
-                    static float s_prevFrameTime = -1.0f;
-                    const float rawDt = (s_prevFrameTime >= 0.0f && vd->floatTime >= s_prevFrameTime)
-                                            ? (vd->floatTime - s_prevFrameTime)
-                                            : (1.0f / 60.0f);
-                    const bool physPaused = runtime.settings.pauseWorld ||
-                                            (s_prevFrameTime >= 0.0f && rawDt <= 1e-6f);
-                    const float frameDt = std::clamp(rawDt, 0.001f, 0.05f);
-                    const float physDt = physPaused ? 0.0f : frameDt;
-                    s_prevFrameTime = vd->floatTime;
+                    const bool hasSceneBounds =
+                        !runtime.scene.surfaces.empty() &&
+                        runtime.scene.boundsMin[0] <= runtime.scene.boundsMax[0] &&
+                        runtime.scene.boundsMin[1] <= runtime.scene.boundsMax[1] &&
+                        runtime.scene.boundsMin[2] <= runtime.scene.boundsMax[2];
+                    const float rayEnvelopeQu = ComputeD3SceneRayEnvelopeUnits(
+                        runtime.scene.boundsMin, runtime.scene.boundsMax, hasSceneBounds,
+                        g_main3DView.origin, kEditorUnitsPerMeter);
+                    const int currentViewId = vd->renderView.viewID;
+                    const bool viewIdChanged = (currentViewId != g_prevViewId);
+                    const float frameDt =
+                        (!viewIdChanged && g_prevFrameTime >= 0.0f && vd->floatTime >= g_prevFrameTime)
+                            ? std::clamp(vd->floatTime - g_prevFrameTime, 0.001f, 0.05f)
+                            : (1.0f / 60.0f);
+                    g_prevFrameTime = vd->floatTime;
+                    g_prevViewId = currentViewId;
 
                     const auto t0 = std::chrono::steady_clock::now();
+                    const bool nativeCubemapActive =
+                        runtime.settings.skyType == QR_SKY_TYPE_CUBEMAP &&
+                        QrayScene_HasSkyCubemap();
                     runtime.AdvanceCelestialClock(frameDt);
-                    runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, 32768.0f);
-                    runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
+                    if (!nativeCubemapActive)
+                    {
+                        runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, rayEnvelopeQu);
+                    }
                     runtime.UploadSun(g_instance);
                     runtime.UploadLights(g_instance, vd->floatTime, true);
-                    runtime.StepAndUploadLevelEffects(g_instance, g_main3DView.origin, frameDt);
-                    runtime.UploadParticleSystems(g_instance, assets, false);
-                    const auto tBeforePhys = std::chrono::steady_clock::now();
-
-                    // Step Jolt before gameplay FX and dynamic geometry upload so chunk
-                    // impact blood bursts/stains and ragdoll skinning are visible this frame.
-                    QrayPhysics_StepAndUpload(physDt, physPaused);
-                    const auto tAfterPhys = std::chrono::steady_clock::now();
-                    QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
-                                                 vd->floatTime);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
+
+                    QrayPhysics_StepAndUpload(frameDt);
+                    const auto t2 = std::chrono::steady_clock::now();
 
                     QrayDynamics_UploadView(vd);
                     const std::vector<EditorEmissiveLight> &dynEmissiveLights =
@@ -1349,20 +1668,46 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     QrayLights_UploadView(vd);
                     const auto t4 = std::chrono::steady_clock::now();
 
-                    QrayEffects_UploadView(vd);
-                    QrayStains_Flush(g_instance, frameDt);
+                    // Strict Section 2 FX upload order (particles-fx-and-decals.md):
+                    // 1. Surface decals FIRST (PBR decals, world overlays, clipped raster decals)
+                    QrayDecals_UploadView(vd);
+                    runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
+                    QrayEffects_BeginViewAndUploadDecals(vd);
+                    // 2. World translucent FX / beams / additive shells
+                    QrayEffects_UploadWorldFxPass(vd);
+                    // 3. Lit raster particles
+                    QrayEffects_UploadParticlesPass(vd);
+                    // 4. Volumetric / legacy smoke quads + authored runtime smoke
+                    QrayEffects_UploadSmokePass(vd);
+                    runtime.levelEffectsRuntime.SubmitSmoke(g_instance);
+                    // 5. Single merged GPU particles / vector fields / medium volumes / bursts
+                    QrayGameplayFx_UploadAndStep(g_instance, runtime, assets, vd, frameDt,
+                                                 vd->floatTime);
+                    // 6. Distortions (heat haze / shockwaves)
+                    QrayEffects_UploadDistortionsPass();
                     const auto t5 = std::chrono::steady_clock::now();
 
                     QrayAudio_UpdateRoomProbeMainThread(g_main3DView.origin, vd->floatTime);
                     const auto t6 = std::chrono::steady_clock::now();
 
-                    g_cpuStageTimings.sceneMs =
-                        ElapsedMs(t0, tBeforePhys) + ElapsedMs(tAfterPhys, t1);
-                    g_cpuStageTimings.physMs = ElapsedMs(tBeforePhys, tAfterPhys);
-                    g_cpuStageTimings.dynMs = ElapsedMs(t1, t3);
+                    g_cpuStageTimings.sceneMs = ElapsedMs(t0, t1);
+                    g_cpuStageTimings.physMs = ElapsedMs(t1, t2);
+                    g_cpuStageTimings.dynMs = ElapsedMs(t2, t3);
                     g_cpuStageTimings.lightsMs = ElapsedMs(t3, t4);
                     g_cpuStageTimings.fxMs = ElapsedMs(t4, t5);
                     g_cpuStageTimings.audioMs = ElapsedMs(t5, t6);
+                    QrayProfiler_SampleHostStage(QrayHostProfileStage::Scene,
+                                                 g_cpuStageTimings.sceneMs);
+                    QrayProfiler_SampleHostStage(QrayHostProfileStage::Dynamics,
+                                                 g_cpuStageTimings.dynMs);
+                    QrayProfiler_SampleHostStage(QrayHostProfileStage::Physics,
+                                                 g_cpuStageTimings.physMs);
+                    QrayProfiler_SampleHostStage(QrayHostProfileStage::Lights,
+                                                 g_cpuStageTimings.lightsMs);
+                    QrayProfiler_SampleHostStage(QrayHostProfileStage::Effects,
+                                                 g_cpuStageTimings.fxMs);
+                    QrayProfiler_SampleHostStage(QrayHostProfileStage::Audio,
+                                                 g_cpuStageTimings.audioMs);
                 }
             }
             break;

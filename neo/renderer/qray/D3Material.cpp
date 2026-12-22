@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
 #include <string_view>
 #include <unordered_set>
@@ -369,6 +370,76 @@ D3MaterialStage::BlendMode ClassifyBlendPair(const std::string &srcLower, const 
     return D3MaterialStage::BlendMode::Custom;
 }
 
+bool IsSolidOrFxMaterialForLiquidHeuristic(const D3MaterialDef &def, const std::string &lowerName)
+{
+    if (def.isDecal || def.noDraw || def.isMirror || def.forceOpaque || def.isSky ||
+        def.isGlass || def.isFogLight || def.isBlendLight || def.isAmbientLight)
+    {
+        return true;
+    }
+    if (lowerName.rfind("textures/decals/", 0) == 0 || lowerName.rfind("decals/", 0) == 0 ||
+        lowerName.rfind("textures/particles/", 0) == 0 || lowerName.rfind("models/", 0) == 0 ||
+        lowerName.rfind("gui/", 0) == 0 || lowerName.rfind("guis/", 0) == 0 ||
+        lowerName.rfind("fogs/", 0) == 0 ||
+        (lowerName.rfind("textures/sfx/", 0) == 0 && lowerName != "textures/sfx/water"))
+    {
+        return true;
+    }
+    static constexpr const char *kSolidKeywords[] = {
+        "rock", "wall", "sign", "trim", "stain", "splat", "spark", "smoke", "particle",
+        "flare", "light", "lamp", "bulb", "pipe", "barrel", "crate", "door", "panel",
+        "metal", "brick", "concrete", "stone", "flesh", "gore", "blood", "burn",
+        "scorch", "explosion", "dust", "steam", "mist", "fog", "cloud", "muzzle",
+        "beam", "trail", "sprite", "blend", "boney", "sharpy", "cracked", "fungus",
+        "moss", "plant", "ivy"
+    };
+    for (const char *kw : kSolidKeywords)
+    {
+        if (ContainsAsciiInsensitive(lowerName, kw))
+        {
+            return true;
+        }
+    }
+    // Solid opaque PBR walls with slime textures (e.g. textures/hell/slime_d05b) are not liquid.
+    if (lowerName.rfind("textures/hell/slime_d", 0) == 0)
+    {
+        return true;
+    }
+    const bool hasExplicitLiquidPath =
+        lowerName.rfind("textures/liquid", 0) == 0 ||
+        lowerName.rfind("textures/pat/slime", 0) == 0 ||
+        lowerName.rfind("textures/pat/patlava", 0) == 0 ||
+        lowerName.rfind("textures/phook/dm3_slime", 0) == 0 ||
+        lowerName.rfind("textures/hell/lava", 0) == 0 ||
+        lowerName.rfind("textures/hell/slime", 0) == 0 ||
+        lowerName.rfind("textures/hell/dirtywater", 0) == 0 ||
+        lowerName.rfind("textures/helld3xp/lava", 0) == 0 ||
+        lowerName.rfind("textures/david/lava", 0) == 0 ||
+        ContainsAsciiInsensitive(lowerName, "/magma") ||
+        lowerName == "textures/sfx/water";
+    if (!hasExplicitLiquidPath)
+    {
+        bool hasLiquidBlend = def.isWater || def.translucent;
+        if (!hasLiquidBlend)
+        {
+            for (const D3MaterialStage &s : def.stages)
+            {
+                if (s.blend == D3MaterialStage::BlendMode::Filter ||
+                    s.blend == D3MaterialStage::BlendMode::Blend)
+                {
+                    hasLiquidBlend = true;
+                    break;
+                }
+            }
+        }
+        if (!hasLiquidBlend)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ApplySurfaceKeywordClassification(D3MaterialDef &def)
 {
     const std::string lowerName = ToLowerAscii(def.name);
@@ -380,30 +451,35 @@ void ApplySurfaceKeywordClassification(D3MaterialDef &def)
     {
         def.isDecal = true;
     }
-    if (lowerName.rfind("textures/skies/", 0) == 0 || !def.skyCubeMap.empty())
+    if (lowerName.rfind("textures/skies/", 0) == 0 || lowerName == "textures/smf/portal_sky" ||
+        lowerName == "textures/editor/portal_sky" || !def.skyCubeMap.empty() || def.isSky)
     {
         def.isSky = true;
     }
-    if (lowerName.rfind("fogs/", 0) == 0)
+    if (lowerName.rfind("fogs/", 0) == 0 && !def.isBlendLight)
     {
         def.isFogLight = true;
     }
-    const bool isLiquidDir = (lowerName.rfind("textures/liquid/", 0) == 0 ||
-                              lowerName.rfind("liquid/", 0) == 0);
-    if (!def.isSky && (def.isWater ||
-                       ContainsAsciiInsensitive(lowerName, "/water") ||
-                       isLiquidDir ||
-                       ContainsAsciiInsensitive(lowerName, "dm3_slime") ||
-                       (ContainsAsciiInsensitive(lowerName, "slime") &&
-                        (def.nonSolid || def.translucent))))
+    if (!IsSolidOrFxMaterialForLiquidHeuristic(def, lowerName))
     {
-        def.isWater = true;
-    }
-    if (!def.isSky && (def.isLava ||
-                       (ContainsAsciiInsensitive(lowerName, "lava") &&
-                        (isLiquidDir || def.nonSolid || def.translucent))))
-    {
-        def.isLava = true;
+        if (ContainsAsciiInsensitive(lowerName, "lava") ||
+            ContainsAsciiInsensitive(lowerName, "magma"))
+        {
+            def.isLava = true;
+            def.isWater = true;
+        }
+        else if (ContainsAsciiInsensitive(lowerName, "slime") ||
+                 ContainsAsciiInsensitive(lowerName, "acid") ||
+                 ContainsAsciiInsensitive(lowerName, "toxic"))
+        {
+            def.isSlime = true;
+            def.isWater = true;
+        }
+        else if (ContainsAsciiInsensitive(lowerName, "/water") ||
+                 ContainsAsciiInsensitive(lowerName, "liquid"))
+        {
+            def.isWater = true;
+        }
     }
     const bool isGlassExcluded =
         def.isSky || def.isDecal || def.isWater || def.isMirror || def.forceOpaque ||
@@ -570,6 +646,7 @@ void ParseStageBlock(TokenCursor &cur, D3MaterialDef &def)
                     def.isSky = true;
                 }
             }
+            cur.SkipLine(tok.line);
         }
         else if (key == "alphatest")
         {
@@ -629,6 +706,10 @@ void ParseStageBlock(TokenCursor &cur, D3MaterialDef &def)
         }
     }
 
+    if (stage.usesCurrentRender)
+    {
+        def.hasCurrentRenderStage = true;
+    }
     if (skipCondition || stage.usesCurrentRender)
     {
         return;
@@ -776,6 +857,10 @@ void ParseMaterialBody(TokenCursor &cur, D3MaterialDef &def)
         {
             def.translucent = true;
         }
+        else if (key == "nonsolid")
+        {
+            def.nonSolid = true;
+        }
         else if (key == "nodraw" || key == "nondraw")
         {
             def.noDraw = true;
@@ -802,17 +887,21 @@ void ParseMaterialBody(TokenCursor &cur, D3MaterialDef &def)
         {
             def.isSky = true;
         }
+        else if (key == "sort")
+        {
+            if (!cur.AtEnd() && cur.Peek().line == tok.line)
+            {
+                const std::string sortArg = ToLowerAscii(cur.Consume().text);
+                if (sortArg == "portalsky")
+                {
+                    def.isSky = true;
+                }
+            }
+            cur.SkipLine(tok.line);
+        }
         else if (key == "water")
         {
             def.isWater = true;
-        }
-        else if (key == "lava")
-        {
-            def.isLava = true;
-        }
-        else if (key == "nonsolid")
-        {
-            def.nonSolid = true;
         }
         else if (key == "glass")
         {
@@ -973,6 +1062,189 @@ void ApplyNormalizedLumaCutoutAlpha(std::vector<uint8_t> &rgba)
     }
 }
 
+bool EndsWithAsciiInsensitive(std::string_view value, std::string_view suffix)
+{
+    if (value.size() < suffix.size())
+    {
+        return false;
+    }
+    const size_t offset = value.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(value[offset + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string TrimAsciiWhitespace(std::string s)
+{
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start])))
+    {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1])))
+    {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool IsD3DefaultPbrSkipMaterial(const D3MaterialDef &matDef)
+{
+    return matDef.IsOverlayOnly() || matDef.IsHelperNoDraw() || matDef.isSky ||
+           matDef.isWater || matDef.isFogLight || matDef.isBlendLight ||
+           matDef.isAmbientLight;
+}
+
+std::string DeriveD3DiffuseStem(const D3MaterialDef &matDef, bool stripDiffuseSuffix)
+{
+    std::string source = matDef.diffuseMap;
+    if (source.empty())
+    {
+        source = matDef.PreferredAlbedoExpr();
+    }
+    if (source.empty())
+    {
+        source = matDef.name;
+    }
+    std::string stem = TrimAsciiWhitespace(std::move(source));
+    for (char &ch : stem)
+    {
+        if (ch == '\\')
+        {
+            ch = '/';
+        }
+    }
+    if (StartsWithAsciiInsensitive(stem, "dds/"))
+    {
+        stem.erase(0, 4);
+    }
+
+    static constexpr const char *kExtensions[] = {
+        ".tga", ".dds", ".png", ".jpg", ".bmp", ".pcx"
+    };
+    for (const char *ext : kExtensions)
+    {
+        const std::string_view extView(ext);
+        if (stem.size() > extView.size() && EndsWithAsciiInsensitive(stem, extView))
+        {
+            stem.resize(stem.size() - extView.size());
+            break;
+        }
+    }
+
+    if (stripDiffuseSuffix)
+    {
+        static constexpr const char *kSuffixes[] = { "_diffuse", "_diff", "_d" };
+        for (const char *suffix : kSuffixes)
+        {
+            const std::string_view suffixView(suffix);
+            if (stem.size() > suffixView.size() && EndsWithAsciiInsensitive(stem, suffixView))
+            {
+                stem.resize(stem.size() - suffixView.size());
+                break;
+            }
+        }
+    }
+    return stem;
+}
+
+std::string RepairD3SpecularTypo(const std::string &specExpr)
+{
+    const std::string s = TrimAsciiWhitespace(specExpr);
+    std::string base = s;
+    if (EndsWithAsciiInsensitive(s, ".tga_s.tga"))
+    {
+        base.resize(s.size() - 10);
+    }
+    else if (EndsWithAsciiInsensitive(s, ".tga_s"))
+    {
+        base.resize(s.size() - 6);
+    }
+    else
+    {
+        return {};
+    }
+    if (base.empty())
+    {
+        return {};
+    }
+    return base + "_s";
+}
+
+bool IsD3DefaultPbrBuiltinExpr(const std::string &expr)
+{
+    const std::string trimmed = TrimAsciiWhitespace(expr);
+    if (trimmed.empty())
+    {
+        return false;
+    }
+    if (trimmed.front() == '_' || trimmed.front() == '*')
+    {
+        return true;
+    }
+    return ToLowerAscii(trimmed) == "default";
+}
+
+bool CanResolveD3DefaultPbrAsset(const EditorAssetSource *assets, const std::string &expr)
+{
+    return !expr.empty() && !IsD3DefaultPbrBuiltinExpr(expr) &&
+           CanResolveD3ImageFromAssets(assets, expr);
+}
+
+bool ShouldUseD3DefaultEmissive(const EditorAssetSource *assets, const D3MaterialDef &matDef)
+{
+    if (assets == nullptr || matDef.IsNonLightDecal() || matDef.emissiveMap.empty())
+    {
+        return false;
+    }
+    return CanResolveD3ImageFromAssets(assets, matDef.emissiveMap);
+}
+
+bool TryProbeD3PbrCandidate(const EditorAssetSource *assets, const std::string &baseStem,
+                            const std::string &rawStem, const char *suffix, std::string &outFound)
+{
+    if (!baseStem.empty())
+    {
+        const std::string primary = baseStem + suffix;
+        if (CanResolveD3DefaultPbrAsset(assets, primary))
+        {
+            outFound = primary;
+            return true;
+        }
+    }
+    if (rawStem != baseStem && !rawStem.empty())
+    {
+        const std::string secondary = rawStem + suffix;
+        if (CanResolveD3DefaultPbrAsset(assets, secondary))
+        {
+            outFound = secondary;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryProbeD3PbrSuffixList(const EditorAssetSource *assets, const std::string &baseStem,
+                             const std::string &rawStem, const char *const *suffixes,
+                             size_t suffixCount, std::string &outFound)
+{
+    for (size_t i = 0; i < suffixCount; ++i)
+    {
+        if (TryProbeD3PbrCandidate(assets, baseStem, rawStem, suffixes[i], outFound))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::string NormalizeD3MaterialName(const std::string &raw)
@@ -993,7 +1265,7 @@ bool IsDoom3ToolNoDrawMaterialName(const std::string &normName)
     {
         return true;
     }
-    if (lower.rfind("textures/editor/", 0) == 0 ||
+    if ((lower.rfind("textures/editor/", 0) == 0 && lower != "textures/editor/portal_sky") ||
         lower.rfind("textures/gui/remap", 0) == 0 ||
         lower.rfind("guisurfs/guiremap", 0) == 0)
     {
@@ -1017,14 +1289,47 @@ bool IsDoom3ToolNoDrawMaterialName(const std::string &normName)
 
 bool D3MaterialDef::HasZeroRenderStages() const
 {
-    return !isImplicitFallback && !hasAnyStageBlock && diffuseMap.empty() && bumpMap.empty() &&
+    return !isImplicitFallback && !hasAnyStageBlock &&
+           diffuseMap.empty() && bumpMap.empty() &&
            specularMap.empty() && emissiveMap.empty() && skyCubeMap.empty() &&
            envCubeMap.empty() && stages.empty() && !isSky && !isMirror && !isWater &&
            !isGlass && !isFogLight && !isBlendLight && !isAmbientLight;
 }
 
+bool D3MaterialDef::IsCurrentRenderDistortionOnly() const
+{
+    if (!hasCurrentRenderStage || isImplicitFallback || isSky || isMirror || isWater ||
+        isGlass || isDecal || isLightFixtureNoShadow || isFogLight || isBlendLight ||
+        isAmbientLight)
+    {
+        return false;
+    }
+    if (!diffuseMap.empty() || !bumpMap.empty() || !specularMap.empty() ||
+        !skyCubeMap.empty() || !envCubeMap.empty() || !editorImage.empty())
+    {
+        return false;
+    }
+    for (const D3MaterialStage &s : stages)
+    {
+        if (s.usesCurrentRender || s.isNoDraw || s.mapExpr.empty() ||
+            s.blend == D3MaterialStage::BlendMode::Add ||
+            (s.stageKind != "diffusemap" && s.stageKind != "bumpmap" &&
+             s.stageKind != "specularmap" && s.blend == D3MaterialStage::BlendMode::None &&
+             s.maskColor))
+        {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 bool D3MaterialDef::IsHelperNoDraw() const
 {
+    if (isSky)
+    {
+        return false;
+    }
     return noDraw || HasZeroRenderStages() || IsDoom3ToolNoDrawMaterialName(name);
 }
 
@@ -1478,6 +1783,89 @@ EditorOverlayStage BuildD3OverlayStage(const EditorAssetSource *assets,
     return stage;
 }
 
+void ResolveD3DefaultPbrMaps(const EditorAssetSource *assets, const D3MaterialDef &matDef,
+                             std::string &outNormal, std::string &outHeight,
+                             std::string &outGloss)
+{
+    outNormal.clear();
+    outHeight.clear();
+    outGloss.clear();
+    if (!assets || IsD3DefaultPbrSkipMaterial(matDef))
+    {
+        return;
+    }
+
+    const std::string rawStem = DeriveD3DiffuseStem(matDef, false);
+    const std::string baseStem = DeriveD3DiffuseStem(matDef, true);
+
+    if (!matDef.bumpMap.empty())
+    {
+        if (!IsD3DefaultPbrBuiltinExpr(matDef.bumpMap) &&
+            CanResolveD3ImageFromAssets(assets, matDef.bumpMap))
+        {
+            outNormal = matDef.bumpMap;
+        }
+    }
+    if (outNormal.empty())
+    {
+        std::string found;
+        if (TryProbeD3PbrCandidate(assets, baseStem, rawStem, "_local", found))
+        {
+            outNormal = found;
+        }
+        else
+        {
+            static constexpr const char *kHeightSuffixes[] = { "_h", "_bmp", "_b" };
+            if (TryProbeD3PbrSuffixList(assets, baseStem, rawStem, kHeightSuffixes,
+                                        std::size(kHeightSuffixes), found))
+            {
+                outNormal = "heightmap(" + found + ", 4)";
+            }
+        }
+    }
+
+    if (!outNormal.empty())
+    {
+        std::string extracted;
+        if (ExtractD3HeightmapPath(outNormal, extracted) &&
+            CanResolveD3DefaultPbrAsset(assets, extracted))
+        {
+            outHeight = extracted;
+        }
+    }
+    if (outHeight.empty())
+    {
+        static constexpr const char *kHeightSuffixes[] = { "_h", "_bmp", "_b" };
+        TryProbeD3PbrSuffixList(assets, baseStem, rawStem, kHeightSuffixes,
+                                std::size(kHeightSuffixes), outHeight);
+    }
+
+    if (!matDef.isGlass && !matDef.isMirror)
+    {
+        if (!matDef.specularMap.empty() && !IsD3DefaultPbrBuiltinExpr(matDef.specularMap))
+        {
+            if (CanResolveD3ImageFromAssets(assets, matDef.specularMap))
+            {
+                outGloss = matDef.specularMap;
+            }
+            else
+            {
+                const std::string repaired = RepairD3SpecularTypo(matDef.specularMap);
+                if (!repaired.empty() && CanResolveD3DefaultPbrAsset(assets, repaired))
+                {
+                    outGloss = repaired;
+                }
+            }
+        }
+        if (outGloss.empty())
+        {
+            static constexpr const char *kGlossSuffixes[] = { "_s", "_spec" };
+            TryProbeD3PbrSuffixList(assets, baseStem, rawStem, kGlossSuffixes,
+                                    std::size(kGlossSuffixes), outGloss);
+        }
+    }
+}
+
 bool BuildD3EditorTexture(const EditorAssetSource *assets, const D3MaterialDef &matDef,
                           EditorTexture &outTex)
 {
@@ -1489,8 +1877,11 @@ bool BuildD3EditorTexture(const EditorAssetSource *assets, const D3MaterialDef &
     outTex.isNonTracedOverlay = matDef.IsOverlayOnly();
     outTex.defaultBaseTexture = matDef.PreferredAlbedoExpr();
     const bool allowAutoEmissive = !matDef.IsNonLightDecal();
-    outTex.defaultEmissiveTexture = allowAutoEmissive ? matDef.emissiveMap : std::string();
+    outTex.defaultEmissiveTexture =
+        ShouldUseD3DefaultEmissive(assets, matDef) ? matDef.emissiveMap : std::string();
     outTex.isEmissiveShader = allowAutoEmissive && !matDef.emissiveMap.empty();
+    ResolveD3DefaultPbrMaps(assets, matDef, outTex.defaultNormalTexture,
+                            outTex.defaultHeightTexture, outTex.defaultGlossTexture);
 
     std::string resolved;
     const std::string primaryExpr = matDef.PreferredAlbedoExpr();
@@ -1537,45 +1928,6 @@ bool BuildD3EditorTexture(const EditorAssetSource *assets, const D3MaterialDef &
     }
 
     const size_t pixelCount = static_cast<size_t>(outTex.width) * static_cast<size_t>(outTex.height);
-    if (!matDef.specularMap.empty() && assets)
-    {
-        std::vector<uint8_t> specRgba;
-        uint32_t specW = 0, specH = 0;
-        std::string specPath;
-        if (LoadD3ImageFromAssets(assets, matDef.specularMap, specRgba, specW, specH, specPath, nullptr) &&
-            specW > 0 && specH > 0)
-        {
-            if (specW != outTex.width || specH != outTex.height)
-            {
-                std::vector<uint8_t> resampled;
-                ResampleD3Rgba8(specRgba, static_cast<int>(specW), static_cast<int>(specH),
-                                static_cast<int>(outTex.width), static_cast<int>(outTex.height), resampled);
-                specRgba = std::move(resampled);
-            }
-            if (specRgba.size() >= pixelCount * 4u)
-            {
-                outTex.roughnessMask.resize(pixelCount);
-                outTex.metallicMask.assign(pixelCount, 0u);
-                for (size_t i = 0; i < pixelCount; ++i)
-                {
-                    const uint8_t lum = std::max(specRgba[i * 4 + 0],
-                                                 std::max(specRgba[i * 4 + 1], specRgba[i * 4 + 2]));
-                    const int rough = std::clamp(255 - static_cast<int>(static_cast<float>(lum) * 1.15f), 28, 240);
-                    outTex.roughnessMask[i] = static_cast<uint8_t>(rough);
-
-                    const uint8_t diffLum = std::max(outTex.rgba[i * 4 + 0],
-                                                     std::max(outTex.rgba[i * 4 + 1], outTex.rgba[i * 4 + 2]));
-                    if (lum > 72u && static_cast<float>(diffLum) <= static_cast<float>(lum) * 1.45f)
-                    {
-                        const int metal = std::clamp(
-                            static_cast<int>(static_cast<float>(static_cast<int>(lum) - 64) * 1.35f),
-                            0, 225);
-                        outTex.metallicMask[i] = static_cast<uint8_t>(metal);
-                    }
-                }
-            }
-        }
-    }
 
     if (allowAutoEmissive && !matDef.emissiveMap.empty() && assets)
     {
@@ -1641,6 +1993,35 @@ bool BuildD3EditorTexture(const EditorAssetSource *assets, const D3MaterialDef &
         outTex.baseStageIndex = 0u;
     }
 
+    return true;
+}
+
+bool PopulateD3MaterialDefaults(const EditorAssetSource *assets, const std::string &materialName,
+                                EditorTexture &outDefaults)
+{
+    outDefaults.isMirrorShader = false;
+    outDefaults.isEmissiveShader = false;
+    outDefaults.defaultNormalTexture.clear();
+    outDefaults.defaultHeightTexture.clear();
+    outDefaults.defaultGlossTexture.clear();
+    outDefaults.defaultEmissiveTexture.clear();
+    if (!assets || materialName.empty())
+    {
+        return false;
+    }
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(assets);
+    if (!matLib)
+    {
+        return false;
+    }
+    const D3MaterialDef matDef = matLib->ResolveOrImplicit(materialName);
+    outDefaults.isMirrorShader = matDef.isMirror;
+    const bool allowAutoEmissive = !matDef.IsNonLightDecal();
+    outDefaults.defaultEmissiveTexture =
+        ShouldUseD3DefaultEmissive(assets, matDef) ? matDef.emissiveMap : std::string();
+    outDefaults.isEmissiveShader = allowAutoEmissive && !matDef.emissiveMap.empty();
+    ResolveD3DefaultPbrMaps(assets, matDef, outDefaults.defaultNormalTexture,
+                            outDefaults.defaultHeightTexture, outDefaults.defaultGlossTexture);
     return true;
 }
 

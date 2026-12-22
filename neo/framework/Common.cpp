@@ -60,6 +60,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "tools/edit_public.h"
 
 #include "sys/sys_imgui.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayProfiler.h"
+#endif
 
 #include "framework/Common.h"
 
@@ -2501,6 +2504,9 @@ idCommonLocal::Frame
 void idCommonLocal::Frame( void ) {
 	D3P_ScopedCPUSample(Common_Frame);
 	try {
+#ifdef D3_QUAKERAY
+		QrayProfiler_FrameBegin();
+#endif
 		// DG: update tic number here for ticNumAtStart (used below to decide whether to sleep before next frame)
 		Com_UpdateTicNumber();
 		int ticNumAtStart = com_ticNumber;
@@ -2555,6 +2561,10 @@ void idCommonLocal::Frame( void ) {
 			time_gameFrame = 0;
 			time_gameDraw = 0;
 		}
+
+#ifdef D3_QUAKERAY
+		QrayProfiler_FrameEnd();
+#endif
 
 		com_frameNumber++;
 

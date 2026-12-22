@@ -10,21 +10,25 @@
 #include "renderer/qray/D3QrayParamRegistry.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayConsole.h"
+#include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
+#include "renderer/qray/QrayGameplayFx.h"
+#include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayScene.h"
-#include "renderer/qray/QrayStains.h"
 
 #include <EditorDecorations.h>
 #include <EditorOverlayPipeline.h>
 #include <EditorSceneRuntime.h>
 #include <EditorSession.h>
 #include <qray/effects_policy.h>
+#include <qray/qray.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -66,6 +70,8 @@ bool g_hasAuthoredConfig = false;
 bool g_minLuminanceLiveOverride = false;
 bool g_replacedStandardLights = false;
 size_t g_populatedNormalMaps = 0;
+size_t g_populatedHeightMaps = 0;
+size_t g_populatedGlossMaps = 0;
 size_t g_remappedSurfaceOverrides = 0;
 std::vector<std::array<float, 3>> g_staticMapLightOrigins;
 std::vector<D3BakedStaticEntity> g_bakedStaticEntities;
@@ -76,6 +82,75 @@ bool g_authoredDtalCacheTruelightActive = false;
 const idRenderWorldLocal *g_loadedWorld = nullptr;
 std::string g_loadedProcPath;
 QrInstance g_uploadedInstance = nullptr;
+QrCubemap g_skyCubemap = QR_NULL_HANDLE;
+uint32_t g_skyCubemapSize = 0u;
+bool g_hasSkyBrightPoint = false;
+bool g_hasSkyBrightPointThreshold = false;
+float g_skyBrightPointThreshold = 0.0f;
+float g_skyBrightPointDir[3] = { 0.0f, 0.0f, 1.0f };
+float g_skyBrightPointRgb[3] = { 0.0f, 0.0f, 0.0f };
+
+void ResetSkyCubemapHandle()
+{
+    g_skyCubemap = QR_NULL_HANDLE;
+    g_skyCubemapSize = 0u;
+    g_hasSkyBrightPoint = false;
+    g_hasSkyBrightPointThreshold = false;
+}
+
+void DestroySkyCubemapResources(QrInstance inst)
+{
+    if (inst && g_skyCubemap != QR_NULL_HANDLE)
+    {
+        qrDestroyCubemap(inst, g_skyCubemap);
+    }
+    ResetSkyCubemapHandle();
+}
+
+void CreateSkyCubemapResources(QrInstance inst)
+{
+    DestroySkyCubemapResources(inst);
+    if (!inst)
+    {
+        return;
+    }
+    std::array<std::vector<uint8_t>, 6> faces;
+    uint32_t sideSize = 0u;
+    if (!BuildD3VulkanCubemapFaces(g_runtime.scene, faces, sideSize))
+    {
+        return;
+    }
+    QrCubemapCreateInfo info{};
+    info.sideSize = sideSize;
+    info.useMipmaps = QR_TRUE;
+    info.filter = QR_SAMPLER_FILTER_LINEAR;
+    for (uint32_t i = 0; i < 6u; ++i)
+    {
+        info.pData[i] = faces[static_cast<size_t>(i)].empty()
+            ? nullptr
+            : faces[static_cast<size_t>(i)].data();
+    }
+    QrCubemap created = QR_NULL_HANDLE;
+    if (qrCreateCubemap(inst, &info, &created) == QR_SUCCESS && created != QR_NULL_HANDLE)
+    {
+        g_skyCubemap = created;
+        g_skyCubemapSize = sideSize;
+    }
+    else
+    {
+        Sys_Printf("QuakeRay WARNING: qrCreateCubemap failed for %s (side=%u)\n",
+                   g_loadedProcPath.c_str(), sideSize);
+    }
+}
+
+void ClearFogVolumesResources(QrInstance inst)
+{
+    if (inst)
+    {
+        qrSetFogVolumes(inst, 0u, nullptr);
+    }
+    QrayLights_Reset();
+}
 
 QrTonemapMode ResolveTonemapMode()
 {
@@ -380,9 +455,26 @@ void ApplySkyFallbackIfNeeded(EditorRenderSettings &s)
         g_runtime.sun.enabled = false;
         g_runtime.sun.radiance = 0.0f;
     }
-    else
+    else if (g_runtime.hasSkybox || QrayScene_HasSkyCubemap() ||
+             g_runtime.scene.generatedSkyboxSize > 0u)
     {
         s.skyType = QR_SKY_TYPE_CUBEMAP;
+        s.skyBrightness = 1.0f;
+        s.skyLightMultiplier = 1.0f;
+        s.skyNee = true;
+    }
+    else if (g_runtime.scene.hasScrollingSky)
+    {
+        s.skyType = QR_SKY_TYPE_RASTERIZED_GEOMETRY;
+        s.skyBrightness = 1.0f;
+        s.skyLightMultiplier = 1.0f;
+        s.skyNee = true;
+    }
+    else
+    {
+        // Maps with sky surfaces (e.g. d3xp portal_sky) but no cameraCubeMap/scrolling sky:
+        // select procedural sky so the sky portal never renders black.
+        s.skyType = QR_SKY_TYPE_PROCEDURAL;
         s.skyBrightness = 1.0f;
         s.skyLightMultiplier = 1.0f;
         s.skyNee = true;
@@ -414,6 +506,66 @@ void ConfigureFallbackDoom3Settings(QrInstance inst)
 
     ApplySkyFallbackIfNeeded(s);
     ApplyUpscalerCvarToSettings(inst, s);
+}
+
+void ApplyD3MaterialRuntimeDefaults(const std::shared_ptr<const D3MaterialLibrary> &matLib)
+{
+    g_populatedNormalMaps = 0;
+    g_populatedHeightMaps = 0;
+    g_populatedGlossMaps = 0;
+    for (size_t i = 0; i < g_runtime.materials.Count(); ++i)
+    {
+        const std::string &matName = g_runtime.materials.NameAt(i);
+        const D3MaterialDef *def = matLib ? matLib->Find(matName) : nullptr;
+        if (def && def->IsOverlayOnly())
+        {
+            continue;
+        }
+        EditorMaterialParams &params = g_runtime.materials.At(i);
+        if (!params.normalTexture.empty())
+        {
+            ++g_populatedNormalMaps;
+        }
+        if (!params.heightTexture.empty())
+        {
+            ++g_populatedHeightMaps;
+        }
+        if (!params.glossTexture.empty())
+        {
+            ++g_populatedGlossMaps;
+        }
+        if (!def)
+        {
+            continue;
+        }
+        if (def->isGlass && params.type == EditorMaterialType::None)
+        {
+            params.type = EditorMaterialType::Glass;
+            params.glassIor = 1.50f;
+            params.glassThickness = 0.02f * kEditorUnitsPerMeter;
+            params.transparency = 0.85f;
+            params.glassColor[0] = 1.0f;
+            params.glassColor[1] = 1.0f;
+            params.glassColor[2] = 1.0f;
+        }
+        if (def->isLightFixtureNoShadow &&
+            !(EditorSurfaceUsesDtalLighting(g_runtime.settings.truelight, params) &&
+              params.lightBrightness > 0.0f))
+        {
+            params.forceRasterize = true;
+        }
+        // FX-09: automatically tag Doom 3 lava/slime/water materials as particle media
+        // unless qray.materials.yaml already authored an explicit particle_medium.
+        if (params.particleMedium == EditorParticleMediumType::None)
+        {
+            const EditorParticleMediumType medium = D3MaterialLiquidMedium(*def);
+            if (medium != EditorParticleMediumType::None)
+            {
+                params.particleMedium = medium;
+                g_runtime.mediumVolumesDirty = true;
+            }
+        }
+    }
 }
 
 bool LoadStaticSceneIntoRuntimeFromVfs()
@@ -459,6 +611,8 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     g_minLuminanceLiveOverride = false;
     g_replacedStandardLights = false;
     g_populatedNormalMaps = 0;
+    g_populatedHeightMaps = 0;
+    g_populatedGlossMaps = 0;
     g_remappedSurfaceOverrides = 0;
     g_staticMapLightOrigins.clear();
     g_bakedStaticEntities.clear();
@@ -487,7 +641,7 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     {
         g_activeMaterialsDoc.LoadFromText(std::move(matsText));
     }
-    g_runtime.ApplyMaterialsDocuments(g_activeMaterialsDoc, nullptr);
+    g_runtime.ApplyMaterialsDocuments(g_activeMaterialsDoc, nullptr, nullptr, nullptr, &g_assets);
 
     std::string modelsText;
     if (ReadTextDocumentOverrideOrVfs(r_qrayModelsPath.GetString(), "qray.models.yaml", modelsText))
@@ -511,6 +665,7 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
         g_runtime.ApplyConfigText(cfgText) > 0)
     {
         g_hasAuthoredConfig = true;
+        ApplyD3ParamRegistryConfigText(cfgText, g_runtime.settings, g_runtime.sun);
     }
 
     std::string lightsText;
@@ -546,46 +701,11 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     QrayConsole_Init();
     QrayConsole_SyncCvarsFromRuntime(g_runtime, true);
 
-    // Automatically wire Doom 3 material normal maps, glass, and noShadows light fixtures
-    // for materials not already explicitly customized in YAML.
-    // Mirror defaults are applied earlier by EditorSceneRuntime::DefaultMaterialParamsFor via
-    // EditorTexture::isMirrorShader so explicit `mirror: false` overrides in qray.materials.yaml win.
-    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&g_assets);
-    if (matLib)
-    {
-        for (size_t i = 0; i < g_runtime.materials.Count(); ++i)
-        {
-            const std::string &matName = g_runtime.materials.NameAt(i);
-            const D3MaterialDef *def = matLib->Find(matName);
-            if (!def || def->IsOverlayOnly())
-            {
-                continue;
-            }
-            EditorMaterialParams &params = g_runtime.materials.At(i);
-            if (params.normalTexture.empty() && !def->bumpMap.empty() && def->bumpMap != "_flat")
-            {
-                params.normalTexture = def->bumpMap;
-                params.bumpScale = 1.0f;
-                ++g_populatedNormalMaps;
-            }
-            if (def->isGlass && params.type == EditorMaterialType::None)
-            {
-                params.type = EditorMaterialType::Glass;
-                params.glassIor = 1.50f;
-                params.glassThickness = 0.02f * kEditorUnitsPerMeter;
-                params.transparency = 0.85f;
-                params.glassColor[0] = 1.0f;
-                params.glassColor[1] = 1.0f;
-                params.glassColor[2] = 1.0f;
-            }
-            if (def->isLightFixtureNoShadow &&
-                !(EditorSurfaceUsesDtalLighting(g_runtime.settings.truelight, params) &&
-                  params.lightBrightness > 0.0f))
-            {
-                params.forceRasterize = true;
-            }
-        }
-    }
+    // Defaults for Doom 3 normal/height/gloss maps, mirror and glass assets are seeded by
+    // EditorSceneRuntime::DefaultMaterialParamsFor before YAML is read, so partial YAML entries
+    // and explicit clears win. Glass classification, noShadows light fixtures, and liquid particle
+    // media are wired here after YAML.
+    ApplyD3MaterialRuntimeDefaults(GetCachedD3MaterialLibrary(&g_assets));
 
     return true;
 }
@@ -630,6 +750,7 @@ bool UploadStaticSceneToGpu(QrInstance inst)
     {
         Sys_Printf("QuakeRay WARNING: UploadWorldClusters failed for %s\n", g_loadedProcPath.c_str());
     }
+    CreateSkyCubemapResources(inst);
 
     if (g_runtime.localLightVolumes.empty())
     {
@@ -637,10 +758,20 @@ bool UploadStaticSceneToGpu(QrInstance inst)
     }
     g_runtime.hasSavedLocalVolumes = !g_runtime.localLightVolumes.empty();
 
-    if (!g_runtime.levelEffects.empty())
-    {
-        g_runtime.SyncLevelEffectsRuntime();
-    }
+    // [Map Load] SDK lifecycle order (particles-fx-and-decals.md §2):
+    // reset GPU particles -> medium volumes -> vector fields -> authored fx runtime.
+    qrResetGpuParticles(inst);
+    g_runtime.UploadMediumVolumes(inst, nullptr, QraySceneLog);
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
+    g_runtime.SyncLevelEffectsRuntime();
+    // Game mode honors authored syncToSource emitters (only editor previews ignore them).
+    g_runtime.levelEffectsRuntime.SetIgnoreSourceSync(false);
+    // Mark particles dirty so Frame 1 QrayGameplayFx_UploadAndStep uploads all editor /
+    // gameplay / level-FX emitters together with stable FNV-1a uniqueIDs (no index+1 -> hash
+    // emitter ID switch between map load and the first rendered frame).
+    g_runtime.particlesDirty = true;
+    QrayDecals_Reset(inst);
 
     QrayPhysics_OnWorldLoaded(g_runtime.scene);
 
@@ -652,11 +783,12 @@ bool UploadStaticSceneToGpu(QrInstance inst)
     }
 
     g_uploadedInstance = inst;
-    Sys_Printf("QuakeRay: static world uploaded '%s' (%zu surfs, %zu overlays, %zu texs, bakedStatic=%zu, remappedOv=%zu, %zu normalMaps, %zu localVols, areaLights=%zu, authoredLights=%zu, replacedStd=%d, cfg=%d, truelight=%.2f, emisBoost=%.1f, emisLight=%.2f, expBias=%.2f, fsr4=%d, tonemap=%s)\n",
+    Sys_Printf("QuakeRay: static world uploaded '%s' (%zu surfs, %zu overlays, %zu texs, bakedStatic=%zu, remappedOv=%zu, %zu normalMaps, %zu heightMaps, %zu glossMaps, %zu localVols, areaLights=%zu, authoredLights=%zu, replacedStd=%d, cfg=%d, truelight=%.2f, emisBoost=%.1f, emisLight=%.2f, expBias=%.2f, fsr4=%d, tonemap=%s)\n",
                g_loadedProcPath.c_str(), g_runtime.scene.surfaces.size(),
                g_runtime.scene.overlaySurfaces.size(), g_runtime.scene.textures.size(),
                g_bakedStaticEntities.size(), g_remappedSurfaceOverrides,
-               g_populatedNormalMaps, g_runtime.localLightVolumes.size(),
+               g_populatedNormalMaps, g_populatedHeightMaps, g_populatedGlossMaps,
+               g_runtime.localLightVolumes.size(),
                g_runtime.emissiveLights.size(),
                g_runtime.scene.lights.size() + g_runtime.customLights.size(),
                g_replacedStandardLights ? 1 : 0, g_hasAuthoredConfig ? 1 : 0,
@@ -690,7 +822,10 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayDecals_DestroyGpuResources();
     QrayPhysics_OnWorldFreed();
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
 
     if (activeInst)
     {
@@ -700,6 +835,8 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
     {
         g_runtime.ResetGpuHandlesOnly();
     }
+    DestroySkyCubemapResources(activeInst);
+    ClearFogVolumesResources(activeInst);
     g_uploadedInstance = nullptr;
     g_hasStaticScene = false;
     g_activeMaterialsDoc = EditorMaterialsDocument{};
@@ -731,17 +868,23 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayDecals_DestroyGpuResources();
     QrayPhysics_OnWorldFreed();
-    QrayStains_ResetForMap();
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
 
-    if (QrInstance inst = QrayBackend_GetInstance())
+    QrInstance inst = QrayBackend_GetInstance();
+    if (inst)
     {
+        qrSetFogVolumes(inst, 0u, nullptr);
         g_runtime.DestroyGpuResources(inst);
     }
     else
     {
         g_runtime.ResetGpuHandlesOnly();
     }
+    DestroySkyCubemapResources(inst);
+    ClearFogVolumesResources(inst);
 
     QrayBackend_ClearViewPose();
 
@@ -760,6 +903,8 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     g_minLuminanceLiveOverride = false;
     g_replacedStandardLights = false;
     g_populatedNormalMaps = 0;
+    g_populatedHeightMaps = 0;
+    g_populatedGlossMaps = 0;
     g_remappedSurfaceOverrides = 0;
     g_uploadedInstance = nullptr;
     g_loadedWorld = nullptr;
@@ -830,15 +975,22 @@ void QrayScene_DestroyGpuResources(void)
 {
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();
+    QrayDecals_DestroyGpuResources();
+    g_runtime.levelEffectsRuntime.Reset();
+    g_runtime.syncedLevelEffects.clear();
 
-    if (QrInstance inst = QrayBackend_GetInstance())
+    QrInstance inst = QrayBackend_GetInstance();
+    if (inst)
     {
+        qrSetFogVolumes(inst, 0u, nullptr);
         g_runtime.DestroyGpuResources(inst);
     }
     else
     {
         g_runtime.ResetGpuHandlesOnly();
     }
+    DestroySkyCubemapResources(inst);
+    ClearFogVolumesResources(inst);
     g_uploadedInstance = nullptr;
 }
 
@@ -886,7 +1038,7 @@ bool QrayScene_HasAuthoredSky(void)
 bool QrayScene_HasActiveSun(void)
 {
     return g_hasStaticScene &&
-           (g_hasAuthoredSky || g_runtime.sun.enabled ||
+           (g_runtime.sun.enabled ||
             (g_runtime.settings.skyType == QR_SKY_TYPE_PROCEDURAL &&
              g_runtime.settings.timeOfDayEnable));
 }
@@ -1016,7 +1168,6 @@ void QrayScene_RebuildDtalAndLights(bool rebuildStaticGeometry)
         QrayDynamics_ResetInstancedMeshes();
         g_runtime.UploadStaticGeometry(inst, g_assets, fallbackMat, QraySceneLog);
         g_runtime.UploadWorldClusters(inst, QraySceneLog);
-        QrayPhysics_OnStaticRebuild();
     }
     g_runtime.BuildEmissiveLights(inst, g_assets, fallbackMat, QraySceneLog);
     g_runtime.ReapplyGeneratedLights();
@@ -1046,6 +1197,7 @@ void QrayScene_ReloadConfigAndSkyFromDisk(void)
         g_runtime.ApplyConfigText(cfgText) > 0)
     {
         g_hasAuthoredConfig = true;
+        ApplyD3ParamRegistryConfigText(cfgText, g_runtime.settings, g_runtime.sun);
     }
 
     std::string lightsText;
@@ -1077,7 +1229,65 @@ void QrayScene_ReloadConfigAndSkyFromDisk(void)
     }
     ClearLiveSettingCvarModifiedFlags();
     QrayConsole_SyncCvarsFromRuntime(g_runtime, false);
+    QrayGameplayFx_ReloadConfig();
+    if (g_runtime.localLightVolumes.empty())
+    {
+        g_runtime.localLightVolumes = GenerateEditorLocalLightVolumes(g_runtime.scene);
+        g_runtime.hasSavedLocalVolumes = !g_runtime.localLightVolumes.empty();
+    }
     QrayScene_RebuildDtalAndLights(true);
+}
+
+bool QrayScene_CreateSkyCubemap(QrInstance inst)
+{
+    CreateSkyCubemapResources(inst);
+    return g_skyCubemap != QR_NULL_HANDLE;
+}
+
+void QrayScene_DestroySkyCubemap(QrInstance inst)
+{
+    DestroySkyCubemapResources(inst);
+}
+
+bool QrayScene_HasSkyCubemap(void)
+{
+    return g_skyCubemap != QR_NULL_HANDLE;
+}
+
+uint32_t QrayScene_GetSkyCubemap(void)
+{
+    return static_cast<uint32_t>(g_skyCubemap);
+}
+
+uint32_t QrayScene_GetSkyCubemapSize(void)
+{
+    return g_skyCubemapSize;
+}
+
+bool QrayScene_GetSkyBrightPoint(float lumaThreshold, float outDir[3], float outLinearRgb[3])
+{
+    const float threshold =
+        std::clamp(std::isfinite(lumaThreshold) ? lumaThreshold : 0.0f, 0.0f, 1.0f);
+    if (!g_hasSkyBrightPointThreshold || std::fabs(g_skyBrightPointThreshold - threshold) > 1e-4f)
+    {
+        g_hasSkyBrightPointThreshold = true;
+        g_skyBrightPointThreshold = threshold;
+        g_hasSkyBrightPoint = ComputeD3SkyboxBrightPoint(g_runtime.scene, threshold,
+                                                         g_skyBrightPointDir, g_skyBrightPointRgb);
+    }
+    if (!g_hasSkyBrightPoint)
+    {
+        return false;
+    }
+    if (outDir)
+    {
+        std::memcpy(outDir, g_skyBrightPointDir, sizeof(g_skyBrightPointDir));
+    }
+    if (outLinearRgb)
+    {
+        std::memcpy(outLinearRgb, g_skyBrightPointRgb, sizeof(g_skyBrightPointRgb));
+    }
+    return true;
 }
 
 size_t QrayScene_GetBakedStaticEntityCount(void)

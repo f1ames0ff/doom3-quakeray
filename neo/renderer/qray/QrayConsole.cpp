@@ -30,6 +30,8 @@ namespace
 bool g_initialized = false;
 bool g_preLoadCaptured = false;
 bool g_hasMapBaseline = false;
+uint32_t g_debugDrawFlags = 0u;
+int32_t g_secondBounceOverride = -1;
 
 std::vector<std::unique_ptr<idCVar>> g_ownedCvars;
 std::deque<std::string> g_cvarDefaultStrings;
@@ -66,10 +68,25 @@ void ArgCompletion_Tonemap(const idCmdArgs &args, void (*callback)(const char *s
 
 void ArgCompletion_SkyType(const idCmdArgs &args, void (*callback)(const char *s))
 {
-    static constexpr const char *kTypes[] = { "color", "cubemap", "procedural", "0", "1", "2" };
+    static constexpr const char *kTypes[] = { "color", "cubemap", "rasterized", "procedural",
+                                              "0", "1", "2", "3" };
     for (const char *t : kTypes)
     {
         callback(va("%s %s", args.Argv(0), t));
+    }
+}
+
+void ArgCompletion_DebugView(const idCmdArgs &args, void (*callback)(const char *s))
+{
+    static constexpr const char *kViews[] = {
+        "off", "direct", "indirect", "specular", "unfiltered_direct",
+        "unfiltered_indirect", "unfiltered_specular", "albedo_white",
+        "motion_vectors", "gradients", "god_rays", "stats", "luma",
+        "pass_stats", "spec_history_len", "spec_gradient",
+    };
+    for (const char *v : kViews)
+    {
+        callback(va("%s %s", args.Argv(0), v));
     }
 }
 
@@ -82,6 +99,10 @@ argCompletion_t CompletionForParam(const QrayParamDesc &desc)
     if (std::strcmp(desc.cvarName, "qray_sky_type") == 0)
     {
         return ArgCompletion_SkyType;
+    }
+    if (std::strcmp(desc.cvarName, "qray_debug_view") == 0)
+    {
+        return ArgCompletion_DebugView;
     }
     return nullptr;
 }
@@ -145,10 +166,6 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
     {
         host.physicsEnable = c->GetBool();
     }
-    if (const idCVar *c = FindCvar("r_qrayDismember"))
-    {
-        host.physicsDismember = c->GetBool();
-    }
     host.physicsCollisionBoxes = QrayPhysics_GetDrawCollisionBoxes();
     if (const idCVar *c = FindCvar("s_qrayAudio"))
     {
@@ -166,22 +183,9 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
     {
         host.audioAcousticsOverride = c->GetBool();
     }
-    if (const idCVar *c = FindCvar("r_qrayScreenLiquids"))
-    {
-        host.screenLiquids = c->GetBool();
-    }
-    if (const idCVar *c = FindCvar("r_qrayScreenLiquidsIntensity"))
-    {
-        host.screenLiquidsIntensity = std::clamp(c->GetFloat(), 0.0f, 2.0f);
-    }
-    if (const idCVar *c = FindCvar("r_qrayScreenLiquidsDuration"))
-    {
-        host.screenLiquidsDuration = std::clamp(c->GetFloat(), 1.0f, 24.0f);
-    }
-    if (const idCVar *c = FindCvar("r_qrayScreenLiquidsDensity"))
-    {
-        host.screenLiquidsDensity = std::clamp(c->GetFloat(), 0.25f, 2.0f);
-    }
+    QrayBackend_GetSmokeWindDirection(host.smokeWindDir.data());
+    host.debugDrawFlags = g_debugDrawFlags;
+    host.secondBounceOverride = g_secondBounceOverride;
     return host;
 }
 
@@ -303,19 +307,13 @@ void PushStateToLegacyCvars(const QrayRuntimeBridgeState &state, bool syncUpscal
     SetLegacyCvarQuietFloat("r_qrayMinLuminance", state.host.minLuminance);
     SetLegacyCvarQuietBool("r_qrayLegacyFlares", state.host.legacyFlares);
     SetLegacyCvarQuietBool("r_qrayPhysics", state.host.physicsEnable);
-    SetLegacyCvarQuietBool("r_qrayDismember", state.host.physicsDismember);
-    QrayPhysics_SetDismemberEnabled(state.host.physicsDismember);
     QrayPhysics_SetDrawCollisionBoxes(state.host.physicsCollisionBoxes);
 
     SetLegacyCvarQuietBool("s_qrayAudio", state.host.audioEnable);
     SetLegacyCvarQuietString("s_qrayHrtfProfile", state.host.audioHrtf.c_str());
     SetLegacyCvarQuietInt("s_qrayAcousticsMode", state.host.audioAcoustics);
     SetLegacyCvarQuietBool("s_qrayAcousticsOverride", state.host.audioAcousticsOverride);
-
-    SetLegacyCvarQuietBool("r_qrayScreenLiquids", state.host.screenLiquids);
-    SetLegacyCvarQuietFloat("r_qrayScreenLiquidsIntensity", state.host.screenLiquidsIntensity);
-    SetLegacyCvarQuietFloat("r_qrayScreenLiquidsDuration", state.host.screenLiquidsDuration);
-    SetLegacyCvarQuietFloat("r_qrayScreenLiquidsDensity", state.host.screenLiquidsDensity);
+    QrayBackend_SetSmokeWindDirection(state.host.smokeWindDir.data());
 
     SetLegacyCvarQuietBool("r_qrayNoTextures", state.settings.noTextures > 0.0f);
     SetLegacyCvarQuietFloat("r_qrayExposureBias", state.settings.exposureBias);
@@ -404,10 +402,6 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
     {
         state.host.physicsEnable = c->GetBool();
     }
-    else if (std::strcmp(legacyName, "r_qrayDismember") == 0)
-    {
-        state.host.physicsDismember = c->GetBool();
-    }
     else if (std::strcmp(legacyName, "s_qrayAudio") == 0)
     {
         state.host.audioEnable = c->GetBool();
@@ -424,22 +418,6 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
     {
         state.host.audioAcousticsOverride = c->GetBool();
     }
-    else if (std::strcmp(legacyName, "r_qrayScreenLiquids") == 0)
-    {
-        state.host.screenLiquids = c->GetBool();
-    }
-    else if (std::strcmp(legacyName, "r_qrayScreenLiquidsIntensity") == 0)
-    {
-        state.host.screenLiquidsIntensity = std::clamp(c->GetFloat(), 0.0f, 2.0f);
-    }
-    else if (std::strcmp(legacyName, "r_qrayScreenLiquidsDuration") == 0)
-    {
-        state.host.screenLiquidsDuration = std::clamp(c->GetFloat(), 1.0f, 24.0f);
-    }
-    else if (std::strcmp(legacyName, "r_qrayScreenLiquidsDensity") == 0)
-    {
-        state.host.screenLiquidsDensity = std::clamp(c->GetFloat(), 0.25f, 2.0f);
-    }
 
     c->ClearModified();
     return true;
@@ -448,10 +426,8 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
 const char *const kLegacyCvarNames[] = {
     "r_qrayNoTextures", "r_qrayExposureBias", "r_qrayTonemap", "r_qrayEmissionBoost",
     "r_qrayTruelight", "r_qrayUpscaler", "r_qrayMinLuminance", "r_qrayLightScale",
-    "r_qrayUseMapLights", "r_qrayLegacyFlares", "r_qrayPhysics", "r_qrayDismember", "s_qrayAudio",
+    "r_qrayUseMapLights", "r_qrayLegacyFlares", "r_qrayPhysics", "s_qrayAudio",
     "s_qrayHrtfProfile", "s_qrayAcousticsMode", "s_qrayAcousticsOverride",
-    "r_qrayScreenLiquids", "r_qrayScreenLiquidsIntensity", "r_qrayScreenLiquidsDuration",
-    "r_qrayScreenLiquidsDensity",
 };
 
 void PrintSingleParamRow(const QrayParamDesc &desc, const idCVar *cvar,
@@ -1151,11 +1127,6 @@ void RegisterAllGroupCommands()
 
 } // namespace
 
-QrayHostExtras QrayConsole_ReadHostExtras(void)
-{
-    return ReadHostExtrasFromLegacyCvars();
-}
-
 void QrayConsole_Init(void)
 {
     if (g_initialized)
@@ -1242,6 +1213,9 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
         runtime.sun = state.sun;
     }
 
+    g_debugDrawFlags = state.host.debugDrawFlags;
+    g_secondBounceOverride = state.host.secondBounceOverride;
+
     const bool syncLegacyUpscaler = QrayScene_HasAuthoredConfig();
     SyncAllQrayCvarsFromState(state);
     PushStateToLegacyCvars(state, syncLegacyUpscaler);
@@ -1315,6 +1289,8 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
 
     runtime.settings = state.settings;
     runtime.sun = state.sun;
+    g_debugDrawFlags = state.host.debugDrawFlags;
+    g_secondBounceOverride = state.host.secondBounceOverride;
     SyncAllQrayCvarsFromState(state);
     PushStateToLegacyCvars(state, upscalerChanged);
 
@@ -1322,4 +1298,14 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
     {
         QrayScene_RebuildDtalAndLights(needStaticRebuild);
     }
+}
+
+uint32_t QrayConsole_GetDebugDrawFlags(void)
+{
+    return g_debugDrawFlags;
+}
+
+int32_t QrayConsole_GetSecondBounceOverride(void)
+{
+    return g_secondBounceOverride;
 }

@@ -278,10 +278,6 @@ public:
 	// texture filter / mipmapping / repeat won't be modified by the upload
 	// returns false if the image wasn't found
 	virtual bool			UploadImage( const char *imageName, const byte *data, int width, int height ) = 0;
-
-	// QuakeRay ScreenLiquids gameplay feedback (implemented by the QuakeRay backend; no-op otherwise).
-	virtual void			QrayScreenLiquidBloodSplash( int count, float sizeScale, float cooldownSec ) = 0;
-	virtual void			QrayResetScreenLiquids( void ) = 0;
 };
 
 extern idRenderSystem *			renderSystem;

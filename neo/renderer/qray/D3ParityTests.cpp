@@ -7,21 +7,33 @@
 #include "D3Proc.h"
 #include "D3QrayParamRegistry.h"
 #include "QrayPhysicsPure.h"
-#include "QrayStainsCore.h"
 #include "framework/QrayGamePhysics.h"
+#include "D3SpatialHelpers.h"
+#include "QrayGpuContextCore.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
+#include "EditorSceneRuntime.h"
 #include "EditorSession.h"
 #include "EditorSettings.h"
+#include "EditorSpatial.h"
+#include "QrayBackend.h"
+#include "QrayDecals.h"
+#include "QrayDynamics.h"
+#include "QrayEffects.h"
+#include "QrayGameplayFx.h"
 #include "Scene.h"
 
+#include <EditorMaterial.h>
+#include <EditorSceneRuntime.h>
 #include <qray/audio_acoustics.h>
 #include <qray/dismember_preset.h>
 #include <qray/effects_policy.h>
+#include <qray/level_effects.h>
 #include <qray/mesh_cut.h>
 #include <qray/physics.h>
 #include <qray/rig.h>
+#include <qray/sprite_effects.h>
 
 #include <algorithm>
 #include <array>
@@ -30,6 +42,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -492,6 +505,799 @@ WindingStats AnalyzeMeshWinding(const std::vector<QrVertex> &verts,
     return st;
 }
 
+std::vector<uint8_t> BuildSyntheticDdsRgba32(uint32_t width, uint32_t height, uint8_t r, uint8_t g,
+                                             uint8_t b, uint8_t a)
+{
+    std::vector<uint8_t> dds(128u, 0u);
+    auto putLe32 = [&](size_t offset, uint32_t value) {
+        dds[offset + 0u] = static_cast<uint8_t>(value & 0xFFu);
+        dds[offset + 1u] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+        dds[offset + 2u] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+        dds[offset + 3u] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+    };
+    putLe32(0u, 0x20534444u); // "DDS "
+    putLe32(4u, 124u);        // header size
+    putLe32(8u, 0x1007u);     // flags
+    putLe32(12u, height);
+    putLe32(16u, width);
+    putLe32(20u, width * 4u);
+    putLe32(76u, 32u);          // pixel format size
+    putLe32(80u, 0x41u);        // DDPF_ALPHAPIXELS | DDPF_RGB
+    putLe32(88u, 32u);          // bits per pixel
+    putLe32(92u, 0x00FF0000u);  // R mask
+    putLe32(96u, 0x0000FF00u);  // G mask
+    putLe32(100u, 0x000000FFu); // B mask
+    putLe32(104u, 0xFF000000u); // A mask
+    dds.reserve(128u + static_cast<size_t>(width) * height * 4u);
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
+    {
+        dds.push_back(b);
+        dds.push_back(g);
+        dds.push_back(r);
+        dds.push_back(a);
+    }
+    return dds;
+}
+
+void CollectMtrShaderNames(const std::string &text, std::vector<std::string> &out)
+{
+    size_t i = 0;
+    const size_t n = text.size();
+    int depth = 0;
+    std::string pending;
+    while (i < n)
+    {
+        if (std::isspace(static_cast<unsigned char>(text[i])))
+        {
+            ++i;
+            continue;
+        }
+        if (i + 1u < n && text[i] == '/' && text[i + 1u] == '/')
+        {
+            i += 2u;
+            while (i < n && text[i] != '\n')
+            {
+                ++i;
+            }
+            continue;
+        }
+        if (i + 1u < n && text[i] == '/' && text[i + 1u] == '*')
+        {
+            i += 2u;
+            while (i + 1u < n && !(text[i] == '*' && text[i + 1u] == '/'))
+            {
+                ++i;
+            }
+            i = std::min(n, i + 2u);
+            continue;
+        }
+        if (text[i] == '{')
+        {
+            ++depth;
+            if (depth == 1 && pending.find('/') != std::string::npos)
+            {
+                out.push_back(pending);
+            }
+            pending.clear();
+            ++i;
+            continue;
+        }
+        if (text[i] == '}')
+        {
+            if (depth > 0)
+            {
+                --depth;
+            }
+            pending.clear();
+            ++i;
+            continue;
+        }
+        if (text[i] == '"')
+        {
+            ++i;
+            while (i < n && text[i] != '"')
+            {
+                i += (text[i] == '\\' && i + 1u < n) ? 2u : 1u;
+            }
+            if (i < n)
+            {
+                ++i;
+            }
+            continue;
+        }
+        const size_t start = i;
+        while (i < n && !std::isspace(static_cast<unsigned char>(text[i])) && text[i] != '{' &&
+               text[i] != '}' && text[i] != '"')
+        {
+            if (i + 1u < n && text[i] == '/' && (text[i + 1u] == '/' || text[i + 1u] == '*'))
+            {
+                break;
+            }
+            ++i;
+        }
+        if (i == start)
+        {
+            ++i;
+            continue;
+        }
+        const std::string tok = text.substr(start, i - start);
+        if (depth == 0)
+        {
+            if (tok != "table" && tok != "skin")
+            {
+                pending = tok;
+            }
+            else
+            {
+                pending.clear();
+            }
+        }
+    }
+}
+
+void CollectMd5MeshShaderNames(const std::string &text, std::vector<std::string> &out)
+{
+    size_t pos = 0;
+    const size_t n = text.size();
+    while ((pos = text.find("shader", pos)) != std::string::npos)
+    {
+        const bool leftOk =
+            pos == 0 || !(std::isalnum(static_cast<unsigned char>(text[pos - 1u])) ||
+                          text[pos - 1u] == '_');
+        size_t i = pos + 6u;
+        const bool rightOk =
+            i >= n || !(std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_');
+        if (!leftOk || !rightOk)
+        {
+            pos = i;
+            continue;
+        }
+        while (i < n && std::isspace(static_cast<unsigned char>(text[i])))
+        {
+            ++i;
+        }
+        if (i < n && text[i] == '"')
+        {
+            ++i;
+            const size_t start = i;
+            while (i < n && text[i] != '"')
+            {
+                ++i;
+            }
+            if (i > start)
+            {
+                out.push_back(text.substr(start, i - start));
+            }
+        }
+        pos = i;
+    }
+}
+
+void RunDdsProgramAndHeightmapTests(const std::filesystem::path &tmpDir)
+{
+    EditorAssetSource assets;
+    assets.AddDirectory(tmpDir.string());
+
+    Expect(BuildD3CompressedImageProgramDdsPath("heightmap(textures/test/ddsdemo_h.tga, 4)") ==
+               "dds/heightmap/textures/test/ddsdemo_h 4.dds",
+           "BuildD3CompressedImageProgramDdsPath canonical heightmap DDS path");
+    Expect(BuildD3CompressedImageProgramDdsPath(
+               "addnormals(textures/test/foo_local.tga, heightmap(textures/test/foo_h.tga, 3))") ==
+               "dds/addnormals/textures/test/foo_local heightmap/textures test foo_h 3.dds",
+           "BuildD3CompressedImageProgramDdsPath canonical addnormals DDS path");
+
+    const std::string heightExpr = "heightmap(textures/test/ddsdemo_h.tga, 4)";
+    const std::string heightDds = BuildD3CompressedImageProgramDdsPath(heightExpr);
+    const std::vector<uint8_t> heightDdsBytes =
+        BuildSyntheticDdsRgba32(4u, 4u, 12u, 34u, 56u, 255u);
+    Expect(WriteFileBytes(tmpDir / heightDds, heightDdsBytes.data(), heightDdsBytes.size()) &&
+               !assets.Exists("textures/test/ddsdemo_h.tga") &&
+               CanResolveD3ImageFromAssets(&assets, heightExpr),
+           "CanResolveD3ImageFromAssets falls back to precompressed heightmap DDS entry");
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    std::string resolved;
+    Expect(LoadD3ImageFromAssets(&assets, heightExpr, rgba, w, h, resolved) &&
+               w == 4u && h == 4u && resolved == heightDds && rgba.size() >= 64u &&
+               rgba[0] == 12u && rgba[1] == 34u && rgba[2] == 56u,
+           "LoadD3ImageFromAssets decodes DDS fallback when source .tga is missing");
+
+    const std::string addExpr =
+        "addnormals(textures/test/ddsadd_local.tga, heightmap(textures/test/ddsadd_h.tga, 3))";
+    const std::string addDds = BuildD3CompressedImageProgramDdsPath(addExpr);
+    const std::vector<uint8_t> addDdsBytes =
+        BuildSyntheticDdsRgba32(4u, 4u, 100u, 110u, 120u, 255u);
+    Expect(WriteFileBytes(tmpDir / addDds, addDdsBytes.data(), addDdsBytes.size()) &&
+               LoadD3ImageFromAssets(&assets, addExpr, rgba, w, h, resolved) &&
+               w == 4u && h == 4u && resolved == addDds,
+           "LoadD3ImageFromAssets decodes addnormals DDS fallback when leaves missing");
+
+    std::string hmPath;
+    Expect(ExtractD3HeightmapPath("heightmap(textures/test/foo_h.tga, 4)", hmPath) &&
+               hmPath == "textures/test/foo_h.tga",
+           "ExtractD3HeightmapPath extracts direct heightmap leaf");
+    Expect(ExtractD3HeightmapPath(
+               "addnormals(textures/test/foo_local.tga, heightmap(textures/test/foo_h.tga, 3))",
+               hmPath) && hmPath == "textures/test/foo_h.tga",
+           "ExtractD3HeightmapPath extracts nested addnormals heightmap leaf");
+    Expect(ExtractD3HeightmapPath(
+               "smoothnormals(addnormals(textures/test/foo_local.tga, heightmap(textures/test/foo_h.tga, 3)))",
+               hmPath) && hmPath == "textures/test/foo_h.tga",
+           "ExtractD3HeightmapPath descends through smoothnormals");
+    Expect(!ExtractD3HeightmapPath("heightmap(_flat, 4)", hmPath) &&
+               !ExtractD3HeightmapPath(
+                   "addnormals(textures/test/foo_local.tga, heightmap(_flat, 4))", hmPath) &&
+               !ExtractD3HeightmapPath("smoothnormals(textures/test/foo_local.tga)", hmPath),
+           "ExtractD3HeightmapPath ignores _flat and non-heightmap expressions");
+}
+
+void RunResolveDefaultPbrSyntheticTests(const std::filesystem::path &tmpDir)
+{
+    auto writeTga = [&](const char *relPath, uint8_t r, uint8_t g, uint8_t b) {
+        const std::vector<uint8_t> tga = BuildSyntheticSolidTga2x2(r, g, b);
+        WriteFileBytes(tmpDir / relPath, tga.data(), tga.size());
+    };
+    const std::vector<uint8_t> heightTgaFixed = BuildSyntheticHeightTga4x4();
+    writeTga("textures/test/pbr_std_d.tga", 180u, 180u, 180u);
+    writeTga("textures/test/pbr_std_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/pbr_std_s.tga", 10u, 220u, 10u);
+    WriteFileBytes(tmpDir / "textures/test/pbr_std_h.tga", heightTgaFixed.data(),
+                   heightTgaFixed.size());
+    writeTga("textures/test/pbr_direct_d.tga", 160u, 160u, 160u);
+    writeTga("textures/test/pbr_direct_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/pbr_direct_s.tga", 200u, 200u, 200u);
+    writeTga("textures/test/imp_d.tga", 150u, 150u, 150u);
+    writeTga("textures/test/imp_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/imp_s.tga", 210u, 210u, 210u);
+    WriteFileBytes(tmpDir / "textures/test/imp_h.tga", heightTgaFixed.data(),
+                   heightTgaFixed.size());
+    writeTga("textures/test/typo_d.tga", 140u, 140u, 140u);
+    writeTga("textures/test/typo_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/typo_d_s.tga", 230u, 230u, 230u);
+    writeTga("textures/test/broken_d.tga", 130u, 130u, 130u);
+    writeTga("textures/test/builtin_maps_d.tga", 135u, 135u, 135u);
+    writeTga("textures/test/emissive_d.tga", 145u, 145u, 145u);
+    writeTga("textures/test/emissive_glow.tga", 255u, 200u, 120u);
+    writeTga("textures/test/glass_panel_d.tga", 120u, 150u, 170u);
+    writeTga("textures/test/glass_panel_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/glass_panel_s.tga", 240u, 240u, 240u);
+    writeTga("textures/test/mirror_test_d.tga", 150u, 160u, 170u);
+    writeTga("textures/test/mirror_test_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/mirror_test_s.tga", 250u, 250u, 250u);
+    for (const char *stem : { "overlay_fx", "sky_test", "water_test", "nodraw_test" })
+    {
+        const std::string base = std::string("textures/test/") + stem;
+        writeTga((base + "_d.tga").c_str(), 150u, 150u, 150u);
+        writeTga((base + "_local.tga").c_str(), 128u, 128u, 255u);
+        writeTga((base + "_s.tga").c_str(), 230u, 230u, 230u);
+        WriteFileBytes(tmpDir / (base + "_h.tga"), heightTgaFixed.data(), heightTgaFixed.size());
+    }
+
+    const std::string mtrText = R"(
+textures/test/pbr_std
+{
+    diffusemap textures/test/pbr_std_d.tga
+    bumpmap addnormals(textures/test/pbr_std_local.tga, heightmap(textures/test/pbr_std_h.tga, 3))
+    specularmap textures/test/pbr_std_s.tga
+}
+
+textures/test/pbr_direct
+{
+    diffusemap textures/test/pbr_direct_d.tga
+    bumpmap textures/test/pbr_direct_local.tga
+    specularmap textures/test/pbr_direct_s.tga
+}
+
+textures/test/typo_mat
+{
+    diffusemap textures/test/typo_d.tga
+    bumpmap textures/test/nonexistent_bump.tga
+    specularmap textures/test/typo_d.tga_s.tga
+}
+
+textures/test/broken_mat
+{
+    diffusemap textures/test/broken_d.tga
+    bumpmap textures/test/broken_missing.tga
+    specularmap textures/test/broken_spec_missing.tga
+}
+
+textures/test/builtin_maps
+{
+    diffusemap textures/test/builtin_maps_d.tga
+    bumpmap _quadratic
+    specularmap _white
+}
+
+textures/test/emissive_mat
+{
+    diffusemap textures/test/emissive_d.tga
+    {
+        blend add
+        map textures/test/emissive_glow.tga
+    }
+}
+
+textures/test/glass_panel
+{
+    glass
+    translucent
+    diffusemap textures/test/glass_panel_d.tga
+    bumpmap textures/test/glass_panel_local.tga
+    specularmap textures/test/glass_panel_s.tga
+}
+
+textures/test/mirror_test
+{
+    mirror
+    diffusemap textures/test/mirror_test_d.tga
+    bumpmap textures/test/mirror_test_local.tga
+    specularmap textures/test/mirror_test_s.tga
+}
+
+textures/test/overlay_fx
+{
+    translucent
+    {
+        blend filter
+        map textures/test/overlay_fx_d.tga
+    }
+}
+
+textures/skies/pbr_sky
+{
+    diffusemap textures/test/sky_test_d.tga
+    bumpmap textures/test/sky_test_local.tga
+    specularmap textures/test/sky_test_s.tga
+}
+
+textures/test/water_pool
+{
+    water
+    diffusemap textures/test/water_test_d.tga
+    bumpmap textures/test/water_test_local.tga
+    specularmap textures/test/water_test_s.tga
+}
+
+textures/test/nodraw_test
+{
+    noDraw
+    diffusemap textures/test/nodraw_test_d.tga
+    bumpmap textures/test/nodraw_test_local.tga
+    specularmap textures/test/nodraw_test_s.tga
+}
+)";
+    WriteFileBytes(tmpDir / "materials/default_pbr.mtr", mtrText.data(), mtrText.size());
+
+    EditorAssetSource assets;
+    assets.AddDirectory(tmpDir.string());
+    D3MaterialLibrary matLib;
+    Expect(matLib.LoadFromAssets(&assets), "synthetic default PBR mtr library parsed");
+
+    auto expectAllResolvable = [&](const std::string &label, const std::string &n,
+                                   const std::string &h, const std::string &g) {
+        const bool ok = (n.empty() || CanResolveD3ImageFromAssets(&assets, n)) &&
+                        (h.empty() || CanResolveD3ImageFromAssets(&assets, h)) &&
+                        (g.empty() || CanResolveD3ImageFromAssets(&assets, g));
+        Expect(ok, label + " outputs only resolvable paths");
+    };
+
+    const D3MaterialDef *stdDef = matLib.Find("textures/test/pbr_std");
+    Expect(stdDef != nullptr, "synthetic standard PBR material parsed");
+    if (stdDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *stdDef, n, h, g);
+        Expect(n == "addnormals(textures/test/pbr_std_local.tga, heightmap(textures/test/pbr_std_h.tga, 3))" &&
+                   h == "textures/test/pbr_std_h.tga" && g == "textures/test/pbr_std_s.tga",
+               "ResolveD3DefaultPbrMaps resolves addnormals/heightmap/direct specular maps");
+        expectAllResolvable("pbr_std", n, h, g);
+
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, *stdDef, tex) && tex.width == 2u &&
+                   tex.height == 2u && tex.defaultNormalTexture == n &&
+                   tex.defaultHeightTexture == h && tex.defaultGlossTexture == g &&
+                   tex.roughnessMask.empty() && tex.metallicMask.empty(),
+               "BuildD3EditorTexture stores default PBR maps without legacy embedded masks");
+    }
+
+    const D3MaterialDef *directDef = matLib.Find("textures/test/pbr_direct");
+    if (directDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *directDef, n, h, g);
+        Expect(n == "textures/test/pbr_direct_local.tga" && h.empty() &&
+                   g == "textures/test/pbr_direct_s.tga",
+               "ResolveD3DefaultPbrMaps resolves direct _local + _s maps");
+        expectAllResolvable("pbr_direct", n, h, g);
+    }
+    else
+    {
+        Expect(false, "synthetic pbr_direct material parsed");
+    }
+
+    const D3MaterialDef implicitDef = matLib.ResolveOrImplicit("textures/test/imp_d");
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, implicitDef, n, h, g);
+        Expect(n == "textures/test/imp_local" && h == "textures/test/imp_h" &&
+                   g == "textures/test/imp_s",
+               "ResolveD3DefaultPbrMaps resolves implicit material <stem>_d + _local + _h + _s");
+        expectAllResolvable("implicit", n, h, g);
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, implicitDef, tex) && tex.width == 2u &&
+                   tex.defaultNormalTexture == "textures/test/imp_local" &&
+                   tex.defaultHeightTexture == "textures/test/imp_h" &&
+                   tex.defaultGlossTexture == "textures/test/imp_s",
+               "BuildD3EditorTexture resolves implicit material albedo and default PBR maps");
+    }
+
+    const D3MaterialDef *typoDef = matLib.Find("textures/test/typo_mat");
+    if (typoDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *typoDef, n, h, g);
+        Expect(n == "textures/test/typo_local" && h.empty() &&
+                   g == "textures/test/typo_d_s",
+               "ResolveD3DefaultPbrMaps falls back from broken bumpmap and repairs .tga_s.tga specular typo");
+        expectAllResolvable("typo_mat", n, h, g);
+    }
+    else
+    {
+        Expect(false, "synthetic typo_mat material parsed");
+    }
+
+    const D3MaterialDef *brokenDef = matLib.Find("textures/test/broken_mat");
+    if (brokenDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *brokenDef, n, h, g);
+        Expect(n.empty() && h.empty() && g.empty(),
+               "ResolveD3DefaultPbrMaps never returns nonexistent broken paths");
+    }
+    else
+    {
+        Expect(false, "synthetic broken_mat material parsed");
+    }
+
+    const D3MaterialDef *builtinDef = matLib.Find("textures/test/builtin_maps");
+    if (builtinDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *builtinDef, n, h, g);
+        Expect(n.empty() && h.empty() && g.empty(),
+               "ResolveD3DefaultPbrMaps rejects builtin _quadratic bump and _white specular");
+    }
+    else
+    {
+        Expect(false, "synthetic builtin_maps material parsed");
+    }
+
+    const D3MaterialDef *emissiveDef = matLib.Find("textures/test/emissive_mat");
+    if (emissiveDef)
+    {
+        EditorTexture builtTex;
+        EditorTexture defaultFields;
+        const bool built = BuildD3EditorTexture(&assets, *emissiveDef, builtTex);
+        const bool populated =
+            PopulateD3MaterialDefaults(&assets, "textures/test/emissive_mat", defaultFields);
+        Expect(built && populated && !builtTex.defaultEmissiveTexture.empty() &&
+                   builtTex.defaultEmissiveTexture == defaultFields.defaultEmissiveTexture &&
+                   builtTex.isEmissiveShader && defaultFields.isEmissiveShader,
+               "PopulateD3MaterialDefaults matches BuildD3EditorTexture defaultEmissiveTexture");
+    }
+    else
+    {
+        Expect(false, "synthetic emissive_mat material parsed");
+    }
+
+    const D3MaterialDef *glassDef = matLib.Find("textures/test/glass_panel");
+    if (glassDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *glassDef, n, h, g);
+        Expect(glassDef->isGlass && n == "textures/test/glass_panel_local.tga" &&
+                   h.empty() && g.empty(),
+               "ResolveD3DefaultPbrMaps glass keeps normal only and skips gloss");
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, *glassDef, tex) &&
+                   !tex.defaultNormalTexture.empty() && tex.defaultGlossTexture.empty(),
+               "BuildD3EditorTexture glass sets normal default and empty gloss");
+    }
+    else
+    {
+        Expect(false, "synthetic glass_panel material parsed");
+    }
+
+    const D3MaterialDef *mirrorDef = matLib.Find("textures/test/mirror_test");
+    if (mirrorDef)
+    {
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *mirrorDef, n, h, g);
+        Expect(mirrorDef->isMirror && n == "textures/test/mirror_test_local.tga" &&
+                   g.empty(),
+               "ResolveD3DefaultPbrMaps mirror keeps normal and skips gloss");
+        EditorTexture tex;
+        Expect(BuildD3EditorTexture(&assets, *mirrorDef, tex) && tex.isMirrorShader &&
+                   !tex.defaultNormalTexture.empty() && tex.defaultGlossTexture.empty(),
+               "BuildD3EditorTexture mirror sets isMirrorShader and empty gloss");
+    }
+    else
+    {
+        Expect(false, "synthetic mirror_test material parsed");
+    }
+
+    struct SkipCase
+    {
+        const char *name;
+        const char *assetStem;
+    };
+    const SkipCase skipCases[] = {
+        { "textures/test/overlay_fx", "overlay_fx" },
+        { "textures/skies/pbr_sky", "sky_test" },
+        { "textures/test/water_pool", "water_test" },
+        { "textures/test/nodraw_test", "nodraw_test" },
+    };
+    for (const SkipCase &sc : skipCases)
+    {
+        const D3MaterialDef *def = matLib.Find(sc.name);
+        if (!def)
+        {
+            Expect(false, std::string("synthetic skip material parsed: ") + sc.name);
+            continue;
+        }
+        std::string n, h, g;
+        ResolveD3DefaultPbrMaps(&assets, *def, n, h, g);
+        const std::string localFile = std::string("textures/test/") + sc.assetStem + "_local";
+        Expect(n.empty() && h.empty() && g.empty() &&
+                   CanResolveD3ImageFromAssets(&assets, localFile),
+               std::string("ResolveD3DefaultPbrMaps skips ") + sc.name);
+    }
+
+    EditorTexture defaults;
+    Expect(PopulateD3MaterialDefaults(&assets, "textures/test/pbr_std", defaults) &&
+               defaults.defaultNormalTexture ==
+                   "addnormals(textures/test/pbr_std_local.tga, heightmap(textures/test/pbr_std_h.tga, 3))" &&
+               defaults.defaultHeightTexture == "textures/test/pbr_std_h.tga" &&
+               defaults.defaultGlossTexture == "textures/test/pbr_std_s.tga",
+           "PopulateD3MaterialDefaults fills standard material defaults without decoding albedo");
+    Expect(PopulateD3MaterialDefaults(&assets, "textures/test/mirror_test", defaults) &&
+               defaults.isMirrorShader && defaults.defaultGlossTexture.empty(),
+           "PopulateD3MaterialDefaults mirrors isMirrorShader and empty gloss");
+}
+
+void RunEditorRuntimeDefaultPbrTests(const std::filesystem::path &tmpDir)
+{
+    auto writeTga = [&](const char *relPath, uint8_t r, uint8_t g, uint8_t b) {
+        const std::vector<uint8_t> tga = BuildSyntheticSolidTga2x2(r, g, b);
+        WriteFileBytes(tmpDir / relPath, tga.data(), tga.size());
+    };
+    writeTga("textures/test/rt_absent_d.tga", 170u, 170u, 170u);
+    writeTga("textures/test/rt_absent_local.tga", 128u, 128u, 255u);
+    writeTga("textures/test/rt_absent_h.tga", 100u, 100u, 100u);
+    writeTga("textures/test/rt_absent_s.tga", 200u, 200u, 200u);
+    writeTga("textures/test/deferred_tex.tga", 190u, 190u, 190u);
+    writeTga("textures/test/rt_tex.tga", 180u, 180u, 180u);
+
+    EditorAssetSource assets;
+    assets.AddDirectory(tmpDir.string());
+
+    EditorSceneRuntime rt;
+    rt.scene.usesExternalLightingModel = true;
+    auto addSceneMaterial = [&](const std::string &name, const std::string &normal,
+                                const std::string &height, const std::string &gloss, bool mirror) {
+        EditorTexture tex;
+        tex.name = name;
+        tex.width = 2u;
+        tex.height = 2u;
+        tex.rgba.assign(16u, 255u);
+        tex.defaultNormalTexture = normal;
+        tex.defaultHeightTexture = height;
+        tex.defaultGlossTexture = gloss;
+        tex.isMirrorShader = mirror;
+        const int32_t idx = static_cast<int32_t>(rt.scene.textures.size());
+        rt.scene.textures.push_back(std::move(tex));
+        EditorSurface surf;
+        surf.textureName = name;
+        surf.texture = idx;
+        rt.scene.surfaces.push_back(std::move(surf));
+    };
+    addSceneMaterial("textures/test/std_mtr", "textures/test/n1", "textures/test/h1",
+                     "textures/test/g1", false);
+    addSceneMaterial("textures/test/cleared_mtr", "textures/test/n2", "textures/test/h2",
+                     "textures/test/g2", false);
+    addSceneMaterial("textures/test/gloss_off_mtr", "textures/test/n3", "textures/test/h3",
+                     "textures/test/g3", false);
+    addSceneMaterial("textures/test/mirror_mtr", "textures/test/n4", "textures/test/h4",
+                     "textures/test/g4", true);
+    rt.materials.Rebuild(rt.scene);
+
+    const EditorMaterialParams stdDefaults = rt.DefaultMaterialParamsFor("textures/test/std_mtr");
+    Expect(stdDefaults.normalTexture == "textures/test/n1" &&
+               stdDefaults.heightTexture == "textures/test/h1" &&
+               stdDefaults.glossTexture == "textures/test/g1" && stdDefaults.glossEnabled &&
+               stdDefaults.bumpScale == 1.0f && stdDefaults.parallaxScale == 0.0f,
+           "DefaultMaterialParamsFor seeds normal/height/gloss defaults from scene textures");
+    const EditorMaterialParams mirrorDefaults =
+        rt.DefaultMaterialParamsFor("textures/test/mirror_mtr");
+    Expect(mirrorDefaults.mirror, "DefaultMaterialParamsFor seeds mirror default from EditorTexture");
+
+    const EditorMaterialParams absentDefaults =
+        rt.DefaultMaterialParamsFor("textures/test/rt_absent_d", &assets);
+    Expect(absentDefaults.normalTexture == "textures/test/rt_absent_local" &&
+               absentDefaults.heightTexture == "textures/test/rt_absent_h" &&
+               absentDefaults.glossTexture == "textures/test/rt_absent_s" &&
+               absentDefaults.glossEnabled,
+           "DefaultMaterialParamsFor uses populateMaterialDefaults when material absent from scene.textures");
+    rt.scene.usesExternalLightingModel = false;
+    const EditorMaterialParams noExtDefaults =
+        rt.DefaultMaterialParamsFor("textures/test/rt_absent_d", &assets);
+    Expect(noExtDefaults.normalTexture == "textures/test/rt_absent_local" &&
+               noExtDefaults.heightTexture == "textures/test/rt_absent_h" &&
+               noExtDefaults.glossTexture == "textures/test/rt_absent_s",
+           "DefaultMaterialParamsFor applies adapter PBR defaults without external lighting model");
+    rt.scene.usesExternalLightingModel = true;
+
+    const std::string yaml = R"(qray_materials:
+  - name: textures/test/std_mtr
+    is_light: true
+  - name: textures/test/cleared_mtr
+    texture_normals: NONE
+    texture_height: NONE
+    texture_gloss: NONE
+  - name: textures/test/gloss_off_mtr
+    gloss_enabled: false
+  - name: textures/test/rt_absent_d
+    is_light: true
+)";
+    EditorMaterialsDocument doc;
+    Expect(doc.LoadFromText(yaml), "load synthetic default PBR qray_materials yaml");
+    rt.ApplyMaterialsDocuments(doc, nullptr, nullptr, nullptr, &assets);
+
+    const int32_t stdIdx = rt.materials.IndexOf("textures/test/std_mtr");
+    if (stdIdx >= 0)
+    {
+        const EditorMaterialParams &p = rt.materials.At(static_cast<size_t>(stdIdx));
+        Expect(p.luma && p.normalTexture == "textures/test/n1" &&
+                   p.heightTexture == "textures/test/h1" &&
+                   p.glossTexture == "textures/test/g1" && p.glossEnabled,
+               "ApplyMaterialsDocuments partial YAML is_light preserves default normal/height/gloss");
+    }
+    else
+    {
+        Expect(false, "std_mtr entry exists in runtime material table");
+    }
+
+    const int32_t clearedIdx = rt.materials.IndexOf("textures/test/cleared_mtr");
+    if (clearedIdx >= 0)
+    {
+        const EditorMaterialParams &p = rt.materials.At(static_cast<size_t>(clearedIdx));
+        Expect(p.normalTexture.empty() && p.heightTexture.empty() && p.glossTexture.empty() &&
+                   !p.glossEnabled,
+               "ApplyMaterialsDocuments texture_normals/height/gloss NONE clears defaults");
+    }
+    else
+    {
+        Expect(false, "cleared_mtr entry exists in runtime material table");
+    }
+
+    const int32_t glossOffIdx = rt.materials.IndexOf("textures/test/gloss_off_mtr");
+    if (glossOffIdx >= 0)
+    {
+        const EditorMaterialParams &p = rt.materials.At(static_cast<size_t>(glossOffIdx));
+        Expect(p.glossTexture == "textures/test/g3" && !p.glossEnabled,
+               "ApplyMaterialsDocuments explicit gloss_enabled: false disables default gloss");
+    }
+    else
+    {
+        Expect(false, "gloss_off_mtr entry exists in runtime material table");
+    }
+
+    EditorSceneRuntime dynRt;
+    dynRt.scene.usesExternalLightingModel = true;
+    const EditorDynamicMaterialResult dyn =
+        dynRt.ResolveDynamicMaterial(nullptr, assets, "textures/test/rt_absent_d", &doc, nullptr);
+    Expect(dyn.hasAuthoredOverride && dyn.params.luma &&
+               dyn.params.normalTexture == "textures/test/rt_absent_local" &&
+               dyn.params.heightTexture == "textures/test/rt_absent_h" &&
+               dyn.params.glossTexture == "textures/test/rt_absent_s" &&
+               dyn.params.glossEnabled,
+           "ResolveDynamicMaterial seeds absent material defaults before partial YAML override");
+
+    EditorSceneRuntime dynDefaultRt;
+    dynDefaultRt.scene.usesExternalLightingModel = true;
+    const EditorDynamicMaterialResult dynDefault = dynDefaultRt.ResolveDynamicMaterial(
+        nullptr, assets, "textures/test/rt_absent_d", nullptr, nullptr);
+    Expect(!dynDefault.hasAuthoredOverride &&
+               dynDefault.params.normalTexture == "textures/test/rt_absent_local" &&
+               dynDefault.params.heightTexture == "textures/test/rt_absent_h" &&
+               dynDefault.params.glossTexture == "textures/test/rt_absent_s",
+           "ResolveDynamicMaterial absent material inherits defaults via populateMaterialDefaults");
+
+    EditorSceneRuntime texRt;
+    const int32_t deferredIdx =
+        texRt.ResolveOrLoadTexture(nullptr, assets, "textures/test/deferred_tex", false);
+    Expect(deferredIdx >= 0 && static_cast<size_t>(deferredIdx) < texRt.scene.textures.size() &&
+               texRt.scene.textures[static_cast<size_t>(deferredIdx)].gpuPoolDeferred &&
+               static_cast<size_t>(deferredIdx) < texRt.textureMaterials.size() &&
+               texRt.textureMaterials[static_cast<size_t>(deferredIdx)] == QR_NO_MATERIAL,
+           "ResolveOrLoadTexture(..., false) loads pixels and defers GPU pool material");
+    const int32_t deferredAgain =
+        texRt.ResolveOrLoadTexture(nullptr, assets, "textures/test/deferred_tex", true);
+    Expect(deferredAgain == deferredIdx &&
+               texRt.scene.textures[static_cast<size_t>(deferredIdx)].gpuPoolDeferred,
+           "ResolveOrLoadTexture retry with null instance keeps deferred material safely");
+    const int32_t immediateIdx =
+        texRt.ResolveOrLoadTexture(nullptr, assets, "textures/test/rt_tex", true);
+    Expect(immediateIdx >= 0 &&
+               static_cast<size_t>(immediateIdx) < texRt.scene.textures.size() &&
+               !texRt.scene.textures[static_cast<size_t>(immediateIdx)].gpuPoolDeferred,
+           "ResolveOrLoadTexture(..., true) does not mark newly loaded texture deferred");
+}
+
+void RunDefaultPbrMaterialPolicyTests()
+{
+    std::cout << "=== Default PBR Material Pass-Through Policy Tests ===\n";
+    EditorMaterialParams defaultGloss{};
+    defaultGloss.glossEnabled = true;
+    defaultGloss.glossTexture = "textures/test/pbr_std_s.tga";
+    defaultGloss.metalnessFactor = 0.0f;
+    defaultGloss.roughnessOverride = -1.0f;
+    defaultGloss.mirror = false;
+
+    QrGeometryUploadInfo upload{};
+    ApplyEditorMaterial(defaultGloss, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE &&
+               (upload.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT) == 0u,
+           "ApplyEditorMaterial keeps Doom 3 default dielectric glossTexture opaque (no MIRROR promotion)");
+
+    EditorMaterialParams mirrorParams = defaultGloss;
+    mirrorParams.mirror = true;
+    upload = {};
+    ApplyEditorMaterial(mirrorParams, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR &&
+               (upload.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT) != 0u,
+           "ApplyEditorMaterial mirror=true promotes to MIRROR");
+
+    EditorMaterialParams lowRoughness = defaultGloss;
+    lowRoughness.roughnessOverride = 0.01f;
+    upload = {};
+    ApplyEditorMaterial(lowRoughness, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR,
+           "ApplyEditorMaterial authored roughness_override < 0.02 promotes to MIRROR");
+
+    EditorMaterialParams metallicGloss = defaultGloss;
+    metallicGloss.metalnessFactor = 0.5f;
+    upload = {};
+    ApplyEditorMaterial(metallicGloss, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR,
+           "ApplyEditorMaterial authored metallic gloss texture promotes to MIRROR");
+
+    EditorMaterialParams colorGloss = defaultGloss;
+    colorGloss.glossTexture.clear();
+    colorGloss.hasColorGloss = true;
+    colorGloss.glossBlocks.push_back(EditorGlossBlock{});
+    upload = {};
+    ApplyEditorMaterial(colorGloss, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+    Expect(upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR,
+           "ApplyEditorMaterial authored color-gloss block promotes to MIRROR");
+}
+
+void RunDefaultPbrSyntheticSuite()
+{
+    std::cout << "=== Default PBR Map & DDS Fallback Synthetic Tests ===\n";
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "qray_d3_default_pbr_synth_tmp";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+    RunDdsProgramAndHeightmapTests(tmpDir);
+    RunResolveDefaultPbrSyntheticTests(tmpDir);
+    RunEditorRuntimeDefaultPbrTests(tmpDir);
+    std::filesystem::remove_all(tmpDir, ec);
+    RunDefaultPbrMaterialPolicyTests();
+}
+
 void RunSyntheticTests()
 {
     std::cout << "=== Synthetic Parity Tests ===\n";
@@ -687,21 +1493,11 @@ nodes { 1
     Expect(caulk.IsHelperNoDraw(), "caulk classified as helper noDraw");
     {
         EditorTexture metalTex;
-        bool hasNonZeroMetal = false;
-        if (BuildD3EditorTexture(&assets, metal, metalTex) &&
-            metalTex.metallicMask.size() == size_t(metalTex.width) * metalTex.height &&
-            metalTex.roughnessMask.size() == size_t(metalTex.width) * metalTex.height)
-        {
-            for (uint8_t m : metalTex.metallicMask)
-            {
-                if (m > 0u)
-                {
-                    hasNonZeroMetal = true;
-                    break;
-                }
-            }
-        }
-        Expect(hasNonZeroMetal, "BuildD3EditorTexture populates roughnessMask & metallicMask from specularMap");
+        const bool built = BuildD3EditorTexture(&assets, metal, metalTex);
+        Expect(built && !metalTex.defaultGlossTexture.empty() &&
+                   metalTex.roughnessMask.empty() && metalTex.metallicMask.empty() &&
+                   CanResolveD3ImageFromAssets(&assets, metalTex.defaultGlossTexture),
+               "BuildD3EditorTexture populates defaultGlossTexture from specularMap without embedded masks");
     }
 
     // Test preview models via SDK entry point
@@ -1989,6 +2785,364 @@ void RunRealSuitWindingChecks(const EditorAssetSource &assets)
            "real #12 suit.md5mesh backSided & twoSided preserve consistent manifold volumes");
 }
 
+void RunRealDefaultPbrMapChecks(EditorAssetSource &assets, const D3MaterialLibrary &matLib)
+{
+    std::cout << "\n=== Real Doom 3 Default PBR Map Checks ===\n";
+
+    const std::string betrugerExpr =
+        "addnormals(models/characters/betruger/betruger_local.tga, heightmap(models/characters/betruger/betruger_h.tga, 3))";
+    const std::string betrugerDds = BuildD3CompressedImageProgramDdsPath(betrugerExpr);
+    Expect(betrugerDds ==
+                   "dds/addnormals/models/characters/betruger/betruger_local heightmap  models characters betruger betruger_h 3.dds" &&
+               assets.Exists(betrugerDds),
+           "BuildD3CompressedImageProgramDdsPath matches real pk4 dds/addnormals entry");
+    const std::string heightmapExpr = "heightmap(textures/base_floor/conc_panel02_h.tga, 4)";
+    const std::string heightmapDds = BuildD3CompressedImageProgramDdsPath(heightmapExpr);
+    Expect(heightmapDds == "dds/heightmap/textures/base_floor/conc_panel02_h 4.dds" &&
+               assets.Exists(heightmapDds),
+           "BuildD3CompressedImageProgramDdsPath matches real pk4 dds/heightmap entry");
+
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    std::string resolved;
+    Expect(LoadD3ImageFromAssets(&assets, betrugerDds, rgba, w, h, resolved) && w > 0u &&
+               h > 0u,
+           "LoadD3ImageFromAssets decodes real pk4 dds/addnormals DDS");
+    Expect(LoadD3ImageFromAssets(&assets, heightmapDds, rgba, w, h, resolved) && w > 0u &&
+               h > 0u,
+           "LoadD3ImageFromAssets decodes real pk4 dds/heightmap DDS");
+
+    std::string extractedHeight;
+    Expect(ExtractD3HeightmapPath(betrugerExpr, extractedHeight) &&
+               extractedHeight == "models/characters/betruger/betruger_h.tga",
+           "ExtractD3HeightmapPath extracts real betruger heightmap leaf");
+    Expect(!ExtractD3HeightmapPath("heightmap(_flat, 4)", extractedHeight),
+           "ExtractD3HeightmapPath ignores real _flat heightmap");
+
+    auto allResolvable = [&](const std::string &n, const std::string &ht, const std::string &g) {
+        return (n.empty() || CanResolveD3ImageFromAssets(&assets, n)) &&
+               (ht.empty() || CanResolveD3ImageFromAssets(&assets, ht)) &&
+               (g.empty() || CanResolveD3ImageFromAssets(&assets, g));
+    };
+
+    const D3MaterialDef *betruger = matLib.Find("models/characters/betruger/betruger");
+    Expect(betruger != nullptr, "real character material betruger parsed");
+    if (betruger)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *betruger, n, ht, g);
+        Expect(n.find("betruger_local") != std::string::npos &&
+                   ht.find("betruger_h") != std::string::npos &&
+                   g.find("betruger_s") != std::string::npos && allResolvable(n, ht, g),
+               "real betruger resolves normal/height/gloss default PBR maps");
+    }
+
+    const D3MaterialDef *lfwall = matLib.Find("textures/alphalabs/a_lfwall21b");
+    Expect(lfwall != nullptr, "real wall material a_lfwall21b parsed");
+    if (lfwall)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *lfwall, n, ht, g);
+        Expect(n == "textures/base_wall/lfwall21_local" &&
+                   g == "textures/alphalabs/a_lfwall21b_s" && allResolvable(n, ht, g),
+               "real a_lfwall21b resolves explicit local + companion specular map");
+    }
+
+    const D3MaterialDef mirrorDef = matLib.ResolveOrImplicit("textures/common/mirror");
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, mirrorDef, n, ht, g);
+        Expect(mirrorDef.isMirror && g.empty() && allResolvable(n, ht, g),
+               "real textures/common/mirror skips gloss default");
+    }
+
+    const D3MaterialDef cacoDef = matLib.ResolveOrImplicit("models/monsters/cacodemon/cacodemon");
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, cacoDef, n, ht, g);
+        Expect(!n.empty() && !ht.empty() && !g.empty() && allResolvable(n, ht, g),
+               "real cacodemon character resolves normal/height/gloss defaults");
+    }
+
+    const D3MaterialDef *typoDef = matLib.Find("textures/base_floor/floorpgratedirt");
+    if (typoDef)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *typoDef, n, ht, g);
+        Expect(g != "textures/base_floor/floorpgratedirt.tga_s.tga" && allResolvable(n, ht, g),
+               "real floorpgratedirt typo path never returns nonexistent texture");
+    }
+    else
+    {
+        Expect(false, "real floorpgratedirt material parsed");
+    }
+
+    const D3MaterialDef *monkeyDef = matLib.Find("models/mapobjects/filler/monkeywrench");
+    if (monkeyDef)
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *monkeyDef, n, ht, g);
+        Expect(g.empty() && ht.empty() && n.find("monkeywrench_local") != std::string::npos &&
+                   allResolvable(n, ht, g),
+               "real monkeywrench rejects builtin _white specular and keeps local normal only");
+    }
+    else
+    {
+        Expect(false, "real monkeywrench material parsed");
+    }
+
+    for (const char *skipName :
+         { "textures/skies/marssky", "textures/common/caulk", "textures/common/nodraw" })
+    {
+        const D3MaterialDef *def = matLib.Find(skipName);
+        if (!def)
+        {
+            continue;
+        }
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *def, n, ht, g);
+        Expect(n.empty() && ht.empty() && g.empty(),
+               std::string("real material skips default PBR maps: ") + skipName);
+    }
+
+    EditorTexture defaultFields;
+    Expect(PopulateD3MaterialDefaults(&assets, "models/characters/betruger/betruger",
+                                      defaultFields) &&
+               defaultFields.defaultNormalTexture.find("betruger_local") != std::string::npos &&
+               defaultFields.defaultHeightTexture.find("betruger_h") != std::string::npos &&
+               defaultFields.defaultGlossTexture.find("betruger_s") != std::string::npos,
+           "PopulateD3MaterialDefaults resolves real betruger defaults");
+
+    const D3MaterialDef *realEmissiveDef = matLib.Find("textures/base_light/sterlightdecal");
+    if (realEmissiveDef)
+    {
+        EditorTexture builtEmissive;
+        EditorTexture defaultEmissive;
+        Expect(BuildD3EditorTexture(&assets, *realEmissiveDef, builtEmissive) &&
+                   PopulateD3MaterialDefaults(&assets, "textures/base_light/sterlightdecal",
+                                              defaultEmissive) &&
+                   !builtEmissive.defaultEmissiveTexture.empty() &&
+                   builtEmissive.defaultEmissiveTexture == defaultEmissive.defaultEmissiveTexture &&
+                   builtEmissive.isEmissiveShader == defaultEmissive.isEmissiveShader &&
+                   builtEmissive.isMirrorShader == defaultEmissive.isMirrorShader,
+               "PopulateD3MaterialDefaults matches BuildD3EditorTexture on real emissive material");
+    }
+    else
+    {
+        Expect(false, "real emissive material sterlightdecal parsed");
+    }
+
+    std::vector<EditorAssetCatalogEntry> mtrFiles;
+    assets.ListFilesWithPrefixAndExtension("materials/", ".mtr", mtrFiles);
+    std::unordered_set<std::string> seenNames;
+    std::vector<std::string> shaderNames;
+    for (const EditorAssetCatalogEntry &entry : mtrFiles)
+    {
+        std::vector<uint8_t> bytes;
+        if (!assets.ReadFile(entry.path, bytes) || bytes.empty())
+        {
+            continue;
+        }
+        const std::string text(bytes.begin(), bytes.end());
+        std::vector<std::string> found;
+        CollectMtrShaderNames(text, found);
+        for (const std::string &name : found)
+        {
+            const std::string lower = ToLowerAsciiStr(name);
+            if (seenNames.insert(lower).second)
+            {
+                shaderNames.push_back(lower);
+            }
+        }
+    }
+
+    size_t checked = 0;
+    size_t eligible = 0;
+    size_t withNormal = 0;
+    size_t withHeight = 0;
+    size_t withGloss = 0;
+    size_t invalid = 0;
+    std::string firstInvalid;
+    for (const std::string &name : shaderNames)
+    {
+        const D3MaterialDef *def = matLib.Find(name);
+        if (!def)
+        {
+            continue;
+        }
+        ++checked;
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, *def, n, ht, g);
+        auto checkOutput = [&](const std::string &path) {
+            if (!path.empty() && !CanResolveD3ImageFromAssets(&assets, path))
+            {
+                ++invalid;
+                if (firstInvalid.empty())
+                {
+                    firstInvalid = name + " -> " + path;
+                }
+            }
+        };
+        checkOutput(n);
+        checkOutput(ht);
+        checkOutput(g);
+        const bool skipped = def->IsOverlayOnly() || def->IsHelperNoDraw() || def->isSky ||
+                             def->isWater || def->isFogLight || def->isBlendLight ||
+                             def->isAmbientLight;
+        if (skipped)
+        {
+            continue;
+        }
+        ++eligible;
+        if (!n.empty())
+        {
+            ++withNormal;
+        }
+        if (!ht.empty())
+        {
+            ++withHeight;
+        }
+        if (!g.empty() && !def->isGlass && !def->isMirror)
+        {
+            ++withGloss;
+        }
+    }
+    std::cout << "  Real MTR shaders: total=" << shaderNames.size() << " parsed=" << checked
+              << " eligible=" << eligible << " normal=" << withNormal
+              << " height=" << withHeight << " gloss=" << withGloss
+              << " invalid=" << invalid;
+    if (!firstInvalid.empty())
+    {
+        std::cout << " firstInvalid=" << firstInvalid;
+    }
+    std::cout << "\n";
+    Expect(checked > 1000u && eligible > 500u && invalid == 0u,
+           "real all-mtr ResolveD3DefaultPbrMaps returns only resolvable paths");
+
+    const D3MaterialDef bulbDef = matLib.ResolveOrImplicit("models/items/flashlight/bulb");
+    {
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, bulbDef, n, ht, g);
+        Expect(bulbDef.isImplicitFallback && n.empty() && ht.empty() && g.empty() &&
+                   CanResolveD3ImageFromAssets(&assets, "models/items/flashlight/bulb"),
+               "real implicit md5mesh material without .mtr resolves albedo and leaves N/H/G empty");
+    }
+
+    std::unordered_set<std::string> coverageNamesSet;
+    std::vector<std::string> coverageNames;
+    auto addCoverageName = [&](const std::string &raw) {
+        const std::string norm = NormalizeD3MaterialName(raw);
+        if (!norm.empty() && coverageNamesSet.insert(norm).second)
+        {
+            coverageNames.push_back(norm);
+        }
+    };
+
+    std::vector<uint8_t> marsBytes;
+    EditorScene marsScene;
+    EditorSceneLoadOptions marsOpts;
+    marsOpts.assets = &assets;
+    marsOpts.includeInlineSubmodels = false;
+    marsOpts.parseBspLights = false;
+    std::string marsErr;
+    const bool marsLoaded =
+        assets.ReadFile("maps/game/mars_city1.proc", marsBytes) &&
+        LoadD3ProcSceneMemory(marsBytes, "maps/game/mars_city1.proc", marsScene, marsErr,
+                              marsOpts);
+    Expect(marsLoaded && !marsScene.surfaces.empty(),
+           "real mars_city1 scene loaded for default PBR coverage");
+    if (marsLoaded)
+    {
+        for (const EditorSurface &surf : marsScene.surfaces)
+        {
+            addCoverageName(surf.textureName);
+        }
+    }
+
+    std::vector<EditorAssetCatalogEntry> md5Files;
+    assets.ListFilesWithPrefixAndExtension("models/", ".md5mesh", md5Files);
+    for (const EditorAssetCatalogEntry &entry : md5Files)
+    {
+        std::vector<uint8_t> bytes;
+        if (!assets.ReadFile(entry.path, bytes) || bytes.empty())
+        {
+            continue;
+        }
+        std::vector<std::string> meshShaders;
+        CollectMd5MeshShaderNames(std::string(bytes.begin(), bytes.end()), meshShaders);
+        for (const std::string &name : meshShaders)
+        {
+            addCoverageName(name);
+        }
+    }
+
+    size_t covEligible = 0;
+    size_t covNormal = 0;
+    size_t covHeight = 0;
+    size_t covGlossEligible = 0;
+    size_t covGloss = 0;
+    size_t covInvalid = 0;
+    std::string covFirstInvalid;
+    for (const std::string &name : coverageNames)
+    {
+        const D3MaterialDef def = matLib.ResolveOrImplicit(name);
+        const bool skipped = def.IsOverlayOnly() || def.IsHelperNoDraw() || def.isSky ||
+                             def.isWater || def.isFogLight || def.isBlendLight ||
+                             def.isAmbientLight;
+        if (skipped)
+        {
+            continue;
+        }
+        std::string n, ht, g;
+        ResolveD3DefaultPbrMaps(&assets, def, n, ht, g);
+        auto checkOutput = [&](const std::string &path) {
+            if (!path.empty() && !CanResolveD3ImageFromAssets(&assets, path))
+            {
+                ++covInvalid;
+                if (covFirstInvalid.empty())
+                {
+                    covFirstInvalid = name + " -> " + path;
+                }
+            }
+        };
+        checkOutput(n);
+        checkOutput(ht);
+        checkOutput(g);
+        ++covEligible;
+        if (!n.empty())
+        {
+            ++covNormal;
+        }
+        if (!ht.empty())
+        {
+            ++covHeight;
+        }
+        if (!def.isGlass && !def.isMirror)
+        {
+            ++covGlossEligible;
+            if (!g.empty())
+            {
+                ++covGloss;
+            }
+        }
+    }
+    std::cout << "  Real map+md5mesh materials: names=" << coverageNames.size()
+              << " eligible=" << covEligible << " normal=" << covNormal
+              << " height=" << covHeight << " gloss=" << covGloss << "/"
+              << covGlossEligible << " invalid=" << covInvalid;
+    if (!covFirstInvalid.empty())
+    {
+        std::cout << " firstInvalid=" << covFirstInvalid;
+    }
+    std::cout << "\n";
+    Expect(covEligible > 300u && covInvalid == 0u,
+           "real mars_city1+md5mesh ResolveD3DefaultPbrMaps outputs all pass CanResolveD3ImageFromAssets");
+    Expect(covEligible > 300u && covNormal * 100u >= covEligible * 85u,
+           "real mars_city1+md5mesh normal map coverage >= 85% of eligible materials");
+    Expect(covGlossEligible > 300u && covGloss * 100u >= covGlossEligible * 85u,
+           "real mars_city1+md5mesh gloss map coverage >= 85% of eligible materials");
+}
+
 void RunRealDoom3Checks()
 {
     const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
@@ -2037,8 +3191,32 @@ void RunRealDoom3Checks()
                "Doom 3 pure additive textures/particles/duffybolt3 classified as overlay-only");
         Expect(bulb03 && bulb03->isLightFixtureNoShadow,
                "Doom 3 textures/base_light/bulb03 classified as isLightFixtureNoShadow");
+        const D3MaterialDef *vpstatic = matLib->Find("textures/sfx/vpstatic");
+        Expect(vpstatic && vpstatic->hasCurrentRenderStage && vpstatic->IsCurrentRenderDistortionOnly(),
+               "Doom 3 textures/sfx/vpstatic classified as IsCurrentRenderDistortionOnly (no purple overlay)");
+        const D3MaterialDef *sharprockLava = matLib->Find("textures/rock/sharprocklava");
+        const D3MaterialDef *lavaTrimDecal = matLib->Find("textures/decals/lava_trim");
+        const D3MaterialDef *slimeStainDecal = matLib->Find("textures/decals/mcu_slimestain");
+        const D3MaterialDef *bloodWaterParticles = matLib->Find("textures/particles/bloodwater");
+        const D3MaterialDef *lavaBallsModel = matLib->Find("models/mapobjects/lavaballs/oneball");
+        const D3MaterialDef *slimeWall = matLib->Find("textures/hell/slime_dblood_wall01");
+        const D3MaterialDef *lfWallLava = matLib->Find("textures/hell/lfwall27alava");
+        const D3MaterialDef *realHellLava = matLib->Find("textures/hell/lava1");
+        const D3MaterialDef *realHellSlime = matLib->Find("textures/hell/slime");
+        Expect(sharprockLava && !sharprockLava->isLava && !sharprockLava->isWater &&
+                   lavaTrimDecal && !lavaTrimDecal->isLava && !lavaTrimDecal->isWater &&
+                   slimeStainDecal && !slimeStainDecal->isSlime && !slimeStainDecal->isWater &&
+                   bloodWaterParticles && !bloodWaterParticles->isWater &&
+                   lavaBallsModel && !lavaBallsModel->isLava && !lavaBallsModel->isWater &&
+                   slimeWall && !slimeWall->isSlime && !slimeWall->isWater &&
+                   lfWallLava && !lfWallLava->isLava && !lfWallLava->isWater,
+               "Doom 3 solid rocks/decals/particles/models/walls not misclassified as liquids");
+        Expect(realHellLava && realHellLava->isLava && realHellLava->isWater &&
+                   realHellSlime && realHellSlime->isSlime && realHellSlime->isWater,
+               "Doom 3 real textures/hell/lava1 and textures/hell/slime stay classified as liquids");
         RunRealMirrorAndGlassMaterialChecks(*matLib);
         RunRealBurnawayFanventBioscannerChecks(assets, *matLib);
+        RunRealDefaultPbrMapChecks(assets, *matLib);
     }
 
     std::vector<EditorAssetCatalogEntry> lwoModels, aseModels;
@@ -2112,6 +3290,11 @@ void RunRealDoom3Checks()
         Expect(scene.lights.empty(), std::string(mapRel) + " parseBspLights=false -> 0 lights");
         Expect(scene.hasCamera, std::string(mapRel) + " has spawn camera");
 
+        const size_t clusterCount = scene.worldClusters.mins.size();
+        const size_t expectedSkyVisBytes = (clusterCount + 7u) / 8u;
+        Expect(scene.worldClusters.skyVis.size() == expectedSkyVisBytes,
+               std::string(mapRel) + " skyVis packed as 1-bit-per-cluster bitset ((N+7)/8 bytes)");
+
         if (std::string(mapRel) == "maps/game/admin.proc")
         {
             const bool zeroSkyVis = std::all_of(scene.worldClusters.skyVis.begin(),
@@ -2129,17 +3312,27 @@ void RunRealDoom3Checks()
                 (spawnLeaf > 0 && static_cast<size_t>(spawnLeaf) < scene.worldClusters.leafCluster.size())
                     ? scene.worldClusters.leafCluster[static_cast<size_t>(spawnLeaf)]
                     : 0u;
-            const size_t skyClusterCount = static_cast<size_t>(std::count_if(
-                scene.worldClusters.skyVis.begin(), scene.worldClusters.skyVis.end(),
-                [](uint8_t v) { return v != 0u; }));
+            size_t skyClusterCount = 0u;
+            for (uint32_t c = 0u; c < clusterCount; ++c)
+            {
+                if (D3ClusterSkyVisBit(scene.worldClusters.skyVis, c))
+                {
+                    ++skyClusterCount;
+                }
+            }
+            const std::vector<EditorLocalLightVolume> localVols =
+                GenerateEditorLocalLightVolumes(scene);
             Expect(!scene.skyboxName.empty(),
                    "maps/game/mars_city2.proc keeps legitimate outdoor commoutside skybox");
-            Expect(spawnCluster != 0u &&
-                       spawnCluster < scene.worldClusters.skyVis.size() &&
-                       scene.worldClusters.skyVis[spawnCluster] == 0u,
+            Expect(D3ClusterSkyVisBit(scene.worldClusters.skyVis, 0u),
+                   "maps/game/mars_city2.proc outdoor map sets cluster-0 fallback skyVis bit");
+            Expect(spawnCluster != 0u && spawnCluster < clusterCount &&
+                       !D3ClusterSkyVisBit(scene.worldClusters.skyVis, spawnCluster),
                    "maps/game/mars_city2.proc indoor spawn cluster has skyVis == 0");
-            Expect(skyClusterCount < scene.worldClusters.skyVis.size() / 4u,
-                   "maps/game/mars_city2.proc indoor rooms not polluted with skyVis");
+            Expect(skyClusterCount > 0u && skyClusterCount < clusterCount / 4u,
+                   "maps/game/mars_city2.proc outdoor sky bitset populated without polluting indoor rooms");
+            Expect(!localVols.empty(),
+                   "maps/game/mars_city2.proc GenerateEditorLocalLightVolumes populates local volumes");
         }
 
         bool hasToolSurface = false;
@@ -2600,6 +3793,185 @@ void RunPlayerReflectionHelperChecks()
     ConsiderD3FpvShadowIgnoreLight(cand, true, true, 40.0f, 3002ull);
     Expect(cand.uniqueID == 3002ull,
            "brighter spotlight overrides dimmer spotlight");
+
+    // Doom 3 light viewID filtering (base & d3xp): matches tr_light.cpp:904-915 including viewId == 0.
+    Expect(ShouldUploadD3LightInView(0, 0, 1),
+           "world light (allow=0, suppress=0) uploads in first-person viewId=1");
+    Expect(ShouldUploadD3LightInView(0, 0, 0),
+           "world light uploads in third-person/cutscene viewId=0");
+    Expect(ShouldUploadD3LightInView(1, 0, 1),
+           "FPV weapon light (allow=1) uploads when viewId==1");
+    Expect(!ShouldUploadD3LightInView(1, 0, 0),
+           "FPV weapon light (allow=1) suppressed in third-person/cutscene viewId=0 (base & d3xp)");
+    Expect(!ShouldUploadD3LightInView(1, 0, 2),
+           "other player's FPV light (allow=1) suppressed when viewId==2");
+    Expect(!ShouldUploadD3LightInView(0, 1, 1),
+           "worldMuzzleFlash (suppress=1) suppressed in first-person viewId=1");
+    Expect(ShouldUploadD3LightInView(0, 1, 0),
+           "worldMuzzleFlash (suppress=1) uploads in third-person/cutscene viewId=0");
+    Expect(!ShouldUploadD3LightInView(1, 1, 1),
+           "suppressLightInViewID wins over allowLightInViewID when both match viewId");
+
+    // Projected spotlight transform + parms.end reach + radians clamp.
+    {
+        // 90-degree yaw matrix (local +X -> world +Y) + origin shift (100, 200, 300)
+        // Row-major idMat3: axisX=(0,1,0), axisY=(-1,0,0), axisZ=(0,0,1)
+        const float mm[16] = {
+            0.0f, 1.0f, 0.0f, 0.0f,
+            -1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            100.0f, 200.0f, 300.0f, 1.0f,
+        };
+        const float target[3] = { 200.0f, 0.0f, 0.0f };
+        const float right[3] = { 0.0f, 50.0f, 0.0f };
+        const float up[3] = { 0.0f, 0.0f, 25.0f };
+        const float start[3] = { 0.0f, 0.0f, 0.0f };
+        const float end[3] = { 512.0f, 0.0f, 0.0f };
+        float dir[3] = {};
+        float innerRad = 0.0f;
+        float outerRad = 0.0f;
+        float reachUnits = 0.0f;
+        ComputeD3ProjectedSpotParams(mm, target, right, up, start, end, dir, innerRad, outerRad,
+                                     reachUnits);
+        const float expectedOuter = std::atan2(50.0f, 200.0f);
+        Expect(std::fabs(dir[0]) < 1e-4f && std::fabs(dir[1] - 1.0f) < 1e-4f &&
+                   std::fabs(dir[2]) < 1e-4f,
+               "ComputeD3ProjectedSpotParams rotates target by modelMatrix (local +X -> world +Y)");
+        Expect(std::fabs(outerRad - expectedOuter) < 1e-4f &&
+                   std::fabs(innerRad - expectedOuter * 0.65f) < 1e-4f,
+               "ComputeD3ProjectedSpotParams derives inner/outer half-angle radians from right/up");
+        Expect(std::fabs(reachUnits - 512.0f) < 1e-2f,
+               "ComputeD3ProjectedSpotParams honors parms.end-start projection reach (512u)");
+    }
+
+    // d3xp portalSky single-upload view selection.
+    Expect(FindLastPrimary3DViewIndex({ true, true }) == 1u,
+           "d3xp portalSky double 3D view selects last (main) view index 1");
+    Expect(FindLastPrimary3DViewIndex({ true }) == 0u, "single 3D view selects index 0");
+    Expect(FindLastPrimary3DViewIndex({ false, true, false }) == 1u,
+           "mixed UI/3D command list selects the 3D view index 1");
+    Expect(FindLastPrimary3DViewIndex({ false, false }) == static_cast<size_t>(-1),
+           "UI-only command list returns -1");
+
+    // GI & Denoiser debug draw flag parser/formatter + second-bounce override.
+    {
+        bool ok = false;
+        Expect(ParseQrayDebugDrawFlags("spec_history_len", ok) ==
+                       QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT && ok,
+               "ParseQrayDebugDrawFlags parses spec_history_len bit (1u << 20)");
+        Expect(ParseQrayDebugDrawFlags("spec_gradient", ok) ==
+                       QR_DEBUG_DRAW_SPEC_GRADIENT_BIT && ok,
+               "ParseQrayDebugDrawFlags parses spec_gradient bit (1u << 21)");
+        const uint32_t combined = ParseQrayDebugDrawFlags("direct+indirect+spec_history_len", ok);
+        Expect(ok && combined == (QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT |
+                                  QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT |
+                                  QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT),
+               "ParseQrayDebugDrawFlags combines multiple GI/denoiser flags");
+        Expect(ParseQrayDebugDrawFlags("off", ok) == 0u && ok,
+               "ParseQrayDebugDrawFlags maps off -> 0");
+        Expect(ParseQrayDebugDrawFlags("0x300000", ok) ==
+                       (QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT | QR_DEBUG_DRAW_SPEC_GRADIENT_BIT) && ok,
+               "ParseQrayDebugDrawFlags parses hex bitmask 0x300000");
+        ParseQrayDebugDrawFlags("bogus_flag", ok);
+        Expect(!ok, "ParseQrayDebugDrawFlags rejects unknown tokens");
+        const std::string formatted = FormatQrayDebugDrawFlags(combined);
+        Expect(ParseQrayDebugDrawFlags(formatted.c_str(), ok) == combined && ok,
+               "FormatQrayDebugDrawFlags -> ParseQrayDebugDrawFlags round-trips");
+        Expect(FormatQrayDebugDrawFlags(0u) == "off",
+               "FormatQrayDebugDrawFlags formats 0 as off");
+    }
+
+    // Illumination frame defaults & unit conversion invariants (docs/gi-and-denoiser.md).
+    {
+        EditorRenderSettings s{};
+        const float sunDir[3] = { 0.0f, 0.0f, -1.0f };
+        const float moonDir[3] = { 0.0f, 0.0f, 1.0f };
+        const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+        EditorFrameParams fp{};
+        BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr, fp);
+        const QrDrawFrameIlluminationParams &ill = fp.illumination;
+        Expect(ill.idTech8Configured == QR_TRUE && ill.restirEnabled == 1u &&
+                   ill.restirCandidates == 8u && ill.restirAdaptive == 1u &&
+                   ill.lightGridEnabled == 1u && ill.lightVolumeEnabled == 1u &&
+                   ill.radianceCacheEnabled == 1u && ill.radianceCacheSplitEnabled == 1u &&
+                   ill.finalGatherEnabled == 1u && ill.ssdoEnabled == 1u &&
+                   ill.asyncComputeEnabled == 1u && ill.transparencyFroxelEnabled == 1u,
+               "BuildEditorFrameParams sets all Wave 3 idTech8 fields explicitly ON");
+        Expect(std::fabs(ill.cellWorldSize * 0.025f - 2.0f) < 1e-4f &&
+                   std::fabs(ill.sunBounceRange * 0.025f - 50.0f) < 1e-4f &&
+                   std::fabs(ill.radianceCacheCellSize * 0.025f - 0.25f) < 1e-4f &&
+                   std::fabs(ill.radianceCacheLodDistance * 0.025f - 25.6f) < 1e-4f &&
+                   std::fabs(ill.ssdoRadius * 0.025f - 0.45f) < 1e-4f,
+               "Illumination host-unit fields convert to documented metric defaults (40 u/m)");
+        Expect(ill.q2DepthGradMode == 1u && ill.denoiserEnabled != 0 &&
+                   fp.textures.emissionMaxScreenColor > 0.0f &&
+                   fp.textures.emissionMaxScreenColor <= 4.0f &&
+                   std::fabs(fp.tonemap.chromaPreservation - 0.8f) < 1e-4f,
+               "Denoiser & color-fidelity invariants hold (q2DepthGradMode=1, bounded emissionMaxScreenColor in (0,4.0], chromaPreservation=0.8)");
+    }
+}
+
+void RunRealD3xpParityChecks()
+{
+    std::cout << "\n=== Real Doom 3: RoE (d3xp) Map Parity Tests ===\n";
+    const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
+    const std::filesystem::path d3Exp = "/home/user/Games/Doom 3/d3xp";
+    if (!std::filesystem::exists(d3Base / "pak000.pk4") ||
+        !std::filesystem::exists(d3Exp / "pak000.pk4"))
+    {
+        std::cout << "[SKIP] Doom 3 base/d3xp pak000.pk4 not found\n";
+        return;
+    }
+    EditorAssetSource assets;
+    MountEditorGameDirectory(assets, d3Base.string());
+    MountEditorGameDirectory(assets, d3Exp.string());
+
+    for (const char *mapRel : { "maps/game/erebus1.proc", "maps/game/deltax.proc" })
+    {
+        std::vector<uint8_t> bytes;
+        if (!assets.ReadFile(mapRel, bytes))
+        {
+            Expect(false, std::string("ReadFile(d3xp) ") + mapRel);
+            continue;
+        }
+        EditorScene scene;
+        EditorSceneLoadOptions opt;
+        opt.assets = &assets;
+        opt.parseBspLights = false;
+        std::string err;
+        const bool ok = LoadEditorSceneBspMemory(bytes, mapRel, nullptr, scene, err, opt);
+        const size_t clusterCount = scene.worldClusters.mins.size();
+        const size_t expectedSkyVisBytes = (clusterCount + 7u) / 8u;
+        size_t skyBits = 0u;
+        for (uint32_t c = 0u; c < clusterCount; ++c)
+        {
+            if (D3ClusterSkyVisBit(scene.worldClusters.skyVis, c))
+            {
+                ++skyBits;
+            }
+        }
+        const std::vector<EditorLocalLightVolume> localVols =
+            GenerateEditorLocalLightVolumes(scene);
+        std::cout << mapRel << ": ok=" << ok << " surfs=" << scene.surfaces.size()
+                  << " clusters=" << clusterCount << " skyVisBytes="
+                  << scene.worldClusters.skyVis.size() << " skyBits=" << skyBits
+                  << " localVols=" << localVols.size()
+                  << " skybox=" << scene.skyboxName << "\n";
+        Expect(ok && scene.surfaces.size() > 50u,
+               std::string("d3xp ") + mapRel + " loads with traced surfaces > 50");
+        Expect(clusterCount > 1u && clusterCount <= 8192u,
+               std::string("d3xp ") + mapRel + " clusters within <= 8192");
+        Expect(scene.worldClusters.skyVis.size() == expectedSkyVisBytes,
+               std::string("d3xp ") + mapRel + " skyVis packed as 1-bit-per-cluster bitset");
+        Expect(!localVols.empty(),
+               std::string("d3xp ") + mapRel + " local light volumes generated");
+        if (std::string(mapRel).find("deltax.proc") != std::string::npos)
+        {
+            Expect(!scene.skyboxName.empty() && skyBits > 0u &&
+                       D3ClusterSkyVisBit(scene.worldClusters.skyVis, 0u),
+                   "d3xp deltax.proc outdoor sky surface sets cluster-0 and skyVis bits");
+        }
+    }
 }
 
 std::vector<EditorLevelLight> ConvertEditorLightsToLevelLights(const std::vector<EditorLight> &lights)
@@ -3592,6 +4964,10 @@ textures/test/heat_haze
     Expect(hazeDef && hazeDef->hasAnyStageBlock && !hazeDef->HasZeroRenderStages() &&
                !hazeDef->IsHelperNoDraw(),
            "heatHaze with _currentRender stage block NOT misclassified as zero-stage helper");
+    Expect(hazeDef && hazeDef->IsCurrentRenderDistortionOnly(),
+           "heatHaze _currentRender-only material classified as IsCurrentRenderDistortionOnly");
+    Expect(!implicitDef.IsCurrentRenderDistortionOnly(),
+           "implicit fallback material is not IsCurrentRenderDistortionOnly");
     Expect(!implicitDef.HasZeroRenderStages() && !implicitDef.IsHelperNoDraw(),
            "implicit fallback texture material preserved (!IsHelperNoDraw)");
 
@@ -4290,6 +5666,33 @@ void RunDynamicUidAndFireflyPolicyTests()
                ComputeD3DynamicDtalUid(10u, 3u) == d0,
            "Dynamic surface & DTAL UIDs are deterministic and collision-free across entity/surface");
 
+    {
+        std::unordered_set<uint64_t> dtalUids;
+        bool dtalUnique = true;
+        for (uint32_t poly = 0u; poly < 512u; ++poly)
+        {
+            if (!dtalUids.insert(ComputeD3DynamicDtalUid(10u, poly)).second)
+            {
+                dtalUnique = false;
+            }
+        }
+        Expect(dtalUnique && dtalUids.count(ComputeD3DynamicDtalUid(11u, 0u)) == 0u &&
+                   dtalUids.count(ComputeD3DynamicDtalUid(10u, 0u)) == 1u,
+               "ComputeD3DynamicDtalUid fits 512 polys/surface (qray_dtal_model_maxpolys=512) without collision");
+    }
+
+    {
+        std::vector<uint8_t> bits((12u + 7u) / 8u, 0u);
+        SetD3ClusterSkyVisBit(bits, 0u);
+        SetD3ClusterSkyVisBit(bits, 9u);
+        SetD3ClusterSkyVisBit(bits, 11u);
+        Expect(bits.size() == 2u && D3ClusterSkyVisBit(bits, 0u) &&
+                   !D3ClusterSkyVisBit(bits, 1u) && !D3ClusterSkyVisBit(bits, 8u) &&
+                   D3ClusterSkyVisBit(bits, 9u) && D3ClusterSkyVisBit(bits, 11u) &&
+                   !D3ClusterSkyVisBit(bits, 12u),
+               "D3ClusterSkyVisBit/SetD3ClusterSkyVisBit pack 1 bit per cluster across byte boundary");
+    }
+
     D3DynamicEmissionPolicyInput base{};
     base.emitDynamicDtal = false;
     base.surfDtalEnabled = true;
@@ -4441,7 +5844,9 @@ void RunQrayParamRegistryCompletenessTests()
             probe = (defStr == "0.25 0.50 0.75") ? "0.15 0.35 0.55" : "0.25 0.50 0.75";
             break;
         case QrayParamType::String:
-            probe = "verify_profile";
+            probe = (std::strcmp(desc.cvarName, "qray_debug_view") == 0)
+                        ? "spec_history_len+spec_gradient"
+                        : "verify_profile";
             break;
         }
 
@@ -4466,6 +5871,11 @@ void RunQrayParamRegistryCompletenessTests()
     Expect(allRoundTripsOk,
            allRoundTripsOk ? "All QrayParamDesc entries pass default + mutated round-trips"
                            : ("Round-trip failure: " + roundTripFailure));
+    const QrayParamDesc *debugViewDesc = FindQrayParamByName("qray_debug_view");
+    const QrayParamDesc *secondBounceDesc = FindQrayParamByName("qray_second_bounce");
+    Expect(debugViewDesc != nullptr && debugViewDesc->group == QrayParamGroup::Debug &&
+               secondBounceDesc != nullptr && secondBounceDesc->group == QrayParamGroup::Gi,
+           "Registry includes qray_debug_view (Debug) and qray_second_bounce (Gi)");
 
     // Config serialization -> SDK ApplyEditorConfigText parity across groups
     EditorRenderSettings srcSet;
@@ -4922,87 +6332,6 @@ nodes { 1
     std::filesystem::remove_all(tmpDir, ec);
 }
 
-void RunSurfaceStainBridgeTests()
-{
-    std::cout << "\n=== Surface Stain Bridge Tests ===\n";
-
-    using qrayd3::ClassifyStainMaterial;
-    Expect(ClassifyStainMaterial("textures/decals/dsplat2") == QR_SURFACE_STAIN_BLOOD,
-           "stain classifier: monster blood splat dsplat2 -> BLOOD");
-    Expect(ClassifyStainMaterial("textures/decals/dsplat11") == QR_SURFACE_STAIN_BLOOD,
-           "stain classifier: monster blood splat dsplat11 -> BLOOD");
-    Expect(ClassifyStainMaterial("textures/decals/ballburn01") == QR_SURFACE_STAIN_SCORCH,
-           "stain classifier: explosion scorch ballburn01 -> SCORCH");
-    Expect(ClassifyStainMaterial("textures/decals/ballburn_plasma") == QR_SURFACE_STAIN_SCORCH,
-           "stain classifier: plasma scorch ballburn_plasma -> SCORCH");
-    Expect(ClassifyStainMaterial("textures/decals/bfg_wallmark") == QR_SURFACE_STAIN_SCORCH,
-           "stain classifier: BFG wallmark -> SCORCH");
-    Expect(ClassifyStainMaterial("textures/decals/bulleth02") == QR_SURFACE_STAIN_NONE,
-           "stain classifier: bulleth02 remains classic decal");
-    Expect(ClassifyStainMaterial("textures/decals/testbulletglass1") == QR_SURFACE_STAIN_NONE,
-           "stain classifier: glass bullet decal remains classic decal");
-    Expect(ClassifyStainMaterial("textures/decals/chainsawh02") == QR_SURFACE_STAIN_NONE,
-           "stain classifier: chainsaw strike decal remains classic decal");
-
-    std::vector<qrayd3::StainRecord> records;
-    qrayd3::StainRecord blood{};
-    blood.info.position = { { 1.25f, -2.5f, 3.75f } };
-    blood.info.normal = { { 0.0f, 0.0f, 1.0f } };
-    blood.info.radius = 0.32f;
-    blood.info.color = { { 0.068f, 0.0f, 0.0f } };
-    blood.info.opacity = 0.55f;
-    blood.info.wetness = 0.85f;
-    blood.info.heat = 0.0f;
-    blood.info.kind = QR_SURFACE_STAIN_BLOOD;
-    blood.info.seed = 1234u;
-    blood.stampTimeSec = 10.0;
-    records.push_back(blood);
-
-    qrayd3::StainRecord scorch{};
-    scorch.info.position = { { -4.0f, 5.0f, 0.5f } };
-    scorch.info.normal = { { 0.0f, -3.0f, 4.0f } }; // intentionally non-unit; deserialize normalizes
-    scorch.info.radius = 0.40f;
-    scorch.info.color = { { 0.022f, 0.020f, 0.018f } };
-    scorch.info.opacity = 0.75f;
-    scorch.info.wetness = 0.0f;
-    scorch.info.heat = 0.50f;
-    scorch.info.kind = QR_SURFACE_STAIN_SCORCH;
-    scorch.info.seed = 5678u;
-    scorch.stampTimeSec = 19.0;
-    records.push_back(scorch);
-
-    std::vector<uint8_t> blob;
-    Expect(qrayd3::SerializeStainJournal(records, 20.0, blob),
-           "stain journal serializes");
-    Expect(blob.size() == qrayd3::kStainJournalHeaderBytes + 2u * qrayd3::kStainRecordBytes,
-           "stain journal byte size matches header + records");
-
-    std::vector<qrayd3::StainRecord> restored;
-    Expect(qrayd3::DeserializeStainJournal(blob.data(), blob.size(), 30.0, restored),
-           "stain journal round-trips");
-    Expect(restored.size() == 2u &&
-               restored[0].info.kind == QR_SURFACE_STAIN_BLOOD &&
-               restored[0].info.seed == 1234u &&
-               std::fabs(restored[0].info.position.data[0] - 1.25f) < 1e-5f &&
-               std::fabs(restored[0].info.opacity - 0.55f) < 1e-5f,
-           "stain journal restores position/opacity/kind/seed");
-    Expect(std::fabs(restored[0].info.wetness - 0.67f) < 1e-4f,
-           "stain journal bakes wetness decay at save time (0.85 - 10s*0.018 = 0.67)");
-    Expect(std::fabs(restored[1].info.heat - 0.39f) < 1e-4f,
-           "stain journal bakes heat decay at save time (0.50 - 1s*0.11 = 0.39)");
-    Expect(std::fabs(restored[1].info.normal.data[1] + 0.6f) < 1e-5f &&
-               std::fabs(restored[1].info.normal.data[2] - 0.8f) < 1e-5f,
-           "stain journal normalizes restored normals");
-    const float finishWet = qrayd3::StainEffectiveWetness(restored[0], 32.0);
-    Expect(std::fabs(finishWet - 0.634f) < 1e-4f,
-           "restored stains continue decaying after load (0.67 - 2s*0.018 = 0.634)");
-
-    std::vector<uint8_t> truncated(blob.begin(), blob.end() - 1);
-    Expect(!qrayd3::DeserializeStainJournal(truncated.data(), truncated.size(), 30.0, restored) &&
-               restored.empty(),
-           "stain journal rejects truncated/corrupt blobs");
-}
-
 void RunSingleSlotWorkerTests()
 {
     std::cout << "\n=== Single-Slot Acquire Worker Tests ===\n";
@@ -5173,7 +6502,7 @@ textures/test/solid_wall { { blend diffusemap map _white } }
 textures/hell/slime_d05 { { blend diffusemap map _white } }
 textures/test/sky_mat { skyParms env/sky 0 - }
 textures/test/water_mat { water nonsolid translucent { blend blend map _white } }
-textures/test/lava_mat { lava { blend diffusemap map _white } }
+textures/hell/lava_mat { { blend diffusemap map _white } }
 textures/test/glass_mat { glass { blend blend map _white } }
 textures/test/nonsolid_mat { nonsolid { blend diffusemap map _white } }
 textures/test/trans_mat { translucent { blend blend map _white } }
@@ -5185,7 +6514,7 @@ textures/common/nodraw_mat { nodraw }
     const D3MaterialDef *mHellSlime = matLib.Find("textures/hell/slime_d05");
     const D3MaterialDef *mSky = matLib.Find("textures/test/sky_mat");
     const D3MaterialDef *mWater = matLib.Find("textures/test/water_mat");
-    const D3MaterialDef *mLava = matLib.Find("textures/test/lava_mat");
+    const D3MaterialDef *mLava = matLib.Find("textures/hell/lava_mat");
     const D3MaterialDef *mGlass = matLib.Find("textures/test/glass_mat");
     const D3MaterialDef *mNonSolid = matLib.Find("textures/test/nonsolid_mat");
     const D3MaterialDef *mTrans = matLib.Find("textures/test/trans_mat");
@@ -5964,6 +7293,2487 @@ textures/common/nodraw_mat { nodraw }
     QR_PhysicsCore_Shutdown();
 }
 
+void ComputeExpectedQuakeRaySkyDir(int slot, uint32_t size, uint32_t x, uint32_t y, float outDir[3])
+{
+    static constexpr int kAxisForSlot[6] = { 0, 2, 1, 3, 4, 5 };
+    static constexpr int kStToVec[6][3] = {
+        { 3, -1, 2 },  { -3, 1, 2 },  { 1, 3, 2 },
+        { -1, -3, 2 }, { -2, -1, 3 }, { 2, -1, -3 },
+    };
+    const int axis = kAxisForSlot[slot];
+    const float n = static_cast<float>(size);
+    const float s = (2.0f * (static_cast<float>(x) + 0.5f) / n) - 1.0f;
+    const float t = 1.0f - (2.0f * (static_cast<float>(y) + 0.5f) / n);
+    const float b[3] = { s, t, 1.0f };
+    for (int j = 0; j < 3; ++j)
+    {
+        const int k = kStToVec[axis][j];
+        const int axisIdx = std::clamp((k < 0 ? -k : k) - 1, 0, 2);
+        outDir[j] = (k < 0) ? -b[axisIdx] : b[axisIdx];
+    }
+    const float len = std::sqrt(outDir[0] * outDir[0] + outDir[1] * outDir[1] + outDir[2] * outDir[2]);
+    outDir[0] /= len;
+    outDir[1] /= len;
+    outDir[2] /= len;
+}
+
+void ComputeExpectedVulkanCubeDir(int vkFace, uint32_t size, uint32_t x, uint32_t y, float outDir[3])
+{
+    const float n = static_cast<float>(size);
+    const float s = (2.0f * (static_cast<float>(x) + 0.5f) / n) - 1.0f;
+    const float t = (2.0f * (static_cast<float>(y) + 0.5f) / n) - 1.0f;
+    float dir[3] = { 0.0f, 0.0f, 0.0f };
+    switch (vkFace)
+    {
+    case 0: dir[0] = 1.0f;  dir[1] = -t;    dir[2] = -s;    break; // +X
+    case 1: dir[0] = -1.0f; dir[1] = -t;    dir[2] = s;     break; // -X
+    case 2: dir[0] = s;     dir[1] = 1.0f;  dir[2] = t;     break; // +Y
+    case 3: dir[0] = s;     dir[1] = -1.0f; dir[2] = -t;    break; // -Y
+    case 4: dir[0] = s;     dir[1] = -t;    dir[2] = 1.0f;  break; // +Z
+    case 5: dir[0] = -s;    dir[1] = -t;    dir[2] = -1.0f; break; // -Z
+    default: break;
+    }
+    const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+    outDir[0] = dir[0] / len;
+    outDir[1] = dir[1] / len;
+    outDir[2] = dir[2] / len;
+}
+
+void RunSkyAtmosphereAndFogAuditTests()
+{
+    std::cout << "\n=== Sky, Atmosphere, God Rays & Fog Audit Tests (SKY-01..SKY-08) ===\n";
+
+    // --- SKY-01: Material classification (portalSky / nodraw sky / fogLight vs blendLight) ---
+    {
+        D3MaterialLibrary synMat;
+        const std::string mtrText = R"(
+textures/smf/portal_sky
+{
+    forceOpaque
+    noShadows
+    {
+        map _currentRender
+        clamp
+        screen
+    }
+}
+textures/skies/test_sort_portal
+{
+    sort portalSky
+    noShadows
+    {
+        map _currentRender
+        screen
+    }
+}
+textures/skies/test_nodraw_sky
+{
+    nodraw
+    portalSky
+    noShadows
+}
+textures/editor/portal_sky
+{
+    forceOpaque
+    noShadows
+    {
+        map _currentRender
+        screen
+    }
+}
+fogs/basicFog
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/pitFog_to_black
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/pitFog
+{
+    blendLight
+    noShadows
+    {
+        blend blend
+        map shapes/alphaSquare.tga
+        colored
+    }
+}
+fogs/glare
+{
+    blendLight
+    noShadows
+    {
+        blend add
+        map lights/squarelight1
+        colored
+    }
+}
+textures/skies/test_wobble
+{
+    noFragment
+    noShadows
+    forceOpaque
+    {
+        blend add
+        cameraCubeMap env/cloudy
+        texgen skybox
+        texgen wobblesky 0.75 0.25 0.1
+    }
+}
+)";
+        Expect(synMat.ParseMtrBuffer(mtrText.data(), mtrText.size()),
+               "SKY-01 parse synthetic sky/portalSky/fog materials");
+        const D3MaterialDef *psky = synMat.Find("textures/smf/portal_sky");
+        const D3MaterialDef *sortPsky = synMat.Find("textures/skies/test_sort_portal");
+        const D3MaterialDef *nodrawSky = synMat.Find("textures/skies/test_nodraw_sky");
+        const D3MaterialDef *edPsky = synMat.Find("textures/editor/portal_sky");
+        const D3MaterialDef *basicFog = synMat.Find("fogs/basicFog");
+        const D3MaterialDef *pitToBlack = synMat.Find("fogs/pitFog_to_black");
+        const D3MaterialDef *pitBlend = synMat.Find("fogs/pitFog");
+        const D3MaterialDef *glareBlend = synMat.Find("fogs/glare");
+        const D3MaterialDef *wobbleSky = synMat.Find("textures/skies/test_wobble");
+
+        Expect(psky && psky->isSky && !psky->IsHelperNoDraw(),
+               "SKY-01 textures/smf/portal_sky classified isSky && !IsHelperNoDraw");
+        Expect(sortPsky && sortPsky->isSky && !sortPsky->IsHelperNoDraw(),
+               "SKY-01 sort portalSky directive parsed as isSky && !IsHelperNoDraw");
+        Expect(nodrawSky && nodrawSky->isSky && !nodrawSky->IsHelperNoDraw(),
+               "SKY-01 SURF_NODRAW|SURF_SKY (nodraw + portalSky) stays drawable sky, not tool noDraw");
+        Expect(edPsky && edPsky->isSky && !edPsky->IsHelperNoDraw(),
+               "SKY-01 textures/editor/portal_sky is not filtered as tool noDraw");
+        Expect(basicFog && basicFog->isFogLight && !basicFog->isBlendLight,
+               "SKY-07 fogs/basicFog classified isFogLight && !isBlendLight");
+        Expect(pitToBlack && pitToBlack->isFogLight && !pitToBlack->isBlendLight,
+               "SKY-07 fogs/pitFog_to_black classified isFogLight && !isBlendLight");
+        Expect(pitBlend && pitBlend->isBlendLight && !pitBlend->isFogLight,
+               "SKY-07 fogs/pitFog blendLight NOT misclassified as fogLight");
+        Expect(glareBlend && glareBlend->isBlendLight && !glareBlend->isFogLight,
+               "SKY-07 fogs/glare blendLight NOT misclassified as fogLight");
+        Expect(wobbleSky && wobbleSky->isSky && wobbleSky->skyCubeMap == "env/cloudy",
+               "SKY-01 texgen skybox+wobblesky parsed with skyCubeMap even after wobblesky params");
+    }
+
+    // --- SKY-01: d3xp portalSky primary-view selection ---
+    {
+        // Sequence: [0:RC_NOP, 1:portalView(DRAW_VIEW), 2:RC_COPY_RENDER, 3:playerView(DRAW_VIEW),
+        //            4:hud2D(DRAW_VIEW, not primary3D), 5:RC_SWAP_BUFFERS]
+        const uint32_t ids[] = { 0u, 1u, 3u, 1u, 1u, 4u };
+        const uint8_t elig[] = { 0u, 1u, 0u, 1u, 0u, 0u };
+        const int picked = QrayBackend_SelectPrimaryWorldViewIndex(ids, elig, 6);
+        Expect(picked == 3,
+               "SKY-01 d3xp portalSky sequence selects last primary 3D RC_DRAW_VIEW (skips portalView & 2D HUD)");
+
+        const uint32_t onlyHud[] = { 1u, 4u };
+        const uint8_t noElig[] = { 0u, 0u };
+        Expect(QrayBackend_SelectPrimaryWorldViewIndex(onlyHud, noElig, 2) == -1,
+               "SKY-01 sequence with no eligible primary 3D view returns -1");
+    }
+
+    // --- SKY-01: baked static sky surface marks cluster skyVis ---
+    {
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() / "qray_sky_fog_audit_tmp";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir, ec);
+
+        const std::vector<uint8_t> whiteTga = BuildSyntheticSolidTga2x2(200u, 200u, 200u);
+        WriteFileBytes(tmpDir / "textures/test/white.tga", whiteTga.data(), whiteTga.size());
+        const std::string mtrText = R"(
+textures/test/floor
+{
+    diffusemap textures/test/white.tga
+}
+textures/skies/test_sky
+{
+    noFragment
+    noShadows
+    forceOpaque
+    {
+        blend add
+        cameraCubeMap env/cloudy
+        texgen skybox
+    }
+}
+fogs/basicFog
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/pitFog_to_black
+{
+    fogLight
+    noShadows
+    {
+        map _fog
+        colored
+    }
+}
+fogs/glare
+{
+    blendLight
+    noShadows
+    {
+        blend add
+        map lights/squarelight1
+        colored
+    }
+}
+)";
+        WriteFileBytes(tmpDir / "materials/audit.mtr", mtrText.data(), mtrText.size());
+
+        const std::string procText = R"(mapProcFile003
+
+model { "_area0" 1
+  { "textures/test/floor" 3 3
+    ( 0 0 0 0 0 0 0 1 ) ( 0 64 0 0 1 0 0 1 ) ( 64 0 0 1 0 0 0 1 )
+    0 1 2
+  }
+}
+
+model { "sky_baked_sub" 1
+  { "textures/skies/test_sky" 3 3
+    ( 0 0 128 0 0 0 0 1 ) ( 0 64 128 0 1 0 0 1 ) ( 64 0 128 1 0 0 0 1 )
+    0 1 2
+  }
+}
+
+interAreaPortals { 1 0 }
+nodes { 1
+  ( 0 0 1 0 ) -1 0
+}
+)";
+        const std::string mapText = R"(
+{
+"classname" "worldspawn"
+}
+{
+"classname" "info_player_start"
+"origin" "16 16 0"
+}
+{
+"classname" "func_static"
+"name" "baked_sky_fs"
+"model" "sky_baked_sub"
+"origin" "32 32 128"
+}
+{
+"classname" "light"
+"name" "fog_basic"
+"origin" "0 0 0"
+"light_radius" "400 200 80"
+"_color" "0.5 0.25 0.1"
+"texture" "fogs/basicFog"
+}
+{
+"classname" "light"
+"name" "fog_pit_black"
+"origin" "800 0 0"
+"light_radius" "200 200 100"
+"shaderParm3" "6000"
+"_color" "0 0 0"
+"texture" "fogs/pitFog_to_black"
+}
+{
+"classname" "light"
+"name" "fog_glare"
+"origin" "1200 0 0"
+"light_radius" "200 200 100"
+"_color" "0.8 0.8 0.8"
+"texture" "fogs/glare"
+}
+{
+"classname" "light"
+"name" "fog_off"
+"origin" "1600 0 0"
+"start_off" "1"
+"light_radius" "200 200 100"
+"_color" "0.8 0.8 0.8"
+"texture" "fogs/basicFog"
+}
+)";
+        WriteFileBytes(tmpDir / "maps/test_sky_fog.proc", procText.data(), procText.size());
+        WriteFileBytes(tmpDir / "maps/test_sky_fog.map", mapText.data(), mapText.size());
+
+        EditorAssetSource synAssets;
+        synAssets.AddDirectory(tmpDir.string());
+        std::vector<uint8_t> procBytes(procText.begin(), procText.end());
+
+        EditorScene scene;
+        std::string err;
+        EditorSceneLoadOptions loadOpts;
+        loadOpts.assets = &synAssets;
+        loadOpts.includeInlineSubmodels = false;
+        loadOpts.parseBspLights = false;
+        Expect(LoadD3ProcSceneMemory(procBytes, "maps/test_sky_fog.proc", scene, err, loadOpts),
+               "SKY-01/SKY-07 load synthetic map with sky submodel and fog lights");
+        bool hasSkySurface = false;
+        for (const EditorSurface &surf : scene.surfaces)
+        {
+            if (surf.textureName == "textures/skies/test_sky" && surf.kind == EditorSurfaceKind::Sky)
+            {
+                hasSkySurface = true;
+            }
+        }
+        bool anySkyVis = false;
+        for (uint8_t vis : scene.worldClusters.skyVis)
+        {
+            if (vis != 0u)
+            {
+                anySkyVis = true;
+                break;
+            }
+        }
+        Expect(hasSkySurface && anySkyVis,
+               "SKY-01 baked sky submodel is EditorSurfaceKind::Sky and sets worldClusters.skyVis");
+
+        // SKY-07: Extract fog volumes from synthetic map
+        std::vector<QrFogVolume> synFogVols;
+        const float viewerUnits[3] = { 0.0f, 0.0f, 0.0f };
+        Expect(ExtractD3ProcFogVolumesMemory(procBytes, "maps/test_sky_fog.proc", loadOpts,
+                                             viewerUnits, synFogVols) &&
+                   synFogVols.size() == 2u,
+               "SKY-07 synthetic ExtractD3ProcFogVolumesMemory keeps basicFog + pitFog_to_black, filters glare + start_off");
+
+        // SKY-05: ComputeD3SkyboxBrightPoint on synthetic cubemap
+        {
+            EditorScene brightScene;
+            brightScene.generatedSkyboxSize = 4u;
+            for (int slot = 0; slot < 6; ++slot)
+            {
+                brightScene.generatedSkyboxFaces[slot].assign(4u * 4u * 4u, 0u);
+                for (size_t i = 0; i < 16u; ++i)
+                {
+                    uint8_t *px = &brightScene.generatedSkyboxFaces[slot][i * 4u];
+                    px[0] = 20u; px[1] = 20u; px[2] = 20u; px[3] = 255u;
+                }
+            }
+            // Put bright white pixel on +Z top face (slot 4) at (x=1, y=1).
+            uint8_t *topPx = &brightScene.generatedSkyboxFaces[4][(1u * 4u + 1u) * 4u];
+            topPx[0] = 255u; topPx[1] = 255u; topPx[2] = 255u;
+            float bpDir[3] = {};
+            float bpRgb[3] = {};
+            const bool okBright = ComputeD3SkyboxBrightPoint(brightScene, 0.75f, bpDir, bpRgb);
+            Expect(okBright && bpDir[2] > 0.5f && bpRgb[0] > 0.9f && bpRgb[1] > 0.9f,
+                   "SKY-05 ComputeD3SkyboxBrightPoint finds bright upper-hemisphere sky texel");
+            float darkDir[3] = {};
+            float darkRgb[3] = {};
+            Expect(!ComputeD3SkyboxBrightPoint(brightScene, 1.1f, darkDir, darkRgb),
+                   "SKY-05 ComputeD3SkyboxBrightPoint threshold clamped to 1.0 returns false when no texel > 1.0");
+        }
+    }
+
+    // --- SKY-02: Native Vulkan cubemap face orientation equivalence ---
+    {
+        EditorScene cubeScene;
+        const uint32_t size = 4u;
+        cubeScene.generatedSkyboxSize = size;
+        for (int slot = 0; slot < 6; ++slot)
+        {
+            cubeScene.generatedSkyboxFaces[slot].resize(size * size * 4u);
+            for (uint32_t sy = 0; sy < size; ++sy)
+            {
+                for (uint32_t sx = 0; sx < size; ++sx)
+                {
+                    const size_t ofs = (sy * size + sx) * 4u;
+                    const uint8_t code = static_cast<uint8_t>(slot * 16 + sx * 4 + sy + 1);
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 0u] = code;
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 1u] = static_cast<uint8_t>(sx * 40u + 10u);
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 2u] = static_cast<uint8_t>(sy * 40u + 10u);
+                    cubeScene.generatedSkyboxFaces[slot][ofs + 3u] = 0u;
+                }
+            }
+        }
+        std::array<std::vector<uint8_t>, 6> vkFaces;
+        uint32_t sideSize = 0u;
+        Expect(BuildD3VulkanCubemapFaces(cubeScene, vkFaces, sideSize) && sideSize == size,
+               "SKY-02 BuildD3VulkanCubemapFaces produces 6 faces with source side size");
+        bool allMatch = true;
+        bool alphaOpaque = true;
+        for (int vkFace = 0; vkFace < 6; ++vkFace)
+        {
+            for (uint32_t y = 0; y < size; ++y)
+            {
+                for (uint32_t x = 0; x < size; ++x)
+                {
+                    const size_t ofs = (y * size + x) * 4u;
+                    const uint8_t code = vkFaces[vkFace][ofs + 0u];
+                    if (vkFaces[vkFace][ofs + 3u] != 255u)
+                    {
+                        alphaOpaque = false;
+                    }
+                    const int val = static_cast<int>(code) - 1;
+                    if (val < 0)
+                    {
+                        allMatch = false;
+                        continue;
+                    }
+                    const int slot = val / 16;
+                    const int sx = (val % 16) / 4;
+                    const int sy = val % 4;
+                    float dirVk[3] = {};
+                    float dirSky[3] = {};
+                    ComputeExpectedVulkanCubeDir(vkFace, size, x, y, dirVk);
+                    ComputeExpectedQuakeRaySkyDir(slot, size, static_cast<uint32_t>(sx),
+                                                  static_cast<uint32_t>(sy), dirSky);
+                    const float dot = dirVk[0] * dirSky[0] + dirVk[1] * dirSky[1] + dirVk[2] * dirSky[2];
+                    if (dot < 0.9999f)
+                    {
+                        allMatch = false;
+                    }
+                }
+            }
+        }
+        Expect(allMatch && alphaOpaque,
+               "SKY-02 BuildD3VulkanCubemapFaces matches ComputeSkyBoxVertex directions on all 6 faces & pixels");
+
+        // Zero/missing faces fail cleanly
+        EditorScene emptyScene;
+        std::array<std::vector<uint8_t>, 6> emptyFaces;
+        uint32_t emptySide = 0u;
+        Expect(!BuildD3VulkanCubemapFaces(emptyScene, emptyFaces, emptySide),
+               "SKY-02 BuildD3VulkanCubemapFaces returns false when no skybox is loaded");
+    }
+
+    // --- SKY-03 & SKY-04: Procedural Phase 1/2 & registry bounds ---
+    {
+        EditorRenderSettings s{};
+        s.skyType = QR_SKY_TYPE_PROCEDURAL;
+        s.skyBrightness = 1.0f;
+        s.godRays = true;
+        s.godRaysQuality = 4;
+        s.clouds = true;
+        s.cloudsCoverage = 0.4f;
+        s.cloudsDensity = 2.5f;
+        s.cloudsSpeed = 0.3f;
+        s.cloudsHeight = 140000.0f;
+        s.cloudsThickness = 90000.0f;
+        s.cloudsAlpha = 0.8f;
+        s.cloudsQuality = 3;
+        s.cloudsScale = 1.2f;
+        s.cloudsDetail = 0.5f;
+        s.cloudsType = 0.6f;
+        s.cloudsSilverLining = 1.4f;
+        s.cloudsSoftness = 0.4f;
+        s.cirrusEnabled = true;
+        s.cirrusCoverage = 0.35f;
+        s.cirrusHeight = 8000.0f;
+        s.cosmicPreset = 2;
+        s.planetEnabled = true;
+        s.planetType = 0; // rocky
+        s.planetRings = true;
+        s.planetSize = 1.2f;
+        s.atmosphereDensity = 1.0f;
+        s.atmosphereMie = 0.6f;
+        s.atmosphereOzone = 1.2f;
+        s.starsEnabled = true;
+        s.starDensity = 1.5f;
+        s.starIntensity = 2.0f;
+        s.timeOfDayEnable = true;
+        s.timeOfDay = 15.0f;
+
+        const float sunDir[3] = { 0.2f, 0.3f, 0.9f };
+        const float moonDir[3] = { -0.2f, -0.3f, -0.9f };
+        const float viewer[3] = { 40.0f, 80.0f, 120.0f };
+        EditorFrameParams fp{};
+        BuildEditorFrameParams(s, sunDir, moonDir, 0.5f, 10.0f, viewer, nullptr, fp);
+
+        Expect(fp.sky.skyType == QR_SKY_TYPE_PROCEDURAL &&
+                   fp.sky.proceduralAtmosphereConfigured != 0 &&
+                   fp.sky.proceduralCloudsShapeConfigured != 0 &&
+                   fp.sky.proceduralSunEnabled != 0,
+               "SKY-03/04 BuildEditorFrameParams enables proceduralAtmosphere, proceduralSun and clouds shape");
+        Expect(fp.sky.godRaysQuality == 4u,
+               "SKY-05 BuildEditorFrameParams forwards godRaysQuality=4 (not clamped to 2)");
+        const float *cloud = &fp.sky.skyCubemapRotationTransform.matrix[0][0];
+        Expect(std::fabs(cloud[3] - 0.4f) < 1e-4f && std::fabs(cloud[4] - 2.5f) < 1e-4f &&
+                   std::fabs(cloud[6] - 1.0f) < 1e-4f && std::fabs(cloud[7] - 140000.0f) < 1e-2f &&
+                   std::fabs(cloud[8] - 90000.0f) < 1e-2f,
+               "SKY-02 cloud block packed in skyCubemapRotationTransform (color/cov/dens/speed/en/h/thk)");
+        Expect(std::fabs(EditorMetersLength(cloud[7]) - 3500.0f) < 1e-2f &&
+                   std::fabs(EditorMetersLength(cloud[8]) - 2250.0f) < 1e-2f &&
+                   std::fabs(EditorMetersLength(viewer[2]) - 3.0f) < 1e-4f,
+               "SKY-02 cloud height/thickness (140000/90000 u) and viewerPos convert to 3500/2250 m & 3 m");
+        QrFloat3D viewerMeters = fp.sky.skyViewerPosition;
+        EditorMetersPoint(viewerMeters);
+        Expect(std::fabs(viewerMeters.data[0] - 1.0f) < 1e-4f &&
+                   std::fabs(viewerMeters.data[1] - 2.0f) < 1e-4f &&
+                   std::fabs(viewerMeters.data[2] - 3.0f) < 1e-4f,
+               "SKY-02 EditorMetersPoint converts skyViewerPosition QUnits to meters");
+
+        const QrSkyPlanet &p0 = fp.sky.proceduralPlanets[0];
+        const float dirLen = std::sqrt(p0.direction.data[0] * p0.direction.data[0] +
+                                       p0.direction.data[1] * p0.direction.data[1] +
+                                       p0.direction.data[2] * p0.direction.data[2]);
+        const float ringLen = std::sqrt(p0.ringNormal.data[0] * p0.ringNormal.data[0] +
+                                        p0.ringNormal.data[1] * p0.ringNormal.data[1] +
+                                        p0.ringNormal.data[2] * p0.ringNormal.data[2]);
+        Expect(p0.enabled != 0 && std::fabs(dirLen - 1.0f) < 1e-3f &&
+                   std::fabs(ringLen - 1.0f) < 1e-3f && p0.angularRadius > 0.0f &&
+                   p0.angularRadius <= 0.5f && p0.ringsEnabled != 0 &&
+                   p0.ringInnerRadius < p0.ringOuterRadius &&
+                   p0.surfaceType == QR_SKY_PLANET_SURFACE_ROCKY,
+               "SKY-04 planet unit direction/ringNormal, clamped angularRadius, rings and rocky surfaceType=0");
+
+        // Registry bounds & labels
+        const QrayParamDesc *dCq = FindQrayParamByName("qray_sky_clouds_quality");
+        const QrayParamDesc *dCd = FindQrayParamByName("qray_sky_clouds_density");
+        const QrayParamDesc *dCs = FindQrayParamByName("qray_sky_clouds_scale");
+        const QrayParamDesc *dCdet = FindQrayParamByName("qray_sky_clouds_detail");
+        const QrayParamDesc *dCtype = FindQrayParamByName("qray_sky_clouds_type");
+        const QrayParamDesc *dCsl = FindQrayParamByName("qray_sky_clouds_silver_lining");
+        const QrayParamDesc *dCsoft = FindQrayParamByName("qray_sky_clouds_softness");
+        const QrayParamDesc *dPt = FindQrayParamByName("qray_sky_planet_type");
+        const QrayParamDesc *dGq = FindQrayParamByName("qray_sky_godrays_quality");
+        Expect(dCq && dCq->maxVal == 3.0f && dCd && dCd->maxVal == 10.0f &&
+                   dCs && dCs->minVal == 0.25f && dCs->maxVal == 4.0f &&
+                   dCdet && dCdet->minVal == 0.0f && dCdet->maxVal == 1.0f &&
+                   dCtype && dCtype->minVal == 0.0f && dCtype->maxVal == 1.0f &&
+                   dCsl && dCsl->minVal == 0.0f && dCsl->maxVal == 2.0f &&
+                   dCsoft && dCsoft->minVal == 0.0f && dCsoft->maxVal == 1.0f &&
+                   dPt && dPt->enumLabels && std::string(dPt->enumLabels) == "0=rocky,1=gas,2=volcanic" &&
+                   dGq && dGq->maxVal == 4.0f && dGq->editorKey &&
+                   std::string(dGq->editorKey) == "rt_sky_godrays_quality",
+               "SKY-03/04/05 registry ranges/labels match spec (cloudsQuality 0..3, density 0..10, godraysQuality 0..4, planetType 0=rocky)");
+
+        // Parse clamping check
+        QrayRuntimeBridgeState st{};
+        Expect(dCq && dCq->parseAndApply("4", st) && st.settings.cloudsQuality == 3 &&
+                   dGq && dGq->parseAndApply("4", st) && st.settings.godRaysQuality == 4,
+               "SKY-03/05 parse clamps cloudsQuality 4->3 and keeps godRaysQuality 4");
+    }
+
+    // --- SKY-05 / SKY-06 / SKY-08: config.cfg round-trip via ApplyD3ParamRegistryConfigText ---
+    {
+        EditorRenderSettings src{};
+        EditorSunState srcSun{};
+        src.godRaysQuality = 4;
+        src.godRaysSkyThreshold = 0.65f;
+        src.lightShafts = true;
+        src.lightShaftsIntensity = 2.0f;
+        src.lightShaftsResolution = 2;
+        src.lightShaftsDensity = 0.005f;
+        src.lightShaftsAlbedo = 0.85f;
+        src.lightShaftsLocalFogScale = 2.5f;
+        src.lightShaftsEmissive[0] = 0.25f;
+        src.lightShaftsEmissive[1] = 0.5f;
+        src.lightShaftsEmissive[2] = 0.75f;
+        src.lightShaftsTemporal = true;
+        src.lightShaftsSun = true;
+        src.lightShaftsDebug = 2;
+        src.lightShaftsRayBudget = 262144;
+        src.fogEnabled = true;
+        src.fogColor[0] = 0.8f; src.fogColor[1] = 0.4f; src.fogColor[2] = 0.2f;
+        src.fogDensity = 0.08f;
+        src.fogSkyBlend = 0.6f;
+        src.volumeFar = 1000.0f;
+
+        const std::string cfg = SerializeEditorSettingsToConfigText(src, srcSun);
+        EditorRenderSettings dst{};
+        EditorSunState dstSun{};
+        ApplyEditorConfigText(cfg, dst, dstSun);
+        const int regApplied = ApplyD3ParamRegistryConfigText(cfg, dst, dstSun);
+        Expect(regApplied > 0 && dst.godRaysQuality == 4 &&
+                   std::fabs(dst.godRaysSkyThreshold - 0.65f) < 1e-3f &&
+                   dst.lightShafts && std::fabs(dst.lightShaftsDensity - 0.005f) < 1e-4f &&
+                   std::fabs(dst.lightShaftsAlbedo - 0.85f) < 1e-4f &&
+                   std::fabs(dst.lightShaftsLocalFogScale - 2.5f) < 1e-3f &&
+                   std::fabs(dst.lightShaftsEmissive[2] - 0.75f) < 1e-3f &&
+                   dst.lightShaftsTemporal && dst.lightShaftsSun && dst.lightShaftsDebug == 2 &&
+                   dst.lightShaftsRayBudget == 262144,
+               "SKY-05 config.cfg round-trip restores godRaysQuality, sky threshold and all rt_light_shafts_*");
+        Expect(dst.fogEnabled && std::fabs(dst.fogColor[0] - 0.8f) < 1e-2f &&
+                   std::fabs(dst.fogDensity - 0.08f) < 1e-3f &&
+                   std::fabs(dst.fogSkyBlend - 0.6f) < 1e-3f,
+               "SKY-06 config.cfg round-trip restores rt_fog_* settings");
+        Expect(std::fabs(dst.volumeFar - 1000.0f) < 1e-2f &&
+                   std::fabs(EditorMetersLength(dst.volumeFar) - 25.0f) < 1e-3f,
+               "SKY-08 volumetricFar round-trips and converts QUnits->meters (1000u = 25m)");
+
+        // Level fog density conversion 1/u -> 1/m and zero density behavior
+        EditorRenderSettings fs{};
+        fs.fogEnabled = true;
+        fs.fogDensity = 0.08f;
+        fs.fogColor[0] = 0.5f;
+        EditorFrameParams ffp{};
+        const float sdir[3] = { 0, 0, 1 };
+        const float mdir[3] = { 0, 0, -1 };
+        const float fogViewer[3] = { 40.0f, 80.0f, 120.0f };
+        BuildEditorFrameParams(fs, sdir, mdir, 0.0f, 0.0f, fogViewer, nullptr, ffp);
+        const float expectedPerMeter = EditorMetersPerUnitRate(ffp.fog.density);
+        Expect(std::fabs(ffp.fog.density - (0.08f / 64.0f)) < 1e-5f &&
+                   std::fabs(expectedPerMeter - (ffp.fog.density * 40.0f)) < 1e-5f,
+               "SKY-06 BuildEditorFrameParams emits density/64 and EditorMetersPerUnitRate scales by 40 u/m");
+        fs.fogEnabled = false;
+        BuildEditorFrameParams(fs, sdir, mdir, 0.0f, 0.0f, fogViewer, nullptr, ffp);
+        Expect(ffp.fog.density == 0.0f,
+               "SKY-06 disabled fog emits density=0 (caller passes nullptr)");
+
+        // sRGB -> linear helper
+        Expect(std::fabs(D3SrgbToLinear(0.0f)) < 1e-6f &&
+                   std::fabs(D3SrgbToLinear(1.0f) - 1.0f) < 1e-5f &&
+                   std::fabs(D3SrgbToLinear(0.5f) - 0.21404f) < 1e-3f,
+               "SKY-06/07 D3SrgbToLinear matches IEC 61966-2-1 sRGB EOTF");
+    }
+
+    // --- SKY-07: Metric fog volume conversion, selection cap, and real base/d3xp extraction ---
+    {
+        D3FogLightInput in{};
+        in.valid = true;
+        in.minsUnits[0] = 0.0f; in.minsUnits[1] = 0.0f; in.minsUnits[2] = 0.0f;
+        in.maxsUnits[0] = 400.0f; in.maxsUnits[1] = 200.0f; in.maxsUnits[2] = 80.0f;
+        in.colorRgb[0] = 0.5f; in.colorRgb[1] = 0.0f; in.colorRgb[2] = 0.0f;
+        in.fogDistanceUnits = 500.0f;
+        in.softface = 0u;
+        QrFogVolume v{};
+        Expect(BuildD3MetricFogVolume(in, v) &&
+                   std::fabs(v.pointA.data[0]) < 1e-5f && std::fabs(v.pointA.data[2]) < 1e-5f &&
+                   std::fabs(v.pointB.data[0] - 10.0f) < 1e-4f &&
+                   std::fabs(v.pointB.data[1] - 5.0f) < 1e-4f &&
+                   std::fabs(v.pointB.data[2] - 2.0f) < 1e-4f &&
+                   std::fabs(v.color.data[0] - D3SrgbToLinear(0.5f)) < 1e-4f &&
+                   std::fabs(v.halfExtinctionDistance - 1.8705f) < 0.01f &&
+                   v.softface == 0u,
+               "SKY-07 BuildD3MetricFogVolume converts box (u->m), color (sRGB->linear) and 500u half-extinction (~1.87m)");
+
+        in.fogDistanceUnits = 6000.0f;
+        QrFogVolume vLong{};
+        Expect(BuildD3MetricFogVolume(in, vLong) &&
+                   std::fabs(vLong.halfExtinctionDistance - 22.446f) < 0.05f,
+               "SKY-07 BuildD3MetricFogVolume converts shaderParm3=6000u to ~22.45m half-extinction");
+
+        // Top-8 nearest selection
+        std::vector<D3FogLightInput> many;
+        for (int i = 0; i < 12; ++i)
+        {
+            D3FogLightInput f{};
+            f.valid = true;
+            f.minsUnits[0] = static_cast<float>(i * 400);
+            f.maxsUnits[0] = f.minsUnits[0] + 100.0f;
+            f.minsUnits[1] = 0.0f; f.maxsUnits[1] = 100.0f;
+            f.minsUnits[2] = 0.0f; f.maxsUnits[2] = 100.0f;
+            f.colorRgb[0] = 1.0f; f.colorRgb[1] = 1.0f; f.colorRgb[2] = 1.0f;
+            f.sortKey = static_cast<uint64_t>(i);
+            many.push_back(f);
+        }
+        const float camUnits[3] = { 3000.0f, 50.0f, 50.0f };
+        std::vector<QrFogVolume> top8;
+        SelectTopD3FogVolumes(many, camUnits, top8, QR_MAX_FOG_VOLUMES);
+        Expect(top8.size() == QR_MAX_FOG_VOLUMES &&
+                   std::fabs(top8[0].pointA.data[0] - (7.0f * 400.0f / 40.0f)) < 1e-4f,
+               "SKY-07 SelectTopD3FogVolumes caps at QR_MAX_FOG_VOLUMES=8 and picks nearest volumes");
+
+        // Real Doom 3 base & d3xp assets
+        const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
+        if (std::filesystem::exists(d3Base / "pak000.pk4"))
+        {
+            EditorAssetSource baseAssets;
+            MountEditorGameDirectory(baseAssets, d3Base.string());
+            const auto baseMats = GetCachedD3MaterialLibrary(&baseAssets);
+            Expect(baseMats != nullptr,
+                   "SKY-07 load real Doom 3 base material library");
+            if (baseMats)
+            {
+                const D3MaterialDef *glare = baseMats->Find("fogs/glare");
+                const D3MaterialDef *pitBlend = baseMats->Find("fogs/pitfog");
+                const D3MaterialDef *basic = baseMats->Find("fogs/basicfog");
+                const D3MaterialDef *pitBlack = baseMats->Find("fogs/pitfog_to_black");
+                const D3MaterialDef *delta = baseMats->Find("fogs/delta1_fog");
+                Expect(glare && glare->isBlendLight && !glare->isFogLight &&
+                           pitBlend && pitBlend->isBlendLight && !pitBlend->isFogLight &&
+                           basic && basic->isFogLight && !basic->isBlendLight &&
+                           pitBlack && pitBlack->isFogLight && !pitBlack->isBlendLight &&
+                           delta && delta->isFogLight && !delta->isBlendLight,
+                       "SKY-07 real Doom 3 base fogs/* classification (basicFog/pitFog_to_black/delta1_fog vs glare/pitFog)");
+            }
+
+            for (const char *mapRel : { "maps/game/mars_city1.proc", "maps/game/enpro.proc",
+                                        "maps/game/hell1.proc" })
+            {
+                std::vector<uint8_t> procBytes;
+                if (!baseAssets.ReadFile(mapRel, procBytes) || procBytes.empty())
+                {
+                    Expect(false, std::string("SKY-07 read real base ") + mapRel);
+                    continue;
+                }
+                EditorSceneLoadOptions opts;
+                opts.assets = &baseAssets;
+                opts.includeInlineSubmodels = false;
+                opts.parseBspLights = false;
+                std::vector<QrFogVolume> vols;
+                const float vp[3] = { 0.0f, 0.0f, 0.0f };
+                const bool ok = ExtractD3ProcFogVolumesMemory(procBytes, mapRel, opts, vp, vols);
+                bool allValid = !vols.empty();
+                for (const QrFogVolume &fv : vols)
+                {
+                    if (!(fv.halfExtinctionDistance > 0.05f && std::isfinite(fv.halfExtinctionDistance) &&
+                          fv.pointA.data[0] < fv.pointB.data[0] &&
+                          fv.pointA.data[1] < fv.pointB.data[1] &&
+                          fv.pointA.data[2] < fv.pointB.data[2]))
+                    {
+                        allValid = false;
+                    }
+                }
+                Expect(ok && allValid,
+                       std::string("SKY-07 real base ") + mapRel + " yields valid metric QrFogVolume list");
+
+                if (std::string(mapRel) == "maps/game/mars_city1.proc")
+                {
+                    EditorScene scene;
+                    std::string err;
+                    Expect(LoadD3ProcSceneMemory(procBytes, mapRel, scene, err, opts) &&
+                               scene.generatedSkyboxSize > 0u,
+                           "SKY-02 real base mars_city1 loads generatedSkyboxFaces");
+                    std::array<std::vector<uint8_t>, 6> vkFaces;
+                    uint32_t vkSide = 0u;
+                    Expect(BuildD3VulkanCubemapFaces(scene, vkFaces, vkSide) &&
+                               vkSide == scene.generatedSkyboxSize && vkFaces[0].size() ==
+                                   static_cast<size_t>(vkSide) * vkSide * 4u,
+                           "SKY-02 real base mars_city1 builds 6 Vulkan cubemap faces");
+                    float bpDir[3] = {};
+                    float bpRgb[3] = {};
+                    Expect(ComputeD3SkyboxBrightPoint(scene, 0.2f, bpDir, bpRgb),
+                           "SKY-05 real base mars_city1 finds raster-sky bright point");
+                }
+            }
+
+            const std::filesystem::path d3Xp = "/home/user/Games/Doom 3/d3xp";
+            if (std::filesystem::exists(d3Xp / "pak000.pk4"))
+            {
+                EditorAssetSource xpAssets;
+                MountEditorGameDirectory(xpAssets, d3Base.string());
+                MountEditorGameDirectory(xpAssets, d3Xp.string());
+                const auto xpMats = GetCachedD3MaterialLibrary(&xpAssets);
+                Expect(xpMats != nullptr,
+                       "SKY-01/SKY-07 load real d3xp material library");
+                if (xpMats)
+                {
+                    const D3MaterialDef *psky = xpMats->Find("textures/smf/portal_sky");
+                    const D3MaterialDef *qfog = xpMats->Find("fogs/quickfog11");
+                    Expect(psky && psky->isSky && !psky->IsHelperNoDraw(),
+                           "SKY-01 real d3xp textures/smf/portal_sky classified isSky via sort portalSky");
+                    Expect(qfog && qfog->isFogLight && !qfog->isBlendLight,
+                           "SKY-07 real d3xp fogs/quickfog11 classified isFogLight");
+                }
+
+                for (const char *mapRel : { "maps/game/phobos1.proc", "maps/game/hell.proc" })
+                {
+                    std::vector<uint8_t> procBytes;
+                    if (!xpAssets.ReadFile(mapRel, procBytes) || procBytes.empty())
+                    {
+                        Expect(false, std::string("SKY-01 read real d3xp ") + mapRel);
+                        continue;
+                    }
+                    EditorSceneLoadOptions opts;
+                    opts.assets = &xpAssets;
+                    opts.includeInlineSubmodels = false;
+                    opts.parseBspLights = false;
+
+                    EditorScene scene;
+                    std::string err;
+                    const bool loaded = LoadD3ProcSceneMemory(procBytes, mapRel, scene, err, opts);
+                    bool hasPortalSkySurface = false;
+                    for (const EditorSurface &surf : scene.surfaces)
+                    {
+                        if (surf.textureName == "textures/smf/portal_sky" &&
+                            surf.kind == EditorSurfaceKind::Sky)
+                        {
+                            hasPortalSkySurface = true;
+                            break;
+                        }
+                    }
+                    bool anySkyVis = false;
+                    for (uint8_t vis : scene.worldClusters.skyVis)
+                    {
+                        if (vis != 0u)
+                        {
+                            anySkyVis = true;
+                            break;
+                        }
+                    }
+                    Expect(loaded && hasPortalSkySurface && anySkyVis,
+                           std::string("SKY-01 real d3xp ") + mapRel +
+                               " tags textures/smf/portal_sky as SKY and sets skyVis");
+
+                    std::vector<QrFogVolume> vols;
+                    const float vp[3] = { 0.0f, 0.0f, 0.0f };
+                    const bool okFog = ExtractD3ProcFogVolumesMemory(procBytes, mapRel, opts, vp, vols);
+                    Expect(okFog && !vols.empty() && vols.size() <= QR_MAX_FOG_VOLUMES &&
+                               vols[0].halfExtinctionDistance > 0.05f,
+                           std::string("SKY-07 real d3xp ") + mapRel +
+                               " yields metric QrFogVolume list");
+                }
+            }
+        }
+    }
+
+    // --- SKY-08: Legacy volume descriptions mark coreQ2RTX bypass ---
+    {
+        const QrayParamDesc *dType = FindQrayParamByName("qray_volume_type");
+        const QrayParamDesc *dFar = FindQrayParamByName("qray_volume_far");
+        Expect(dType && dType->description &&
+                   std::string(dType->description).find("coreQ2RTX") != std::string::npos &&
+                   dFar && dFar->description &&
+                   std::string(dFar->description).find("ResolveVolumetricCameraFar") != std::string::npos,
+               "SKY-08 volume CVar descriptions document coreQ2RTX=1u bypass and active volumetricFar");
+    }
+}
+
+void RunSpatialContractTests()
+{
+    std::cout << "=== Spatial Contract Tests ===\n";
+
+    // 1. Spatial convention declaration and readback validation
+    const QrSpatialConvention conv = MakeD3SpatialConvention();
+    Expect(conv.size == sizeof(QrSpatialConvention) &&
+               conv.version == QR_SPATIAL_CONVENTION_VERSION &&
+               conv.sceneXAxis == QR_AXIS_POSITIVE_X &&
+               conv.sceneYAxis == QR_AXIS_POSITIVE_Y &&
+               conv.sceneZAxis == QR_AXIS_POSITIVE_Z &&
+               conv.hostIsRightHanded == QR_TRUE &&
+               conv.reserved0 == 0u &&
+               conv.reserved[0] == 0u && conv.reserved[1] == 0u &&
+               conv.reserved[2] == 0u && conv.reserved[3] == 0u,
+           "MakeD3SpatialConvention declares identity right-handed Z-up with zero reserved fields");
+    Expect(ValidateD3SpatialConventionReadback(conv, conv),
+           "ValidateD3SpatialConventionReadback accepts matching convention");
+    QrSpatialConvention badReserved = conv;
+    badReserved.reserved[2] = 1u;
+    QrSpatialConvention badAxis = conv;
+    badAxis.sceneYAxis = QR_AXIS_NEGATIVE_Y;
+    QrSpatialConvention badHand = conv;
+    badHand.hostIsRightHanded = QR_FALSE;
+    Expect(!ValidateD3SpatialConventionReadback(conv, badReserved) &&
+               !ValidateD3SpatialConventionReadback(conv, badAxis) &&
+               !ValidateD3SpatialConventionReadback(conv, badHand),
+           "ValidateD3SpatialConventionReadback rejects mutated reserved, axis, or handedness fields");
+
+    // 2. Smoke wind direction sanitization
+    {
+        const float rawWind[3] = { 3.0f, 0.0f, 4.0f };
+        QrFloat3D out{};
+        SanitizeD3SmokeWindDirection(rawWind, out);
+        Expect(std::fabs(out.data[0] - 0.6f) < 1e-5f &&
+                   std::fabs(out.data[1]) < 1e-5f &&
+                   std::fabs(out.data[2] - 0.8f) < 1e-5f,
+               "SanitizeD3SmokeWindDirection normalizes finite non-zero vector");
+
+        const float zeroWind[3] = { 0.0f, 0.0f, 0.0f };
+        const float nanWind[3] = { std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f };
+        const float infWind[3] = { std::numeric_limits<float>::infinity(), 0.0f, 1.0f };
+        QrFloat3D outZ{}, outN{}, outI{};
+        SanitizeD3SmokeWindDirection(zeroWind, outZ);
+        SanitizeD3SmokeWindDirection(nanWind, outN);
+        SanitizeD3SmokeWindDirection(infWind, outI);
+        const auto isUnitUp = [](const QrFloat3D &v) {
+            const float len = std::sqrt(v.data[0] * v.data[0] + v.data[1] * v.data[1] +
+                                        v.data[2] * v.data[2]);
+            return std::isfinite(len) && std::fabs(len - 1.0f) < 1e-5f && v.data[2] > 0.0f;
+        };
+        Expect(isUnitUp(outZ) && isUnitUp(outN) && isUnitUp(outI),
+               "SanitizeD3SmokeWindDirection falls back to unit +Z-up default for zero/NaN/Inf");
+    }
+
+    // 3. Inverse-transpose normal transform under reflection (det < 0) and non-uniform scale
+    {
+        const float mirrorX[16] = {
+            -1.0f, 0.0f, 0.0f, 0.0f,
+             0.0f, 1.0f, 0.0f, 0.0f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float nX[3] = { 1.0f, 0.0f, 0.0f };
+        const float nZ[3] = { 0.0f, 0.0f, 1.0f };
+        float outNX[3]{}, outNZ[3]{};
+        TransformD3NormalInverseTranspose(mirrorX, nX, outNX);
+        TransformD3NormalInverseTranspose(mirrorX, nZ, outNZ);
+        Expect(std::fabs(outNX[0] + 1.0f) < 1e-5f &&
+                   std::fabs(outNX[1]) < 1e-5f &&
+                   std::fabs(outNX[2]) < 1e-5f &&
+                   std::fabs(outNZ[2] - 1.0f) < 1e-5f,
+               "TransformD3NormalInverseTranspose reflects X normal and keeps Z normal for det=-1");
+
+        // Verify exact agreement with BuildD3DynamicCcwIndices for mirrored and backSided triangle
+        // Doom 3 CW front triangle in local space: geometric outward normal (1,1,1)/sqrt(3)
+        const float p0[3] = { 0.0f, 0.0f, 0.0f };
+        const float p1[3] = { 0.0f, 1.0f, 0.0f };
+        const float p2[3] = { 1.0f, 0.0f, 1.0f };
+        auto xformPt = [](const float m[16], const float p[3], float out[3]) {
+            out[0] = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+            out[1] = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+            out[2] = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+        };
+        const float eA[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+        const float eB[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+        float localGeoN[3] = {
+            eA[1] * eB[2] - eA[2] * eB[1],
+            eA[2] * eB[0] - eA[0] * eB[2],
+            eA[0] * eB[1] - eA[1] * eB[0],
+        };
+        d3dyn::Normalize3(localGeoN);
+
+        const float mirrorScale[16] = {
+            -2.0f, 0.0f, 0.0f, 0.0f,
+             0.0f, 1.0f, 0.0f, 0.0f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float nonUniform[16] = {
+            2.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float rotNonUniform[3][3] = {
+            { 2.0f, 0.0f, 0.0f },
+            { 0.0f, 1.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f },
+        };
+
+        const uint32_t rawIdx[3] = { 0u, 1u, 2u };
+        auto checkWindingAndNormal = [&](const float m[16], bool backSided, const char *label) {
+            const float pts[3][3] = {
+                { p0[0], p0[1], p0[2] },
+                { p1[0], p1[1], p1[2] },
+                { p2[0], p2[1], p2[2] },
+            };
+            float wpts[3][3]{};
+            for (int k = 0; k < 3; ++k)
+            {
+                xformPt(m, pts[k], wpts[k]);
+            }
+            std::vector<uint32_t> outIdx;
+            BuildD3DynamicCcwIndices(rawIdx, 3u, 3u, ComputeD3ModelMatrixDet(m),
+                                     backSided, false, outIdx);
+            const float *a = wpts[outIdx[0]];
+            const float *b = wpts[outIdx[1]];
+            const float *c = wpts[outIdx[2]];
+            const float we1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            const float we2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+            float ccwN[3] = {
+                we1[1] * we2[2] - we1[2] * we2[1],
+                we1[2] * we2[0] - we1[0] * we2[2],
+                we1[0] * we2[1] - we1[1] * we2[0],
+            };
+            d3dyn::Normalize3(ccwN);
+            float vn[3]{};
+            TransformD3NormalInverseTranspose(m, localGeoN, vn);
+            if (backSided)
+            {
+                vn[0] = -vn[0];
+                vn[1] = -vn[1];
+                vn[2] = -vn[2];
+            }
+            const float align = vn[0] * ccwN[0] + vn[1] * ccwN[1] + vn[2] * ccwN[2];
+            const float ortho1 = std::fabs(vn[0] * we1[0] + vn[1] * we1[1] + vn[2] * we1[2]);
+            const float ortho2 = std::fabs(vn[0] * we2[0] + vn[1] * we2[1] + vn[2] * we2[2]);
+            Expect(align > 0.999f && ortho1 < 1e-5f && ortho2 < 1e-5f, label);
+        };
+
+        checkWindingAndNormal(mirrorX, false, "Mirror det=-1 normal aligns with CCW winding");
+        checkWindingAndNormal(mirrorX, true, "Mirror det=-1 backSided normal aligns with flipped CCW winding");
+        checkWindingAndNormal(nonUniform, false, "Non-uniform scale (2,1,1) normal matches inverse-transpose");
+        checkWindingAndNormal(mirrorScale, false, "Combined mirror+scale (-2,1,1) normal matches inverse-transpose");
+
+        const float diagN[3] = { 1.0f / std::sqrt(2.0f), 1.0f / std::sqrt(2.0f), 0.0f };
+        float outCol[3]{}, outRow[3]{};
+        TransformD3NormalInverseTranspose(nonUniform, diagN, outCol);
+        TransformD3RowBasisNormalInverseTranspose(rotNonUniform, diagN, outRow);
+        const float expectedLen = std::sqrt(0.25f + 1.0f);
+        const float expX = 0.5f / expectedLen;
+        const float expY = 1.0f / expectedLen;
+        Expect(std::fabs(outCol[0] - expX) < 1e-5f && std::fabs(outCol[1] - expY) < 1e-5f &&
+                   std::fabs(outRow[0] - expX) < 1e-5f && std::fabs(outRow[1] - expY) < 1e-5f,
+               "TransformD3RowBasisNormalInverseTranspose matches column-major inverse-transpose");
+    }
+
+    // 4. Scene ray-length envelope clamping
+    {
+        const float cam[3] = { 0.0f, 0.0f, 0.0f };
+        const float smallMin[3] = { -1000.0f, -1000.0f, -500.0f };
+        const float smallMax[3] = { 1000.0f, 1000.0f, 500.0f };
+        Expect(ComputeD3SceneRayEnvelopeUnits(smallMin, smallMax, true, cam, 40.0f) == 32768.0f,
+               "ComputeD3SceneRayEnvelopeUnits floors small scene at 32768 u (819.2 m)");
+
+        const float largeMin[3] = { -100000.0f, -100000.0f, -50000.0f };
+        const float largeMax[3] = { 100000.0f, 100000.0f, 50000.0f };
+        const float expectedCorner = std::sqrt(100000.0f * 100000.0f + 100000.0f * 100000.0f +
+                                               50000.0f * 50000.0f);
+        const float largeEnv = ComputeD3SceneRayEnvelopeUnits(largeMin, largeMax, true, cam, 40.0f);
+        Expect(largeEnv >= expectedCorner * 1.24f && largeEnv <= 200000.0f * 40.0f,
+               "ComputeD3SceneRayEnvelopeUnits expands for large scene with 1.25x margin");
+
+        const float hugeMin[3] = { -1e9f, -1e9f, -1e9f };
+        const float hugeMax[3] = { 1e9f, 1e9f, 1e9f };
+        const float hugeEnv = ComputeD3SceneRayEnvelopeUnits(hugeMin, hugeMax, true, cam, 40.0f);
+        const float nanMin[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+        const float nanEnv = ComputeD3SceneRayEnvelopeUnits(nanMin, smallMax, true, cam, 40.0f);
+        Expect(std::isfinite(hugeEnv) && hugeEnv == 200000.0f * 40.0f &&
+                   (hugeEnv / 40.0f) <= 250000.0f &&
+                   std::isfinite(nanEnv) && nanEnv == 32768.0f,
+               "ComputeD3SceneRayEnvelopeUnits clamps extreme scenes below 250000 m and handles NaN");
+    }
+
+    // 5. Doom 3 local fog volume conversion & proximity selection
+    {
+        const float mins[3] = { -40.0f, 0.0f, -80.0f };
+        const float maxs[3] = { 120.0f, 200.0f, 40.0f };
+        const float rgb[3] = { 0.2f, 0.5f, 1.4f };
+        QrFogVolume volDefault{};
+        QrFogVolume volExplicit{};
+        Expect(BuildD3FogVolumeMeters(mins, maxs, rgb, 1.0f, 40.0f, volDefault) &&
+                   BuildD3FogVolumeMeters(mins, maxs, rgb, 1000.0f, 40.0f, volExplicit),
+               "BuildD3FogVolumeMeters builds valid metric fog volumes");
+        const float expectedHalfDefault = (500.0f * kD3FogHalfExtinctionRatio) / 40.0f;
+        const float expectedHalfExplicit = (1000.0f * kD3FogHalfExtinctionRatio) / 40.0f;
+        Expect(std::fabs(volDefault.pointA.data[0] + 1.0f) < 1e-5f &&
+                   std::fabs(volDefault.pointB.data[0] - 3.0f) < 1e-5f &&
+                   std::fabs(volDefault.pointB.data[1] - 5.0f) < 1e-5f &&
+                   std::fabs(volDefault.pointA.data[2] + 2.0f) < 1e-5f &&
+                   std::fabs(volDefault.color.data[2] - 1.0f) < 1e-5f &&
+                   std::fabs(volDefault.halfExtinctionDistance - expectedHalfDefault) < 1e-4f &&
+                   std::fabs(volExplicit.halfExtinctionDistance - expectedHalfExplicit) < 1e-4f &&
+                   volDefault.softface == 0u,
+               "BuildD3FogVolumeMeters converts corners, color clamp, softface=0, and halfExtinctionDistance");
+
+        const float flatMaxs[3] = { -40.0f, 200.0f, 40.0f };
+        const float nanRgb[3] = { std::numeric_limits<float>::quiet_NaN(), 0.2f, 0.2f };
+        QrFogVolume badVol{};
+        Expect(!BuildD3FogVolumeMeters(mins, flatMaxs, rgb, 500.0f, 40.0f, badVol) &&
+                   !BuildD3FogVolumeMeters(mins, maxs, nanRgb, 500.0f, 40.0f, badVol),
+               "BuildD3FogVolumeMeters rejects degenerate and NaN fog volumes");
+
+        std::vector<D3FogVolumeCandidate> many;
+        for (uint32_t i = 0; i < 12u; ++i)
+        {
+            D3FogVolumeCandidate c{};
+            c.uniqueID = 100u + i;
+            const float x0 = (i == 9u) ? -50.0f : (500.0f + float(i) * 100.0f);
+            const float x1 = x0 + 100.0f;
+            c.minsQu[0] = x0; c.minsQu[1] = -50.0f; c.minsQu[2] = -50.0f;
+            c.maxsQu[0] = x1; c.maxsQu[1] = 50.0f;  c.maxsQu[2] = 50.0f;
+            BuildD3FogVolumeMeters(c.minsQu, c.maxsQu, rgb, 500.0f, 40.0f, c.volume);
+            many.push_back(c);
+        }
+        const float camAtOrigin[3] = { 0.0f, 0.0f, 0.0f };
+        std::vector<QrFogVolume> picked;
+        SelectD3FogVolumes(many, camAtOrigin, picked);
+        Expect(picked.size() == QR_MAX_FOG_VOLUMES &&
+                   std::fabs(picked[0].pointA.data[0] - (-50.0f / 40.0f)) < 1e-5f,
+               "SelectD3FogVolumes prioritizes camera-containing volume and caps at QR_MAX_FOG_VOLUMES");
+    }
+
+    // 6. Primary 3D view selection (d3xp portalSky, Event_CamShot, FullscreenFX)
+    {
+        const std::vector<D3ViewCandidate> portalSkyFrame = {
+            { 0, 1920 * 1080, true },  // portalView -> RC_COPY_RENDER
+            { 1, 1920 * 1080, false }, // hackedView (primary player view)
+        };
+        Expect(SelectD3Primary3DViewIndex(portalSkyFrame) == 1,
+               "SelectD3Primary3DViewIndex skips d3xp portalSky pre-pass and picks hackedView");
+
+        const std::vector<D3ViewCandidate> camShotFrame = {
+            { 0, 1920 * 1080, true }, // portalSky
+            { 1, 256 * 256, false },  // Event_CamShot fullView
+        };
+        Expect(SelectD3Primary3DViewIndex(camShotFrame) == 1,
+               "SelectD3Primary3DViewIndex skips portalSky pre-pass in d3xp Event_CamShot");
+
+        const std::vector<D3ViewCandidate> thumbAndMain = {
+            { 0, 256 * 256, false },
+            { 1, 1920 * 1080, false },
+        };
+        Expect(SelectD3Primary3DViewIndex(thumbAndMain) == 1,
+               "SelectD3Primary3DViewIndex picks full-size view over thumbnail");
+
+        const std::vector<D3ViewCandidate> lowResFxOnly = {
+            { 0, 512 * 512, true },
+        };
+        Expect(SelectD3Primary3DViewIndex(lowResFxOnly) == 0,
+               "SelectD3Primary3DViewIndex preserves single low-res FullscreenFX view");
+    }
+
+    // 7. Distortion modelMatrix max axis scale
+    {
+        const float identity[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float scaled[16] = {
+            0.5f, 0.0f, 0.0f, 0.0f,
+            0.0f, 3.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 2.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float mirScaled[16] = {
+            -2.5f, 0.0f, 0.0f, 0.0f,
+             0.0f, 1.0f, 0.0f, 0.0f,
+             0.0f, 0.0f, 1.0f, 0.0f,
+             0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        const float zeroMat[16] = {};
+        Expect(std::fabs(ComputeD3ModelMatrixMaxAxisScale(identity) - 1.0f) < 1e-5f &&
+                   std::fabs(ComputeD3ModelMatrixMaxAxisScale(scaled) - 3.0f) < 1e-5f &&
+                   std::fabs(ComputeD3ModelMatrixMaxAxisScale(mirScaled) - 2.5f) < 1e-5f &&
+                   std::fabs(ComputeD3ModelMatrixMaxAxisScale(zeroMat) - 1.0f) < 1e-5f,
+               "ComputeD3ModelMatrixMaxAxisScale handles identity, scale, reflection, and zero matrix");
+    }
+
+    // 8. Effect backface culling invariant under det < 0
+    {
+        // Triangle in XY plane facing +Z under det > 0 (e1=p2-p0=(0,1,0), e2=p1-p0=(1,0,0), cross=(0,0,-1))
+        const float a[3] = { 0.0f, 0.0f, 0.0f };
+        const float b[3] = { 0.0f, 1.0f, 0.0f };
+        const float c[3] = { 1.0f, 0.0f, 0.0f };
+        const float camFront[3] = { 0.0f, 0.0f, 10.0f };
+        const float camBack[3] = { 0.0f, 0.0f, -10.0f };
+        // Mirrored across X: p0=(0,0,0), p1=(0,1,0), p2=(-1,0,0) flips cross sign
+        const float cm[3] = { -1.0f, 0.0f, 0.0f };
+        Expect(!ShouldCullD3EffectTriangle(a, b, c, camFront, 1.0f, true, false) &&
+                   ShouldCullD3EffectTriangle(a, b, c, camBack, 1.0f, true, false) &&
+                   !ShouldCullD3EffectTriangle(a, b, cm, camFront, -1.0f, true, false) &&
+                   ShouldCullD3EffectTriangle(a, b, cm, camBack, -1.0f, true, false) &&
+                   ShouldCullD3EffectTriangle(a, b, cm, camFront, -1.0f, false, true) &&
+                   !ShouldCullD3EffectTriangle(a, b, cm, camBack, -1.0f, false, true),
+               "ShouldCullD3EffectTriangle keeps front/back culling consistent across det > 0 and det < 0");
+    }
+
+    // 9. qray_smoke_wind registry round-trip
+    {
+        const QrayParamDesc *desc = FindQrayParamByName("qray_smoke_wind");
+        Expect(desc != nullptr && desc->group == QrayParamGroup::Volumetrics &&
+                   desc->editorKey == nullptr,
+               "qray_smoke_wind registered under Volumetrics as host-only parameter");
+        if (desc)
+        {
+            QrayRuntimeBridgeState st{};
+            const std::string defStr = FormatQrayParamDefaultValue(*desc);
+            Expect(desc->parseAndApply(defStr.c_str(), st) &&
+                       ValuesEqualForQrayParam(*desc, QrayRuntimeBridgeState{}, st) &&
+                       !desc->parseAndApply("0 0 0", st),
+                   "qray_smoke_wind round-trips default vector and rejects zero vector");
+        }
+    }
+
+    // 10. Readback buffer sizing, retail fog FP16 safety floor, and wall-plane cluster nudge
+    {
+        const QrSpatialConvention rb = MakeD3SpatialConventionReadbackBuffer();
+        Expect(rb.size == sizeof(QrSpatialConvention) &&
+                   rb.reserved0 == 0u &&
+                   rb.reserved[0] == 0u && rb.reserved[1] == 0u &&
+                   rb.reserved[2] == 0u && rb.reserved[3] == 0u,
+               "MakeD3SpatialConventionReadbackBuffer sets size and zeros reserved fields");
+
+        const float mins[3] = { 0.0f, 0.0f, 0.0f };
+        const float maxs[3] = { 160.0f, 160.0f, 160.0f };
+        const float rgb[3] = { 0.4f, 0.4f, 0.4f };
+        bool allFp16Safe = true;
+        for (float parm3 : { 4.0f, 16.0f, 128.0f, 200.0f })
+        {
+            QrFogVolume v{};
+            if (!BuildD3FogVolumeMeters(mins, maxs, rgb, parm3, 40.0f, v))
+            {
+                allFp16Safe = false;
+                continue;
+            }
+            const float packedDensity = (0.69315f / v.halfExtinctionDistance) * 65536.0f;
+            if (v.halfExtinctionDistance < kD3MinFogHalfExtinctionMeters ||
+                !std::isfinite(packedDensity) || packedDensity >= 65504.0f)
+            {
+                allFp16Safe = false;
+            }
+        }
+        Expect(allFp16Safe,
+               "BuildD3FogVolumeMeters keeps retail small shaderParm3 (4..200) strictly fp16-finite");
+
+        const float pt[3] = { 10.0f, 0.0f, 0.0f };
+        const float camFar[3] = { 30.0f, 0.0f, 0.0f };
+        const float camNear[3] = { 12.0f, 0.0f, 0.0f };
+        float outFar[3]{}, outNear[3]{}, outSame[3]{};
+        NudgeD3PointTowardCamera(pt, camFar, 4.0f, outFar);
+        NudgeD3PointTowardCamera(pt, camNear, 4.0f, outNear);
+        NudgeD3PointTowardCamera(pt, pt, 4.0f, outSame);
+        Expect(std::fabs(outFar[0] - 14.0f) < 1e-5f &&
+                   std::fabs(outNear[0] - 11.0f) < 1e-5f &&
+                   std::fabs(outSame[0] - 10.0f) < 1e-5f,
+               "NudgeD3PointTowardCamera offsets 4u far, caps at half-distance near, safe at coincidence");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Particles, volumetric smoke, vector fields, decals & level FX parity tests
+// (FX-01..FX-10 of docs/features/particles-fx-and-decals.md).
+// ---------------------------------------------------------------------------
+void RunParticlesFxAndDecalsParityTests()
+{
+    std::cout << "\n=== Particles, FX & Decals Parity Tests (FX-01..FX-10) ===\n";
+
+    // FX-10: Runtime::ShouldHide hides replaced sprites; TakeBursts drains BurstOnSpawn bursts.
+    {
+        qray::fx::Runtime rt;
+        qray::fx::SpriteRule rule;
+        rule.asset = "textures/particles/steam";
+        rule.enabled = true;
+        rule.hideSprite = true;
+        rule.keepSpriteLight = false;
+        rule.tracking = qray::fx::Tracking::BurstOnSpawn;
+        rule.effect.smoke.enabled = true;
+        rule.effect.smoke.burstCount = 4.0f;
+        rule.effect.smoke.spawnRate = 0.0f;
+        rule.effect.smoke.originJitter = 0.0f;
+        rule.effect.smoke.lifetimeMin = 1.0f;
+        rule.effect.smoke.lifetimeMax = 1.0f;
+        rule.effect.smoke.sizeStart = 0.25f;
+        rule.effect.smoke.sizeEnd = 1.0f;
+        rule.effect.smoke.alpha = 0.8f;
+        rule.effect.smoke.density = 1.5f;
+        rule.effect.gpu.enabled = true;
+        rule.effect.gpu.burst.count = 0u; // Runtime substitutes its default burst count.
+        rt.SetRules({ rule }, {});
+
+        const float origin[3] = { 1.0f, 2.0f, 3.0f };
+        bool keepLight = true;
+        Expect(rt.ShouldHide("textures/particles/steam", origin, &keepLight) && !keepLight,
+               "FX-10: levelEffectsRuntime.ShouldHide hides replaced sprite and honors keepSpriteLight=false");
+        Expect(!rt.ShouldHide("textures/particles/spark", origin, &keepLight),
+               "FX-10: levelEffectsRuntime.ShouldHide keeps unmatched sprites");
+
+        // Suppression zone variant hides matching sprites within radius only.
+        qray::fx::SuppressionZone zone;
+        zone.origin = { 1.0f, 2.0f, 3.0f };
+        zone.radius = 1.5f;
+        zone.spriteFilter = "particles/steam";
+        zone.keepSpriteLight = true;
+        rt.SetSuppressionZones({ zone });
+        rt.SetRules({}, {});
+        const float nearOrigin[3] = { 1.5f, 2.0f, 3.0f };
+        const float farOrigin[3] = { 9.0f, 2.0f, 3.0f };
+        Expect(rt.ShouldHide("textures/particles/steam", nearOrigin, &keepLight) && keepLight,
+               "FX-10: suppression zone hides matching sprite inside radius and honors keepSpriteLight=true");
+        Expect(!rt.ShouldHide("textures/particles/steam", farOrigin, &keepLight),
+               "FX-10: suppression zone leaves sprites outside radius visible");
+        rt.SetSuppressionZones({});
+        rt.SetRules({ rule }, {});
+
+        qray::fx::Observation obs;
+        obs.asset = "textures/particles/steam";
+        obs.instanceId = 42u;
+        obs.origin[0] = 1.0f;
+        obs.origin[1] = 2.0f;
+        obs.origin[2] = 3.0f;
+        obs.alpha = 1.0f;
+        obs.cluster = 7u;
+        const float cam[3] = { 0.0f, 0.0f, 0.0f };
+        rt.SeedRandom(1234u);
+        rt.Step(0.0, 0.016f, false, cam, &obs, 1u);
+        std::vector<QrParticleBurstInfo> bursts = rt.TakeBursts();
+        Expect(bursts.size() == 1u && bursts[0].count >= 1u &&
+                   std::fabs(bursts[0].origin.data[0] - 1.0f) < 1e-3f &&
+                   std::fabs(bursts[0].origin.data[1] - 2.0f) < 1e-3f &&
+                   std::fabs(bursts[0].origin.data[2] - 3.0f) < 1e-3f,
+               "FX-10: BurstOnSpawn emits one GPU burst in meters on first observation");
+        Expect(rt.TakeBursts().empty(), "FX-10: TakeBursts drains pending BurstOnSpawn bursts");
+        rt.Step(0.016, 0.016f, false, cam, &obs, 1u);
+        Expect(rt.TakeBursts().empty(),
+               "FX-10: BurstOnSpawn does not re-emit bursts for the same live sprite instance");
+
+        // FX-06: volumetric smoke vertex packing + back-to-front ordering.
+        std::vector<qray::fx::Runtime::SmokeBatch> batches;
+        rt.BuildSmokeBatches(batches);
+        size_t totalVerts = 0u;
+        bool packingOk = !batches.empty();
+        for (const auto &b : batches)
+        {
+            totalVerts += b.vertices.size();
+            for (size_t i = 0; i < b.vertices.size(); ++i)
+            {
+                const QrVertex &v = b.vertices[i];
+                const bool cornerOk =
+                    (v.texCoord[0] == -1.0f || v.texCoord[0] == 1.0f) &&
+                    (v.texCoord[1] == -1.0f || v.texCoord[1] == 1.0f);
+                const bool ageOk = v.normal[0] >= 0.0f && v.normal[0] <= 1.0f;
+                const bool sizeOk = v.normal[1] > 0.0f;
+                const bool seedOk = v.normal[2] >= 0.0f && v.normal[2] <= 1.0f;
+                const bool alphaOk = std::fabs(v.texCoordLayer1[0] - 0.8f) < 1e-4f;
+                const bool densityOk = std::fabs(v.texCoordLayer1[1] - 1.5f) < 1e-4f;
+                const bool posOk = std::fabs(v.position[0] - 1.0f) < 0.5f &&
+                                   std::fabs(v.position[1] - 2.0f) < 0.5f &&
+                                   std::fabs(v.position[2] - 3.0f) < 0.5f;
+                const bool clusterOk = v.cluster == 7u;
+                if (!cornerOk || !ageOk || !sizeOk || !seedOk || !alphaOk || !densityOk ||
+                    !posOk || !clusterOk)
+                {
+                    packingOk = false;
+                }
+            }
+        }
+        Expect(totalVerts == 4u * 6u,
+               "FX-06: four BurstOnSpawn smoke puffs pack exactly 6 vertices each");
+        Expect(packingOk,
+               "FX-06: smoke vertex packing uses center-position m, texCoord [-1..1], "
+               "normal={age01,sizeMeters,seed}, texCoordLayer1={alpha,density}, cluster");
+
+        // Back-to-front: two puffs at distinct depths must be ordered farthest first.
+        qray::fx::Runtime depthRt;
+        qray::fx::SpriteRule depthRule;
+        depthRule.asset = "textures/particles/depthtest";
+        depthRule.enabled = true;
+        depthRule.hideSprite = false;
+        depthRule.tracking = qray::fx::Tracking::BurstOnSpawn;
+        depthRule.effect.smoke.enabled = true;
+        depthRule.effect.smoke.burstCount = 1.0f;
+        depthRule.effect.smoke.spawnRate = 0.0f;
+        depthRule.effect.smoke.originJitter = 0.0f;
+        depthRule.effect.smoke.speedMin = 0.0f;
+        depthRule.effect.smoke.speedMax = 0.0f;
+        depthRule.effect.smoke.lifetimeMin = 2.0f;
+        depthRule.effect.smoke.lifetimeMax = 2.0f;
+        depthRt.SetRules({ depthRule }, {});
+        qray::fx::Observation depthObs[2];
+        depthObs[0].asset = "textures/particles/depthtest";
+        depthObs[0].instanceId = 101u;
+        depthObs[0].origin[2] = 1.0f; // near camera at z=0
+        depthObs[0].alpha = 1.0f;
+        depthObs[1].asset = "textures/particles/depthtest";
+        depthObs[1].instanceId = 102u;
+        depthObs[1].origin[2] = 9.0f; // far from camera
+        depthObs[1].alpha = 1.0f;
+        const float camOrigin[3] = { 0.0f, 0.0f, 0.0f };
+        depthRt.SeedRandom(99u);
+        depthRt.Step(0.0, 0.016f, false, camOrigin, depthObs, 2u);
+        std::vector<qray::fx::Runtime::SmokeBatch> depthBatches;
+        depthRt.BuildSmokeBatches(depthBatches);
+        float prevDistSq = std::numeric_limits<float>::infinity();
+        bool sortedBackToFront = true;
+        size_t puffCount = 0u;
+        for (const auto &b : depthBatches)
+        {
+            for (size_t i = 0; i + 5u < b.vertices.size(); i += 6u)
+            {
+                const QrVertex &v = b.vertices[i];
+                const float d2 = v.position[0] * v.position[0] + v.position[1] * v.position[1] +
+                                 v.position[2] * v.position[2];
+                if (d2 > prevDistSq + 1e-4f)
+                {
+                    sortedBackToFront = false;
+                }
+                prevDistSq = d2;
+                ++puffCount;
+            }
+        }
+        Expect(puffCount == 2u && sortedBackToFront,
+               "FX-06: BuildSmokeBatches sorts puffs strictly back-to-front by camera distance");
+    }
+
+    // FX-03: darken blend factor pairs (incl. ZERO/ONE_MINUS_SRC_ALPHA for plasma_burn/ballburn01).
+    {
+        using namespace QrayEffects;
+        Expect(IsDarkenBlend(QR_BLEND_FACTOR_ZERO, QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR),
+               "FX-03: ZERO / ONE_MINUS_SRC_COLOR classified as darken blend");
+        Expect(IsDarkenBlend(QR_BLEND_FACTOR_ZERO, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA),
+               "FX-03: ZERO / ONE_MINUS_SRC_ALPHA (plasma_burn, ballburn01) classified as darken blend");
+        Expect(IsDarkenBlend(QR_BLEND_FACTOR_DST_COLOR, QR_BLEND_FACTOR_ZERO),
+               "FX-03: DST_COLOR / ZERO classified as darken blend");
+        Expect(!IsDarkenBlend(QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA),
+               "FX-03: SRC_ALPHA / ONE_MINUS_SRC_ALPHA is not a darken blend");
+        Expect(!IsDarkenBlend(QR_BLEND_FACTOR_ONE, QR_BLEND_FACTOR_ONE),
+               "FX-03: ONE / ONE additive is not a darken blend");
+
+        // Uniform per-surface offset along normalize(vieworg - centroid): all vertices move identically.
+        float quad[4][3] = {
+            { 9.0f, -1.0f, -1.0f },
+            { 11.0f, -1.0f, -1.0f },
+            { 11.0f, 1.0f, 1.0f },
+            { 9.0f, 1.0f, 1.0f },
+        };
+        const float vieworg[3] = { 0.0f, 0.0f, 0.0f };
+        const float bias = 0.5f;
+        ApplyUniformCentroidOffset(quad, 4, vieworg, bias);
+        bool uniformDelta = true;
+        for (int i = 0; i < 4; ++i)
+        {
+            const float dx = quad[i][0] - (i == 0 || i == 3 ? 9.0f : 11.0f);
+            const float dy = quad[i][1] - (i < 2 ? -1.0f : 1.0f);
+            const float dz = quad[i][2] - (i == 0 || i == 1 ? -1.0f : 1.0f);
+            if (std::fabs(dx - (-bias)) > 1e-4f || std::fabs(dy) > 1e-4f ||
+                std::fabs(dz) > 1e-4f)
+            {
+                uniformDelta = false;
+            }
+        }
+        Expect(uniformDelta,
+               "FX-03: ApplyUniformCentroidOffset moves all vertices by identical vector toward vieworg");
+
+        const char *const fakeShadowNames[] = {
+            "textures/sfx/markshadow", "models/monsters/imp/blobshadow",
+            "textures/sfx/roundshadow", "textures/sfx/projectionshadow",
+            "textures/sfx/shadow",
+        };
+        bool allFakeShadows = true;
+        for (const char *name : fakeShadowNames)
+        {
+            if (!IsFakeBlobShadowName(name))
+            {
+                allFakeShadows = false;
+            }
+        }
+        Expect(allFakeShadows && !IsFakeBlobShadowName("textures/decals/scorch") &&
+                   !IsFakeBlobShadowName("textures/sfx/beam"),
+               "FX-03: fake blob shadows (markShadow, textures/sfx/shadow, ...) classified and dropped");
+    }
+
+    // FX-04: particle/sprite keyword coverage, zeroed RGBA guard, env/cubemap exclusion.
+    {
+        using namespace QrayEffects;
+        const char *const positiveNames[] = {
+            "textures/particles/explosion1", "textures/sfx/blastwave", "textures/particles/bolt1",
+            "textures/sfx/arc", "textures/sfx/electric", "textures/particles/lightning",
+            "textures/sfx/shock", "textures/sfx/corona", "textures/sfx/glow",
+            "textures/particles/fireball", "textures/sfx/bfgbore", "textures/particles/rocket1",
+            "textures/sfx/trail", "textures/particles/barrelpoof",
+        };
+        bool allPositive = true;
+        for (const char *name : positiveNames)
+        {
+            if (!MatchesParticleOrSpriteKeywords(name))
+            {
+                allPositive = false;
+            }
+        }
+        Expect(allPositive,
+               "FX-04: particle/sprite keywords cover explosion, blast, bolt, arc, electric, "
+               "lightning, shock, corona, glow, fireball, bfg, rocket, trail");
+        Expect(!MatchesParticleOrSpriteKeywords("textures/base_wall/techpanel1"),
+               "FX-04: normal opaque wall fail-closed stays non-particle");
+        Expect(IsEnvOrCubemapShellName("textures/sfx/env_shell") &&
+                   IsEnvOrCubemapShellName("models/weapons/cubemap") &&
+                   !IsEnvOrCubemapShellName("textures/particles/spark"),
+               "FX-04: env/cubemap shells are identified and excluded from noise cleanup");
+        const unsigned char zeroRgba[4] = { 0u, 0u, 0u, 0u };
+        const unsigned char whiteRgba[4] = { 255u, 255u, 255u, 255u };
+        Expect(IsZeroedVertexRgba(zeroRgba) && !IsZeroedVertexRgba(whiteRgba),
+               "FX-04: zeroed vertex RGBA detected for SVC_MODULATE guard");
+    }
+
+    // FX-05: lit particle smokeLook is non-zero with debug flag 0; self-lit cluster == QR_CLUSTER_NONE.
+    {
+        using namespace QrayEffects;
+        const QrFloat4D look = LitParticleSmokeLook();
+        Expect(look.data[0] == 0.0f,
+               "FX-05: lit particle smokeLook data[0] == 0 (no false-color debug mode)");
+        Expect(look.data[1] > 0.0f && look.data[2] > 0.0f && look.data[3] > 0.0f,
+               "FX-05: lit particle smokeLook directGain/lightGain/lightFloor are non-zero");
+        Expect(LitParticlePipelineState(true, true) ==
+                   (QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                    QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE),
+               "FX-05: lit particle pipeline state sets PARTICLE | PARTICLE_SPRITE");
+        Expect(LitParticlePipelineState(false, true) ==
+                   QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE,
+               "FX-05: lighting-disabled particle pipeline state keeps PARTICLE_SPRITE only");
+        Expect(SelfLitCluster() == QR_CLUSTER_NONE && QR_CLUSTER_NONE == (~0u),
+               "FX-05: self-lit sparks use QR_CLUSTER_NONE (~0u)");
+    }
+
+    // FX-06: smoke pipeline state mutual exclusion and helper defaults.
+    {
+        using namespace QrayEffects;
+        const uint32_t smoke = SmokePipelineState(
+            QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE |
+            QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST);
+        Expect((smoke & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0u &&
+                   (smoke & (QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                             QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE |
+                             QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY)) == 0u &&
+                   (smoke & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST) != 0u,
+               "FX-06: SMOKE state is strictly exclusive of PARTICLE/PARTICLE_SPRITE/DEPTH_ONLY");
+        const QrFloat4D noise = DefaultSmokeNoise();
+        const QrFloat4D look = DefaultSmokeLook();
+        Expect(noise.data[0] == 2.0f && noise.data[1] == 4.0f && noise.data[2] == 4.0f &&
+                   std::fabs(noise.data[3] - 0.2f) < 1e-5f,
+               "FX-06: default smokeNoise == {2, 4, 4, 0.2}");
+        Expect(look.data[0] == 1.0f && look.data[1] == 0.25f && look.data[2] == 2.0f &&
+                   look.data[3] == 1.0f,
+               "FX-06: default smokeLook == {1, 0.25, 2, 1}");
+        const QrVertex sv = SmokeVertex(1.5f, -2.0f, 3.25f, 1.0f, -1.0f, 0.4f, 0.8f, 0.33f,
+                                        0.7f, 1.25f, 0x11223344u, QR_CLUSTER_NONE);
+        Expect(sv.position[0] == 1.5f && sv.position[1] == -2.0f && sv.position[2] == 3.25f &&
+                   sv.texCoord[0] == 1.0f && sv.texCoord[1] == -1.0f &&
+                   sv.normal[0] == 0.4f && sv.normal[1] == 0.8f && sv.normal[2] == 0.33f &&
+                   sv.texCoordLayer1[0] == 0.7f && sv.texCoordLayer1[1] == 1.25f &&
+                   sv.packedColor == 0x11223344u && sv.cluster == QR_CLUSTER_NONE,
+               "FX-06: SmokeVertex packs center m, [-1..1] corners, {age01,size,seed}, {alpha,density}");
+    }
+
+    // FX-07/FX-08/FX-09: gameplay emitter lightStyle reset and built-in preset media flags.
+    {
+        QrParticleEmitterInfo info{};
+        info.lightStyleIndex = 3u;
+        info.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST;
+        info.lightStyleThreshold = 0.5f;
+        info.lightStyleCooldown = 0.25f;
+        QrayGameplayFx_ResetGameplayEmitterLightStyle(info);
+        Expect(info.lightStyleIndex == QR_PARTICLE_NO_LIGHT_STYLE &&
+                   info.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_NONE &&
+                   info.lightStyleThreshold == 0.0f && info.lightStyleCooldown == 0.0f,
+               "FX-07: gameplay emitter resets lightStyleIndex to QR_PARTICLE_NO_LIGHT_STYLE and clears sticky fields");
+
+        EditorParticleEmitterDef em;
+        em.affectedByVectorFields = false;
+        em.affectedByMedia = false;
+        em.extinguishInLiquid = false;
+        QrayGameplayFx_ApplySparkFireMediumFlags(em);
+        Expect(em.affectedByVectorFields && em.affectedByMedia && em.extinguishInLiquid,
+               "FX-08/09: spark/fire presets enable affectedByVectorFields, affectedByMedia, extinguishInLiquid");
+    }
+
+    // FX-09: D3MaterialDef lava/slime/water classification -> liquid medium mapping.
+    {
+        D3MaterialDef lavaDef;
+        lavaDef.name = "textures/liquids/lava1";
+        lavaDef.isLava = true;
+        lavaDef.isWater = true;
+        D3MaterialDef slimeDef;
+        slimeDef.name = "textures/liquids/slime1";
+        slimeDef.isSlime = true;
+        slimeDef.isWater = true;
+        D3MaterialDef waterDef;
+        waterDef.name = "textures/liquids/water1";
+        waterDef.isWater = true;
+        D3MaterialDef solidDef;
+        solidDef.name = "textures/base_wall/tech1";
+        Expect(D3MaterialLiquidMedium(lavaDef) == EditorParticleMediumType::Lava &&
+                   D3MaterialLiquidMedium(slimeDef) == EditorParticleMediumType::Slime &&
+                   D3MaterialLiquidMedium(waterDef) == EditorParticleMediumType::Water &&
+                   D3MaterialLiquidMedium(solidDef) == EditorParticleMediumType::None,
+               "FX-09: D3MaterialLiquidMedium maps isLava/isSlime/isWater to Lava/Slime/Water/None");
+
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() / "qray_d3_fx09_tests";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir / "materials", ec);
+        const std::string mtrText = R"(
+textures/liquids/lava1
+{
+    qer_editorimage textures/liquids/lava.tga
+    nonsolid
+    {
+        blend diffusemap
+        map textures/liquids/lava.tga
+    }
+}
+textures/liquids/slime1
+{
+    nonsolid
+    {
+        blend diffusemap
+        map textures/liquids/slime.tga
+    }
+}
+textures/liquids/water1
+{
+    nonsolid
+    {
+        blend diffusemap
+        map textures/liquids/water.tga
+    }
+}
+textures/hell/magmaflow
+{
+    {
+        map textures/hell/magma.tga
+    }
+}
+textures/liquids/acidpool
+{
+    {
+        map textures/liquids/acid.tga
+    }
+}
+textures/liquids/toxictank
+{
+    {
+        map textures/liquids/toxic.tga
+    }
+}
+textures/base_wall/tech1
+{
+    {
+        map textures/base_wall/tech1.tga
+    }
+}
+)";
+        WriteFileBytes(tmpDir / "materials/fx09.mtr", mtrText.data(), mtrText.size());
+        EditorAssetSource assets;
+        assets.AddDirectory(tmpDir.string());
+        D3MaterialLibrary matLib;
+        Expect(matLib.LoadFromAssets(&assets), "FX-09: parsed synthetic liquid .mtr library");
+        const D3MaterialDef *lava = matLib.Find("textures/liquids/lava1");
+        const D3MaterialDef *slime = matLib.Find("textures/liquids/slime1");
+        const D3MaterialDef *water = matLib.Find("textures/liquids/water1");
+        const D3MaterialDef *magma = matLib.Find("textures/hell/magmaflow");
+        const D3MaterialDef *acid = matLib.Find("textures/liquids/acidpool");
+        const D3MaterialDef *toxic = matLib.Find("textures/liquids/toxictank");
+        const D3MaterialDef *wall = matLib.Find("textures/base_wall/tech1");
+        Expect(lava && lava->isLava && lava->isWater && !lava->isSlime &&
+                   D3MaterialLiquidMedium(*lava) == EditorParticleMediumType::Lava &&
+                   magma && magma->isLava && magma->isWater &&
+                   D3MaterialLiquidMedium(*magma) == EditorParticleMediumType::Lava,
+               "FX-09: lava/magma materials classify isLava+isWater -> medium Lava");
+        Expect(slime && slime->isSlime && slime->isWater && !slime->isLava &&
+                   D3MaterialLiquidMedium(*slime) == EditorParticleMediumType::Slime &&
+                   acid && acid->isSlime && acid->isWater &&
+                   toxic && toxic->isSlime && toxic->isWater,
+               "FX-09: slime/acid/toxic materials classify isSlime+isWater -> medium Slime");
+        Expect(water && water->isWater && !water->isLava && !water->isSlime &&
+                   D3MaterialLiquidMedium(*water) == EditorParticleMediumType::Water &&
+                   wall && !wall->isWater && !wall->isLava && !wall->isSlime &&
+                   D3MaterialLiquidMedium(*wall) == EditorParticleMediumType::None,
+               "FX-09: /water material classifies isWater -> medium Water; solid wall maps to None");
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+
+    // FX-02: G-buffer PBR decal transform unit box [-0.5,0.5]^3, fade curves, classification.
+    {
+        // 1m x 1m x 0.5m box centered at (2, 3, 4) meters built from projection planes.
+        const float planeU[4] = { 1.0f, 0.0f, 0.0f, -1.5f }; // s = x - 1.5 in [0,1] over x in [1.5,2.5]
+        const float planeV[4] = { 0.0f, 1.0f, 0.0f, -2.5f }; // t = y - 2.5 in [0,1] over y in [2.5,3.5]
+        const float endA[4] = { 0.0f, 0.0f, 1.0f, -3.75f };  // z = 3.75
+        const float endB[4] = { 0.0f, 0.0f, 1.0f, -4.25f };  // z = 4.25
+        float box[12] = {};
+        const bool built = QrayDecal_BuildBoxTransformFromPlanes(planeU, planeV, endA, endB, 0.0f, box);
+        auto transformPoint = [](const float m[12], float x, float y, float z, float out[3]) {
+            out[0] = m[0] * x + m[1] * y + m[2] * z + m[3];
+            out[1] = m[4] * x + m[5] * y + m[6] * z + m[7];
+            out[2] = m[8] * x + m[9] * y + m[10] * z + m[11];
+        };
+        float c000[3], c111[3], c001[3], c110[3];
+        transformPoint(box, -0.5f, -0.5f, -0.5f, c000);
+        transformPoint(box, 0.5f, 0.5f, 0.5f, c111);
+        transformPoint(box, -0.5f, -0.5f, 0.5f, c001);
+        transformPoint(box, 0.5f, 0.5f, -0.5f, c110);
+        const bool boxOk = built &&
+                           std::fabs(c000[0] - 1.5f) < 1e-4f && std::fabs(c000[1] - 2.5f) < 1e-4f &&
+                           std::fabs(c000[2] - 3.75f) < 1e-4f &&
+                           std::fabs(c111[0] - 2.5f) < 1e-4f && std::fabs(c111[1] - 3.5f) < 1e-4f &&
+                           std::fabs(c111[2] - 4.25f) < 1e-4f &&
+                           std::fabs(c001[2] - 4.25f) < 1e-4f && std::fabs(c110[2] - 3.75f) < 1e-4f;
+        Expect(boxOk,
+               "FX-02: QrayDecal_BuildBoxTransformFromPlanes maps unit box [-0.5,0.5]^3 to exact meter bounds");
+        float padded[12] = {};
+        const bool builtPadded =
+            QrayDecal_BuildBoxTransformFromPlanes(planeU, planeV, endA, endB, 0.25f, padded);
+        float p0[3], p1[3];
+        transformPoint(padded, 0.0f, 0.0f, -0.5f, p0);
+        transformPoint(padded, 0.0f, 0.0f, 0.5f, p1);
+        Expect(builtPadded && std::fabs((p1[2] - p0[2]) - 1.0f) < 1e-4f,
+               "FX-02: decal plane padding expands projection depth on both sides");
+
+        float scaled[12] = {};
+        QrayDecal_ScaleToMeters(box, 1.0f / 40.0f, scaled);
+        float scaledCorner[3];
+        transformPoint(scaled, 0.5f, 0.5f, 0.5f, scaledCorner);
+        Expect(std::fabs(scaledCorner[0] - 0.0625f) < 1e-4f &&
+                   std::fabs(scaledCorner[1] - 0.0875f) < 1e-4f &&
+                   std::fabs(scaledCorner[2] - 0.10625f) < 1e-4f,
+               "FX-02: QrayDecal_ScaleToMeters converts Doom 3 units to meters");
+
+        // Entity transform: identity rotation with translation (40,80,120) units -> (1,2,3) meters.
+        // Build a centered box [-0.5,0.5]x[-0.5,0.5]x[-0.25,0.25] around the origin first.
+        const float centerU[4] = { 1.0f, 0.0f, 0.0f, 0.5f };
+        const float centerV[4] = { 0.0f, 1.0f, 0.0f, 0.5f };
+        const float centerA[4] = { 0.0f, 0.0f, 1.0f, 0.25f };
+        const float centerB[4] = { 0.0f, 0.0f, 1.0f, -0.25f };
+        float centeredBox[12] = {};
+        const bool builtCentered = QrayDecal_BuildBoxTransformFromPlanes(
+            centerU, centerV, centerA, centerB, 0.0f, centeredBox);
+        float entityModel[16] = {
+            1, 0, 0, 0,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            40, 80, 120, 1,
+        };
+        float composed[12] = {};
+        QrayDecal_ComposeEntityTransform(centeredBox, entityModel, 1.0f / 40.0f, composed);
+        float composedCenter[3];
+        transformPoint(composed, 0.0f, 0.0f, 0.0f, composedCenter);
+        Expect(builtCentered && std::fabs(composedCenter[0] - 1.0f) < 1e-4f &&
+                   std::fabs(composedCenter[1] - 2.0f) < 1e-4f &&
+                   std::fabs(composedCenter[2] - 3.0f) < 1e-4f &&
+                   std::fabs(composed[0] - 0.025f) < 1e-5f &&
+                   std::fabs(composed[10] - 0.0125f) < 1e-5f,
+               "FX-02: QrayDecal_ComposeEntityTransform composes entity pose and converts to meters");
+
+        // Opacity / fade curves.
+        Expect(std::fabs(QrayDecal_ComputeOpacity(0, 0, 0) - 1.0f) < 1e-5f &&
+                   !QrayDecal_IsExpired(100000, 0, 0),
+               "FX-02: persistent overlay decal (stay=0,fade=0) stays opaque and never expires");
+        Expect(std::fabs(QrayDecal_ComputeOpacity(500, 1000, 2000) - 1.0f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeOpacity(2000, 1000, 2000) - 0.5f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeOpacity(3500, 1000, 2000) - 0.0f) < 1e-5f &&
+                   !QrayDecal_IsExpired(2999, 1000, 2000) &&
+                   QrayDecal_IsExpired(3000, 1000, 2000),
+               "FX-02: decal opacity fades linearly 1->0 across stayTime/fadeTime and expires at stay+fade");
+
+        // Emissive heat decay curves.
+        Expect(std::fabs(QrayDecal_ComputeEmissiveHeat(0, 1.0f, 4000.0f) - 1.0f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeEmissiveHeat(2000, 1.0f, 4000.0f) - 0.5f) < 1e-5f &&
+                   std::fabs(QrayDecal_ComputeEmissiveHeat(4000, 1.0f, 4000.0f) - 0.0f) < 1e-5f &&
+                   QrayDecal_ComputeEmissiveHeat(1000, 0.0f, 4000.0f) == 0.0f,
+               "FX-02: emissiveHeat decays linearly from initialHeat to 0 over decayMs");
+        Expect(QrayDecal_InitialHeatForMaterialName("textures/decals/scorch1") > 0.5f &&
+                   QrayDecal_InitialHeatForMaterialName("textures/decals/plasma_burn") > 0.5f &&
+                   QrayDecal_InitialHeatForMaterialName("textures/decals/bulleth02") > 0.5f &&
+                   QrayDecal_InitialHeatForMaterialName("textures/decals/blood1") == 0.0f &&
+                   QrayDecal_HeatDecayForMaterialName("textures/decals/plasma_burn") ==
+                       QRAY_DECAL_HEAT_DECAY_PLASMA_MS &&
+                   QrayDecal_HeatDecayForMaterialName("textures/decals/bulleth02") ==
+                       QRAY_DECAL_HEAT_DECAY_BULLET_MS &&
+                   QrayDecal_HeatDecayForMaterialName("textures/decals/scorch1") ==
+                       QRAY_DECAL_HEAT_DECAY_DEFAULT_MS,
+               "FX-02: scorch/burn/plasma/bullet decals start hot; blood decals stay cold");
+
+        // Dynamic-only vs mover attachment classification.
+        Expect(QrayDecal_ShouldUseDynamicOnly(true, true) &&
+                   !QrayDecal_ShouldUseDynamicOnly(true, false) &&
+                   !QrayDecal_ShouldUseDynamicOnly(false, true),
+               "FX-02: overlays on dynamic meshes (monsters/ragdolls) flag DYNAMIC_ONLY");
+        Expect(QrayDecal_ShouldAttachWorldProjection(1, false) &&
+                   !QrayDecal_ShouldAttachWorldProjection(1, true) &&
+                   !QrayDecal_ShouldAttachWorldProjection(2, false),
+               "FX-02: world projection attaches to mover entity only when single non-static entity touched");
+
+        // Darken/additive decal straight-alpha conversion.
+        uint8_t pxSrcColor[4] = { 200, 200, 200, 255 };
+        QrayDecal_ConvertRgbaToStraightAlpha(pxSrcColor, 1u, QRAY_DECAL_BLEND_DARKEN_SRC_COLOR, true);
+        uint8_t pxMultiply[4] = { 200, 200, 200, 255 };
+        QrayDecal_ConvertRgbaToStraightAlpha(pxMultiply, 1u, QRAY_DECAL_BLEND_MULTIPLY, true);
+        uint8_t pxBlend[4] = { 100, 50, 25, 0 };
+        QrayDecal_ConvertRgbaToStraightAlpha(pxBlend, 1u, QRAY_DECAL_BLEND_ALPHA, false);
+        Expect(pxSrcColor[0] == 0u && pxSrcColor[3] == 200u &&
+                   pxMultiply[0] == 0u && pxMultiply[3] == 55u &&
+                   pxBlend[3] == 100u,
+               "FX-02: darken/multiply/opaque decals convert to straight alpha (rgb=0, alpha=luma)");
+    }
+
+    // FX-01: non-traced FX model routing + deform rejection.
+    {
+        const char *const rejectedNames[] = {
+            "_beam", "_sprite", "_trail", "_BEAM", "_Sprite",
+            "_SmokeParticle_Snapshot_1", "foo/_SmokeParticle_Snapshot_12",
+            "particles/steam.prt", "MODELS/SPARK.PRT",
+        };
+        bool allRejected = true;
+        for (const char *name : rejectedNames)
+        {
+            if (!QrayDynamics_IsNonTracedFxModelName(name))
+            {
+                allRejected = false;
+            }
+        }
+        Expect(allRejected,
+               "FX-01: IsNonTracedFxModel rejects _SmokeParticle_Snapshot_*, _beam, _sprite, _trail, *.prt");
+        Expect(!QrayDynamics_IsNonTracedFxModelName(nullptr) &&
+                   !QrayDynamics_IsNonTracedFxModelName("") &&
+                   !QrayDynamics_IsNonTracedFxModelName("models/monsters/imp/imp.md5mesh") &&
+                   !QrayDynamics_IsNonTracedFxModelName("models/mapobjects/tech/door.lwo"),
+               "FX-01: IsNonTracedFxModel keeps real monster/mover models traced");
+        // deform_t: DFRM_SPRITE=1, TUBE=2, FLARE=3, PARTICLE=7, PARTICLE2=8.
+        Expect(QrayDynamics_IsNonTracedFxDeform(1) && QrayDynamics_IsNonTracedFxDeform(2) &&
+                   QrayDynamics_IsNonTracedFxDeform(3) && QrayDynamics_IsNonTracedFxDeform(7) &&
+                   QrayDynamics_IsNonTracedFxDeform(8) && !QrayDynamics_IsNonTracedFxDeform(0) &&
+                   !QrayDynamics_IsNonTracedFxDeform(4) && !QrayDynamics_IsNonTracedFxDeform(5),
+               "FX-01: DFRM_SPRITE/TUBE/FLARE/PARTICLE/PARTICLE2 rejected from traced dynamic upload");
+    }
+
+    // FX-02: RECEIVE_DECALS_BIT only on DM_STATIC movers (not skinned/cached actors or FPV).
+    {
+        Expect(QrayDynamics_ShouldReceiveDecals(true, false, 0, false),
+               "FX-02: DM_STATIC mover receives RECEIVE_DECALS_BIT");
+        Expect(!QrayDynamics_ShouldReceiveDecals(true, true, 0, false) &&
+                   !QrayDynamics_ShouldReceiveDecals(false, false, 0, false) &&
+                   !QrayDynamics_ShouldReceiveDecals(true, false, 1, false) &&
+                   !QrayDynamics_ShouldReceiveDecals(true, false, 0, true),
+               "FX-02: MD5 monsters/ragdolls, DM_CONTINUOUS/DM_CACHED and FPV weapons do NOT receive RECEIVE_DECALS_BIT");
+    }
+
+    // FX-09: liquid material classification drives non-zero material medium volumes.
+    {
+        auto appendQuad = [](EditorScene &scene, const char *matName, EditorSurfaceKind kind,
+                             float x0, float y0, float x1, float y1, float z) {
+            EditorSurface surf;
+            surf.textureName = matName;
+            surf.kind = kind;
+            EditorSurfaceFace face;
+            face.normal[2] = 1.0f;
+            const float corners[4][3] = {
+                { x0, y0, z }, { x1, y0, z }, { x1, y1, z }, { x0, y1, z },
+            };
+            for (int i = 0; i < 4; ++i)
+            {
+                QrVertex v = {};
+                v.position[0] = corners[i][0];
+                v.position[1] = corners[i][1];
+                v.position[2] = corners[i][2];
+                v.normal[2] = 1.0f;
+                surf.vertices.push_back(v);
+                face.positions.push_back({ { corners[i][0], corners[i][1], corners[i][2] } });
+            }
+            surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+            face.indexCount = 6u;
+            surf.faces.push_back(std::move(face));
+            scene.surfaces.push_back(std::move(surf));
+        };
+
+        EditorScene scene;
+        appendQuad(scene, "textures/liquids/lava1", EditorSurfaceKind::Lava,
+                   0.0f, 0.0f, 128.0f, 128.0f, 128.0f);
+        appendQuad(scene, "textures/liquids/slime1", EditorSurfaceKind::Slime,
+                   200.0f, 0.0f, 328.0f, 128.0f, 128.0f);
+        appendQuad(scene, "textures/liquids/water1", EditorSurfaceKind::Water,
+                   400.0f, 0.0f, 528.0f, 128.0f, 128.0f);
+        appendQuad(scene, "textures/base_wall/tech1", EditorSurfaceKind::Opaque,
+                   600.0f, 0.0f, 728.0f, 128.0f, 64.0f);
+
+        EditorMaterialTable table;
+        table.Rebuild(scene);
+        // Mirror QrayScene.cpp FX-09 auto-tagging from D3MaterialDef liquid flags.
+        D3MaterialLibrary matLib;
+        const std::string liquidMtr = R"(
+textures/liquids/lava1
+{
+    {
+        map textures/liquids/lava.tga
+    }
+}
+textures/liquids/slime1
+{
+    {
+        map textures/liquids/slime.tga
+    }
+}
+textures/liquids/water1
+{
+    {
+        map textures/liquids/water.tga
+    }
+}
+textures/base_wall/tech1
+{
+    {
+        map textures/base_wall/tech1.tga
+    }
+}
+)";
+        matLib.ParseMtrBuffer(liquidMtr.data(), liquidMtr.size());
+        bool autoTagged = true;
+        for (size_t i = 0; i < table.Count(); ++i)
+        {
+            const std::string &name = table.NameAt(i);
+            const D3MaterialDef *def = matLib.Find(name);
+            if (!def)
+            {
+                continue;
+            }
+            const EditorParticleMediumType medium = D3MaterialLiquidMedium(*def);
+            if (medium != EditorParticleMediumType::None)
+            {
+                table.At(i).particleMedium = medium;
+            }
+        }
+        const int32_t lavaIdx = table.IndexOf("textures/liquids/lava1");
+        const int32_t slimeIdx = table.IndexOf("textures/liquids/slime1");
+        const int32_t waterIdx = table.IndexOf("textures/liquids/water1");
+        const int32_t wallIdx = table.IndexOf("textures/base_wall/tech1");
+        autoTagged = lavaIdx >= 0 && slimeIdx >= 0 && waterIdx >= 0 && wallIdx >= 0 &&
+                     table.At(static_cast<size_t>(lavaIdx)).particleMedium ==
+                         EditorParticleMediumType::Lava &&
+                     table.At(static_cast<size_t>(slimeIdx)).particleMedium ==
+                         EditorParticleMediumType::Slime &&
+                     table.At(static_cast<size_t>(waterIdx)).particleMedium ==
+                         EditorParticleMediumType::Water &&
+                     table.At(static_cast<size_t>(wallIdx)).particleMedium ==
+                         EditorParticleMediumType::None;
+        Expect(autoTagged,
+               "FX-09: liquid materials auto-tag EditorMaterialTable particleMedium while solid stays None");
+
+        std::vector<EditorResolvedMediumVolume> volumes;
+        BuildSceneMaterialMediumVolumes(scene, table, volumes);
+        bool sawLava = false, sawSlime = false, sawWater = false;
+        bool nonZeroExtents = true;
+        for (const EditorResolvedMediumVolume &v : volumes)
+        {
+            sawLava |= v.kind == EditorParticleMediumType::Lava;
+            sawSlime |= v.kind == EditorParticleMediumType::Slime;
+            sawWater |= v.kind == EditorParticleMediumType::Water;
+            const float extX = v.boundsMaxUnits[0] - v.boundsMinUnits[0];
+            const float extY = v.boundsMaxUnits[1] - v.boundsMinUnits[1];
+            const float extZ = v.boundsMaxUnits[2] - v.boundsMinUnits[2];
+            if (!(extX > 0.0f && extY > 0.0f && extZ > 0.0f) ||
+                !(v.gpuVolume.worldFromLocal.matrix[0][0] > 0.0f) ||
+                !(v.gpuVolume.worldFromLocal.matrix[2][2] > 0.0f))
+            {
+                nonZeroExtents = false;
+            }
+        }
+        Expect(volumes.size() == 3u && sawLava && sawSlime && sawWater && nonZeroExtents,
+               "FX-09: BuildSceneMaterialMediumVolumes produces non-zero Lava/Slime/Water volumes from liquid materials");
+    }
+
+    // Regression tests from live implementation review:
+    // FX-09: solid/rock/decal/particle/model names with lava/slime/acid/water must NOT become liquids.
+    {
+        const std::string mtrText = R"(
+textures/rock/sharprocklava
+{
+    qer_editorimage textures/rock/sharprocklava.tga
+    diffuseMap textures/rock/sharprocklava.tga
+    {
+        blend diffusemap
+        map textures/rock/sharprocklava
+    }
+}
+textures/decals/lava_trim
+{
+    qer_editorimage textures/decals/lava_trim.tga
+    translucent
+    {
+        blend add
+        map textures/decals/lava_trim
+    }
+}
+textures/hell/slime_d05b
+{
+    qer_editorimage textures/hell/slime_05b.tga
+    diffusemap textures/hell/slime_d05b.tga
+    specularmap textures/hell/slime_s05b.tga
+}
+textures/hell/lavatube
+{
+    qer_editorimage textures/hell/lava1movenoshadow.tga
+}
+models/mapobjects/lavaballs/oneball
+{
+    {
+        map models/mapobjects/lavaballs/oneball
+    }
+}
+textures/particles/bloodwater
+{
+    qer_editorimage textures/particles/bloodwater.tga
+}
+textures/hell/lava1
+{
+    qer_editorimage textures/hell/lava1.tga
+    diffusionMap textures/hell/lava1.tga
+    {
+        blend diffusemap
+        map textures/hell/lava1.tga
+    }
+}
+textures/hell/slime
+{
+    noShadows
+    {
+        blend filter
+        map textures/hell/slime.tga
+    }
+}
+textures/liquid/erebus5_slime
+{
+    nonsolid
+    translucent
+    {
+        blend diffusemap
+        map textures/liquids/slime.tga
+    }
+}
+)";
+        D3MaterialLibrary matLib;
+        matLib.ParseMtrBuffer(mtrText.data(), mtrText.size());
+        const D3MaterialDef *rock = matLib.Find("textures/rock/sharprocklava");
+        const D3MaterialDef *decal = matLib.Find("textures/decals/lava_trim");
+        const D3MaterialDef *slimeWall = matLib.Find("textures/hell/slime_d05b");
+        const D3MaterialDef *lavaTube = matLib.Find("textures/hell/lavatube");
+        const D3MaterialDef *modelLava = matLib.Find("models/mapobjects/lavaballs/oneball");
+        const D3MaterialDef *particleWater = matLib.Find("textures/particles/bloodwater");
+        const D3MaterialDef *hellLava = matLib.Find("textures/hell/lava1");
+        const D3MaterialDef *hellSlime = matLib.Find("textures/hell/slime");
+        const D3MaterialDef *liquidSlime = matLib.Find("textures/liquid/erebus5_slime");
+        Expect(rock && !rock->isLava && !rock->isWater &&
+                   decal && !decal->isLava && !decal->isWater &&
+                   slimeWall && !slimeWall->isSlime && !slimeWall->isWater &&
+                   modelLava && !modelLava->isLava && !modelLava->isWater &&
+                   particleWater && !particleWater->isWater,
+               "FX-09 regression: solid rock/decal/slime-wall/model/particle names are not liquids");
+        Expect(hellLava && hellLava->isLava && hellLava->isWater &&
+                   lavaTube && lavaTube->isLava && lavaTube->isWater &&
+                   hellSlime && hellSlime->isSlime && hellSlime->isWater &&
+                   liquidSlime && liquidSlime->isSlime && liquidSlime->isWater,
+               "FX-09 regression: real hell lava/lavatube/slime and textures/liquid/slime stay liquids");
+    }
+
+    // FX-05 regression: additive behind-glass proxy blend & authored screen emission states.
+    {
+        using namespace QrayEffects;
+        Expect(IsBehindGlassProxyAdditiveBlend(QR_BLEND_FACTOR_SRC_ALPHA, QR_BLEND_FACTOR_ONE) &&
+                   IsBehindGlassProxyAdditiveBlend(QR_BLEND_FACTOR_SRC_COLOR, QR_BLEND_FACTOR_ONE) &&
+                   !IsBehindGlassProxyAdditiveBlend(QR_BLEND_FACTOR_ONE, QR_BLEND_FACTOR_ONE),
+               "FX-05 regression: behind-glass proxy accepts SRC_ALPHA/ONE and rejects ONE/ONE");
+        Expect(LitParticlePipelineState(false, true) == QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE &&
+                   (LitParticlePipelineState(false, true) & QR_RASTERIZED_GEOMETRY_STATE_PARTICLE) == 0u,
+               "FX-05 regression: screen-emission sprites keep PARTICLE_SPRITE proxy without RsParticle");
+    }
+
+    // FX-06 regression: smoke age tracking persists across consecutive frames; multi-quad packing.
+    {
+        using namespace QrayEffects;
+        Expect(!ShouldResetSmokeBirth(100u, 101u) && !ShouldResetSmokeBirth(100u, 102u) &&
+                   ShouldResetSmokeBirth(100u, 103u) && ShouldResetSmokeBirth(0u, 1u),
+               "FX-06 regression: smoke birth time is preserved across consecutive frames");
+        Expect(IsQuadStripSmokeMesh(16, 24) && IsQuadStripSmokeMesh(4, 6) &&
+                   IsQuadStripSmokeMesh(8, 0) && !IsQuadStripSmokeMesh(3, 0) &&
+                   !IsQuadStripSmokeMesh(12, 30) && !IsQuadStripSmokeMesh(5, 6),
+               "FX-06 regression: multi-quad smoke drawsurfs pack per-quad (4 verts / 6 indices)");
+    }
+
+    // FX-02 regression: baked static prop treated as static world; skinned overlays stay raster.
+    {
+        Expect(QrayDecal_ShouldTreatAsStaticWorld(false, true) &&
+                   QrayDecal_ShouldTreatAsStaticWorld(true, false) &&
+                   !QrayDecal_ShouldTreatAsStaticWorld(false, false),
+               "FX-02 regression: baked static func_static does not count as movable mover");
+        Expect(QrayDecal_ShouldKeepRasterSkinnedOverlay(true) &&
+                   !QrayDecal_ShouldKeepRasterSkinnedOverlay(false),
+               "FX-02 regression: skinned MD5 overlays stay on skinned raster overlay path");
+    }
+}
+
+QrResult QRCONV TestFeatureChainCallback(VkPhysicalDevice, VkBaseOutStructure **ppChain, void *pUserData)
+{
+    if (ppChain == nullptr || pUserData == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *ppChain = static_cast<VkBaseOutStructure *>(pUserData);
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV TestFeatureChainFailCallback(VkPhysicalDevice, VkBaseOutStructure **ppChain, void *)
+{
+    if (ppChain != nullptr)
+    {
+        *ppChain = nullptr;
+    }
+    return QR_FEATURE_UNAVAILABLE;
+}
+
+void TestFrameListenerCallback(const qray::QrayGpuFrameCallbackInfo *pInfo, void *pUserData)
+{
+    auto *counter = static_cast<int *>(pUserData);
+    if (pInfo != nullptr && counter != nullptr)
+    {
+        (*counter)++;
+    }
+}
+
+void TestGpuContractRequirements(const qray::QrayGpuContractInfo &contractInfo,
+                                 d3gpu::D3GpuRequirementsStorage &storage)
+{
+    d3gpu::D3GpuRequirementsConfig cfg;
+    cfg.minFramesInFlight = 2;
+    qray::QrayContractDiagnostic diag = {};
+    std::string buildError;
+    const bool buildOk = d3gpu::BuildD3GpuRequirements(cfg, contractInfo, storage, &diag, buildError);
+    Expect(buildOk && diag.result == QR_SUCCESS,
+           "BuildD3GpuRequirements constructs and validates default QrayGpuRequirements");
+    Expect(storage.descriptor.header.size == sizeof(qray::QrayGpuRequirements),
+           "QrayGpuRequirements header size is populated");
+    Expect(storage.descriptor.header.version == qray::kGpuContextContractVersion,
+           "QrayGpuRequirements header version matches contract version");
+    Expect(storage.descriptor.minVulkanApiVersion >= VK_API_VERSION_1_3,
+           "QrayGpuRequirements minimum Vulkan 1.3 version is populated");
+    Expect(storage.descriptor.minimumFramesInFlight >= 1u,
+           "QrayGpuRequirements minimumFramesInFlight is at least 1");
+    Expect(storage.descriptor.minimumFramesInFlight <= contractInfo.maximumFramesInFlight,
+           "QrayGpuRequirements minimumFramesInFlight is within SDK contract range");
+    Expect(storage.descriptor.requiredInstanceExtensions.count >= 1u,
+           "QrayGpuRequirements populates required instance extensions");
+    Expect(storage.descriptor.requiredDeviceExtensions.count >= 1u,
+           "QrayGpuRequirements populates required device extensions");
+    Expect(storage.descriptor.requiredNvrhiFeatures.count >= 5u,
+           "QrayGpuRequirements populates required NVRHI features");
+    Expect(storage.descriptor.requiredFormats.count >= 2u,
+           "QrayGpuRequirements populates required image formats");
+    Expect(storage.descriptor.queues.graphicsQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 graphics queue");
+    Expect(storage.descriptor.queues.computeQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 compute queue");
+    Expect(storage.descriptor.queues.transferQueueCount == 1u,
+           "QrayGpuRequirements defaults to 1 transfer queue");
+    Expect(storage.descriptor.queues.flags == 0u,
+           "QrayGpuRequirements defaults to no dedicated queue flags");
+    Expect(storage.descriptor.pfnValidateDevice == &d3gpu::D3ValidatePhysicalDeviceCallback,
+           "QrayGpuRequirements wires host physical-device validation callback");
+    Expect(storage.descriptor.pfnGetVulkanFeatureChain == &d3gpu::D3GetVulkanFeatureChainCallback,
+           "QrayGpuRequirements wires Vulkan feature-chain callback");
+    Expect(storage.descriptor.pUserData == &storage,
+           "QrayGpuRequirements points pUserData at requirement storage");
+    Expect(qray::qrayValidateGpuRequirements(&storage.descriptor) == QR_SUCCESS,
+           "qrayValidateGpuRequirements accepts the built descriptor");
+}
+
+void TestGpuClampedRequirements(const qray::QrayGpuContractInfo &contractInfo)
+{
+    d3gpu::D3GpuRequirementsConfig clampCfg;
+    clampCfg.minFramesInFlight = 999u;
+    clampCfg.extraGraphicsQueues = 999u;
+    clampCfg.extraComputeQueues = 999u;
+    clampCfg.requireDedicatedCompute = true;
+    clampCfg.requireDedicatedTransfer = true;
+    d3gpu::D3GpuRequirementsStorage clampStorage;
+    std::string clampError;
+    const bool clampOk = d3gpu::BuildD3GpuRequirements(clampCfg, contractInfo, clampStorage, nullptr, clampError);
+    Expect(clampOk, "BuildD3GpuRequirements clamps oversized frames/queues to contract limits");
+    Expect(clampStorage.descriptor.minimumFramesInFlight == contractInfo.maximumFramesInFlight,
+           "BuildD3GpuRequirements clamps minimumFramesInFlight to maximumFramesInFlight");
+    Expect(clampStorage.descriptor.queues.graphicsQueueCount == contractInfo.maximumQueuesPerFamily,
+           "BuildD3GpuRequirements clamps graphicsQueueCount to maximumQueuesPerFamily");
+    Expect(clampStorage.descriptor.queues.computeQueueCount == contractInfo.maximumQueuesPerFamily,
+           "BuildD3GpuRequirements clamps computeQueueCount to maximumQueuesPerFamily");
+    Expect((clampStorage.descriptor.queues.flags & qray::QRAY_GPU_QUEUE_REQUIRE_DEDICATED_COMPUTE) != 0u,
+           "BuildD3GpuRequirements propagates dedicated compute queue flag");
+    Expect((clampStorage.descriptor.queues.flags & qray::QRAY_GPU_QUEUE_REQUIRE_DEDICATED_TRANSFER) != 0u,
+           "BuildD3GpuRequirements propagates dedicated transfer queue flag");
+}
+
+void TestGpuPhysicalDeviceValidation()
+{
+    d3gpu::D3GpuRequirementsConfig devCfg;
+    VkPhysicalDeviceProperties props = {};
+    props.apiVersion = VK_API_VERSION_1_3;
+    props.limits.maxImageDimension2D = 8192;
+    props.limits.maxStorageBufferRange = 128u * 1024u * 1024u;
+    std::snprintf(props.deviceName, sizeof(props.deviceName), "Test RTX RTX-4090");
+    std::string reason;
+    Expect(d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties accepts a conforming Vulkan 1.3 RT GPU");
+    props.apiVersion = VK_API_VERSION_1_2;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects Vulkan 1.2 device");
+    props.apiVersion = VK_API_VERSION_1_3;
+    props.limits.maxImageDimension2D = 2048;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects low maxImageDimension2D");
+    props.limits.maxImageDimension2D = 8192;
+    props.limits.maxStorageBufferRange = 1024u * 1024u;
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects low maxStorageBufferRange");
+    props.limits.maxStorageBufferRange = 128u * 1024u * 1024u;
+    devCfg.preferredDeviceSubstring = "rtx-4090";
+    Expect(d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties matches deviceName filter case-insensitively");
+    devCfg.preferredDeviceSubstring = "AMD-Not-Present";
+    Expect(!d3gpu::ValidateD3PhysicalDeviceProperties(props, devCfg, VK_API_VERSION_1_3, &reason),
+           "ValidateD3PhysicalDeviceProperties rejects non-matching deviceName filter");
+    Expect(d3gpu::D3ValidatePhysicalDeviceCallback(VK_NULL_HANDLE, nullptr) == QR_WRONG_ARGUMENT,
+           "D3ValidatePhysicalDeviceCallback rejects null device/userData safely");
+}
+
+void TestGpuFeatureChainAndMemory(const d3gpu::D3GpuRequirementsStorage &storage)
+{
+    VkBaseOutStructure *chain = reinterpret_cast<VkBaseOutStructure *>(0x1000);
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, nullptr, const_cast<d3gpu::D3GpuRequirementsStorage *>(&storage)) ==
+               QR_WRONG_ARGUMENT,
+           "D3GetVulkanFeatureChainCallback rejects null ppChain");
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, nullptr) == QR_WRONG_ARGUMENT &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback rejects null userData and clears output chain");
+    chain = reinterpret_cast<VkBaseOutStructure *>(0x1000);
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(
+               VK_NULL_HANDLE, &chain, const_cast<d3gpu::D3GpuRequirementsStorage *>(&storage)) == QR_SUCCESS &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback returns empty chain when no custom callback is set");
+    VkBaseOutStructure dummyNode = {};
+    d3gpu::D3GpuRequirementsStorage customStorage;
+    customStorage.customFeatureChainCallback = &TestFeatureChainCallback;
+    customStorage.customFeatureChainUserData = &dummyNode;
+    chain = nullptr;
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, &customStorage) == QR_SUCCESS &&
+               chain == &dummyNode,
+           "D3GetVulkanFeatureChainCallback forwards custom host feature chain");
+    customStorage.customFeatureChainCallback = &TestFeatureChainFailCallback;
+    chain = &dummyNode;
+    Expect(d3gpu::D3GetVulkanFeatureChainCallback(VK_NULL_HANDLE, &chain, &customStorage) ==
+                   QR_FEATURE_UNAVAILABLE &&
+               chain == nullptr,
+           "D3GetVulkanFeatureChainCallback propagates custom callback failure");
+
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    memProps.memoryHeapCount = 2;
+    memProps.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+    memProps.memoryHeaps[0].size = 4ull * 1024ull * 1024ull * 1024ull;
+    memProps.memoryHeaps[1].flags = 0;
+    memProps.memoryHeaps[1].size = 2ull * 1024ull * 1024ull * 1024ull;
+    memProps.memoryTypeCount = 2;
+    memProps.memoryTypes[0].heapIndex = 0;
+    memProps.memoryTypes[1].heapIndex = 1;
+    memProps.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const d3gpu::D3GpuMemorySummary memSummary = d3gpu::SummarizeD3GpuMemory(memProps);
+    Expect(memSummary.deviceLocalBytes == memProps.memoryHeaps[0].size &&
+               memSummary.hostVisibleBytes == memProps.memoryHeaps[1].size &&
+               memSummary.deviceLocalHeapCount == 1u &&
+               memSummary.hostVisibleHeapCount == 1u,
+           "SummarizeD3GpuMemory aggregates device-local and host-visible heap bytes");
+    Expect(std::string(d3gpu::ResolveVulkanVendorName(0x10DEu)) == "NVIDIA" &&
+               d3gpu::FormatVulkanApiVersion(VK_API_VERSION_1_3) == "1.3.0",
+           "Vulkan vendor and API version formatters return expected strings");
+}
+
+void TestGpuFormatDecoders()
+{
+    const uint8_t bgraRow[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const uint8_t expectedBgra[8] = { 3, 2, 1, 4, 7, 6, 5, 8 };
+    uint8_t rgbaOut[8] = {};
+    const bool bgraDecoded =
+        d3gpu::DecodeNvrhiTextureRowToRgba8(nvrhi::Format::BGRA8_UNORM, 2, bgraRow, sizeof(bgraRow), rgbaOut);
+    Expect(bgraDecoded, "DecodeNvrhiTextureRowToRgba8 decodes BGRA8_UNORM row");
+    Expect(bgraDecoded && std::memcmp(rgbaOut, expectedBgra, sizeof(expectedBgra)) == 0,
+           "DecodeNvrhiTextureRowToRgba8 converts BGRA8_UNORM to RGBA8");
+
+    uint8_t halfRow[8] = {};
+    auto writeU16 = [](uint8_t *dst, uint16_t v) { std::memcpy(dst, &v, sizeof(v)); };
+    writeU16(halfRow + 0, 0x3C00u); // 1.0 R
+    writeU16(halfRow + 2, 0x3800u); // 0.5 G
+    writeU16(halfRow + 4, 0x3400u); // 0.25 B
+    writeU16(halfRow + 6, 0x3C00u); // 1.0 A
+    uint8_t hdrOut[4] = {};
+    const bool halfDecoded = d3gpu::DecodeNvrhiTextureRowToRgba8(
+        nvrhi::Format::RGBA16_FLOAT, 1, halfRow, sizeof(halfRow), hdrOut);
+    Expect(halfDecoded, "DecodeNvrhiTextureRowToRgba8 decodes RGBA16_FLOAT row");
+    Expect(halfDecoded && hdrOut[0] > 100 && hdrOut[0] < 255,
+           "DecodeNvrhiTextureRowToRgba8 linearizes and compresses RGBA16_FLOAT red");
+    Expect(halfDecoded && hdrOut[3] == 255,
+           "DecodeNvrhiTextureRowToRgba8 preserves RGBA16_FLOAT alpha");
+
+    uint32_t r11 = (15u << 6) | 0u; // exp=15 mant=0 -> 1.0
+    uint32_t packedR11 = (r11 & 0x7FFu);
+    uint8_t r11Row[4] = {};
+    std::memcpy(r11Row, &packedR11, sizeof(packedR11));
+    uint8_t r11Out[4] = {};
+    const bool r11Decoded = d3gpu::DecodeNvrhiTextureRowToRgba8(
+        nvrhi::Format::R11G11B10_FLOAT, 1, r11Row, sizeof(r11Row), r11Out);
+    Expect(r11Decoded, "DecodeNvrhiTextureRowToRgba8 decodes R11G11B10_FLOAT row");
+    Expect(r11Decoded && r11Out[0] > 0 && r11Out[1] == 0 && r11Out[2] == 0 && r11Out[3] == 255,
+           "DecodeNvrhiTextureRowToRgba8 decodes R11G11B10_FLOAT channels");
+}
+
+void TestGpuSurfaceConversion()
+{
+    std::vector<uint8_t> surface = {
+        10, 20, 30, 255,  40, 50, 60, 255,
+        70, 80, 90, 255,  100, 110, 120, 255,
+    };
+    d3gpu::D3CapturedSurfaceView view;
+    view.format = nvrhi::Format::RGBA8_UNORM;
+    view.width = 2;
+    view.height = 2;
+    view.rowPitch = 8;
+    view.data = surface.data();
+    std::vector<uint8_t> noFlip;
+    std::vector<uint8_t> flipped;
+    std::vector<uint8_t> resized;
+    const d3gpu::D3TargetExtent sameExtent{ 2, 2 };
+    const d3gpu::D3TargetExtent resizedExtent{ 4, 4 };
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, sameExtent, noFlip) && noFlip == surface,
+           "ConvertCapturedSurfaceToRgba8 preserves top-down RGBA8 rows without flip");
+    view.flipVertical = true;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, sameExtent, flipped) &&
+               flipped[0] == 70 && flipped[8] == 10,
+           "ConvertCapturedSurfaceToRgba8 flips vertical rows when flipVertical=true");
+    view.flipVertical = false;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(view, resizedExtent, resized) &&
+               resized.size() == 64u,
+           "ConvertCapturedSurfaceToRgba8 resamples captured surface to target dimensions");
+
+    // 4K-style downscale with BGRA8_UNORM (top-down and vertically flipped).
+    constexpr uint32_t kWideW = 64u;
+    constexpr uint32_t kWideH = 32u;
+    std::vector<uint8_t> bgraWide(size_t(kWideW) * size_t(kWideH) * 4u, 0u);
+    for (uint32_t y = 0; y < kWideH; ++y)
+    {
+        for (uint32_t x = 0; x < kWideW; ++x)
+        {
+            uint8_t *px = bgraWide.data() + (size_t(y) * kWideW + size_t(x)) * 4u;
+            px[0] = 20u;                                  // B
+            px[1] = static_cast<uint8_t>((y * 255u) / (kWideH - 1u)); // G gradient top->bottom
+            px[2] = static_cast<uint8_t>((x * 255u) / (kWideW - 1u)); // R gradient left->right
+            px[3] = 255u;                                 // A
+        }
+    }
+    d3gpu::D3CapturedSurfaceView wideView;
+    wideView.format = nvrhi::Format::BGRA8_UNORM;
+    wideView.width = kWideW;
+    wideView.height = kWideH;
+    wideView.rowPitch = size_t(kWideW) * 4u;
+    wideView.data = bgraWide.data();
+    wideView.flipVertical = false;
+    const d3gpu::D3TargetExtent downExtent{ 8, 4 };
+    std::vector<uint8_t> downNoFlip;
+    std::vector<uint8_t> downFlip;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(wideView, downExtent, downNoFlip) &&
+               downNoFlip.size() == 8u * 4u * 4u,
+           "ConvertCapturedSurfaceToRgba8 downscales BGRA8_UNORM without full intermediate buffer");
+    Expect(downNoFlip[1] < downNoFlip[(3u * 8u) * 4u + 1u] &&
+               downNoFlip[0] < downNoFlip[7u * 4u + 0u] &&
+               downNoFlip[2] == 20u && downNoFlip[3] == 255u,
+           "ConvertCapturedSurfaceToRgba8 BGRA8_UNORM downscale preserves channel order and gradients");
+    wideView.flipVertical = true;
+    Expect(d3gpu::ConvertCapturedSurfaceToRgba8(wideView, downExtent, downFlip) &&
+               downFlip[1] > downFlip[(3u * 8u) * 4u + 1u],
+           "ConvertCapturedSurfaceToRgba8 BGRA8_UNORM flipped downscale reverses vertical gradient");
+}
+
+void TestGpuControllerStateMachine()
+{
+    d3gpu::D3SharedGpuContextController controller;
+    qray::QrayGpuContext mockCtx = {};
+    mockCtx.header = { sizeof(qray::QrayGpuContext), qray::kGpuContextContractVersion };
+    mockCtx.capabilities.header = { sizeof(qray::QrayGpuCapabilities), qray::kGpuContextContractVersion };
+    mockCtx.capabilities.flags = qray::QRAY_GPU_CAP_SHARED_NVRHI_DEVICE | qray::QRAY_GPU_CAP_NATIVE_VULKAN;
+    mockCtx.capabilities.framesInFlight = 2;
+    mockCtx.nativeVulkan.header = { sizeof(qray::QrayNativeVulkanInfo), qray::kGpuContextContractVersion };
+
+    std::string ctrlErr;
+    Expect(controller.Init(mockCtx, false, ctrlErr) &&
+               controller.IsInitialized() &&
+               controller.GetFramesInFlight() == 2u,
+           "D3SharedGpuContextController initializes with configured framesInFlight slots");
+
+    QrInstance fakeInstance = reinterpret_cast<QrInstance>(0x1);
+    Expect(!controller.SyncFrameHooksOutsideFrame(fakeInstance, /*frameActive=*/true, true),
+           "SyncFrameHooksOutsideFrame refuses changes during active qrStartFrame/qrDrawFrame");
+    const uint64_t rejectsBeforeThreadTest = controller.HookSyncRejectCount();
+    bool crossThreadResult = true;
+    std::thread hookThread([&]() {
+        crossThreadResult = controller.SyncFrameHooksOutsideFrame(fakeInstance, false, true);
+    });
+    hookThread.join();
+    Expect(!crossThreadResult && controller.HookSyncRejectCount() > rejectsBeforeThreadTest,
+           "SyncFrameHooksOutsideFrame refuses changes from a non-owner thread");
+
+    qray::QrayGpuFrameCallbackInfo badInfo = {};
+    badInfo.header = { 0, qray::kGpuContextContractVersion };
+    badInfo.phase = qray::QrayGpuFramePhase::BeforeRenderer;
+    badInfo.frameIndex = 0;
+    controller.InvokeCallbacksForTest(badInfo);
+    Expect(controller.BeforeRendererCalls() == 0u,
+           "FrameCallback ignores descriptors with undersized header");
+
+    qray::QrayGpuFrameCallbackInfo info = {};
+    info.header = { sizeof(qray::QrayGpuFrameCallbackInfo), qray::kGpuContextContractVersion };
+    info.phase = qray::QrayGpuFramePhase::BeforeRenderer;
+    info.frameIndex = 7;
+    controller.InvokeCallbacksForTest(info);
+    Expect(controller.BeforeRendererCalls() == 0u,
+           "FrameCallback ignores out-of-range frameIndex slot");
+
+    int listenerCalls = 0;
+    const uint64_t listenerId = controller.AddFrameHookListener(&TestFrameListenerCallback, &listenerCalls);
+    Expect(listenerId != 0u && controller.AddFrameHookListener(nullptr, nullptr) == 0u,
+           "AddFrameHookListener validates callback and returns non-zero id");
+
+    info.frameIndex = 0;
+    controller.InvokeCallbacksForTest(info);
+    Expect(controller.BeforeRendererCalls() == 1u &&
+               controller.LastObservedFrameIndex() == 0u &&
+               listenerCalls == 1,
+           "BeforeRenderer tracks slot index and invokes host listener");
+
+    qray::QrayGpuFrameCallbackInfo presentInfo = info;
+    presentInfo.phase = qray::QrayGpuFramePhase::BeforePresent;
+    presentInfo.pOutputColor = nullptr;
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.BeforePresentCalls() == 1u &&
+               controller.NullOutputColorCalls() == 1u &&
+               listenerCalls == 2,
+           "BeforePresent handles null pOutputColor safely and notifies listener");
+
+    controller.QueueCopyRender("_scratch", 256, 128);
+    controller.QueueCopyRender("_accum", 512, 512);
+    Expect(controller.PendingCaptureRequestCount() == 2u,
+           "QueueCopyRender accumulates pending RC_COPY_RENDER targets");
+
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.PendingCaptureRequestCount() == 2u && controller.NullOutputColorCalls() == 2u,
+           "Null pOutputColor preserves pending capture requests for the next valid frame");
+
+    presentInfo.pOutputColor = reinterpret_cast<nvrhi::ITexture *>(0x1000);
+    presentInfo.pCommandList = nullptr;
+    controller.InvokeCallbacksForTest(presentInfo);
+    Expect(controller.PendingCaptureRequestCount() == 0u &&
+               controller.CaptureRecordedCount() == 2u &&
+               controller.LastStartedFrameHadCapture(),
+           "BeforePresent claims pending capture requests for the current in-flight slot");
+
+    // Reusing slot 0 retires the in-flight capture into CPU drain state.
+    controller.InvokeCallbacksForTest(info);
+    controller.DrainCompletedCaptures(nullptr, true);
+    Expect(!controller.LastStartedFrameHadCapture(),
+           "BeforeRenderer slot reuse and drain complete without requiring vkDeviceWaitIdle");
+
+    Expect(controller.RemoveFrameHookListener(listenerId) && !controller.RemoveFrameHookListener(listenerId),
+           "RemoveFrameHookListener removes listener once and rejects unknown ids");
+
+    controller.Shutdown(fakeInstance);
+    Expect(!controller.IsInitialized() && controller.HasCrashSafeInvalidHandles() && !controller.IsHooked(),
+           "Shutdown releases host resources, unhooks, and invalidates borrowed GPU context handles");
+}
+
+void RunGpuContextContractTests()
+{
+    const qray::QrayGpuContractInfo *contractInfo = nullptr;
+    std::string compatError;
+    const bool compatOk = d3gpu::CheckD3GpuContractCompatibility(&contractInfo, compatError);
+    Expect(compatOk && contractInfo != nullptr,
+           "CheckD3GpuContractCompatibility succeeds and exposes contract info");
+    Expect(contractInfo != nullptr &&
+               contractInfo->contractVersion == qray::qrayGetGpuContextContractVersion() &&
+               contractInfo->minimumVulkanApiVersion >= VK_API_VERSION_1_3 &&
+               contractInfo->maximumFramesInFlight >= 1u &&
+               contractInfo->maximumQueuesPerFamily >= 1u,
+           "QrayGpuContractInfo reports contract version, Vulkan 1.3+, frames and queue limits");
+
+    if (contractInfo != nullptr)
+    {
+        d3gpu::D3GpuRequirementsStorage storage;
+        TestGpuContractRequirements(*contractInfo, storage);
+        TestGpuClampedRequirements(*contractInfo);
+        TestGpuPhysicalDeviceValidation();
+        TestGpuFeatureChainAndMemory(storage);
+        TestGpuFormatDecoders();
+        TestGpuSurfaceConversion();
+        TestGpuControllerStateMachine();
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -5974,8 +9784,10 @@ int main(int argc, char **argv)
         return ExportLightsYamlCli(argv[2], argv[3], argv[4]);
     }
     RunSyntheticTests();
+    RunDefaultPbrSyntheticSuite();
     RunSyntheticBugRegressionSuite();
     RunRealDoom3Checks();
+    RunRealD3xpParityChecks();
     RunPlayerReflectionHelperChecks();
     RunEditorStandardLightBindingTests();
     RunFakeLightFlareFilterTests();
@@ -5986,10 +9798,13 @@ int main(int argc, char **argv)
     RunSurfaceOverrideCoordinateRemapTests();
     RunDynamicUidAndFireflyPolicyTests();
     RunQrayParamRegistryCompletenessTests();
+    RunSkyAtmosphereAndFogAuditTests();
     RunRigidInstancingHelperTests();
     RunEyeballAndDecalSpectrumBugTests();
-    RunSurfaceStainBridgeTests();
+    RunParticlesFxAndDecalsParityTests();
     RunSingleSlotWorkerTests();
+    RunSpatialContractTests();
+    RunGpuContextContractTests();
     RunQrayPhysicsHostTests();
 
     if (gFailures == 0)

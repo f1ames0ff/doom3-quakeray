@@ -4,6 +4,7 @@
 #include "D3ImageDecoder.h"
 #include "D3Material.h"
 #include "D3Model.h"
+#include "D3SpatialHelpers.h"
 
 #include <algorithm>
 #include <array>
@@ -1023,7 +1024,8 @@ public:
             return;
         }
         const D3MaterialDef matDef = ResolveMaterial(materialName);
-        if (matDef.IsHelperNoDraw() || matDef.IsFakeLightFlare() || matDef.spectrum != 0)
+        if (matDef.IsHelperNoDraw() || matDef.IsFakeLightFlare() || matDef.spectrum != 0 ||
+            matDef.IsCurrentRenderDistortionOnly())
         {
             return;
         }
@@ -1060,13 +1062,7 @@ public:
                                   rot[2][1] * src.position[2] + offset[1];
                 dst.position[2] = rot[0][2] * src.position[0] + rot[1][2] * src.position[1] +
                                   rot[2][2] * src.position[2] + offset[2];
-                dst.normal[0] = rot[0][0] * src.normal[0] + rot[1][0] * src.normal[1] +
-                                rot[2][0] * src.normal[2];
-                dst.normal[1] = rot[0][1] * src.normal[0] + rot[1][1] * src.normal[1] +
-                                rot[2][1] * src.normal[2];
-                dst.normal[2] = rot[0][2] * src.normal[0] + rot[1][2] * src.normal[1] +
-                                rot[2][2] * src.normal[2];
-                Normalize3(dst.normal);
+                TransformD3RowBasisNormalInverseTranspose(rot, src.normal, dst.normal);
             }
             if (!std::isfinite(dst.position[0]) || !std::isfinite(dst.position[1]) ||
                 !std::isfinite(dst.position[2]))
@@ -1248,6 +1244,12 @@ public:
                         ? LeafToCluster(m_scene.worldClusters, knownAreaIndex + 1)
                         : ResolvePointClusterFromScene(m_scene, centroid, avgNormal);
 
+                if (matDef.isSky && knownAreaIndex < 0 &&
+                    cluster < m_scene.worldClusters.skyVis.size())
+                {
+                    m_scene.worldClusters.skyVis[cluster] = 1u;
+                }
+
                 AppendCheckedFaceToSurface(surf, triVerts, avgNormal, cluster);
 
                 const uint32_t sceneBase = static_cast<uint32_t>(m_scene.vertices.size());
@@ -1385,7 +1387,7 @@ void BuildWorldClustersFromProc(const ProcParsedData &proc, EditorScene &scene)
     wc.flags.assign(cappedClusterCount, 0u);
     wc.contents.assign(rawLeafCount, -1); // CONTENTS_EMPTY
     wc.leafCluster.resize(rawLeafCount);
-    wc.skyVis.assign(cappedClusterCount, 0u);
+    wc.skyVis.assign((cappedClusterCount + 7u) / 8u, 0u);
 
     wc.contents[0] = -2; // CONTENTS_SOLID
     wc.leafCluster[0] = 0u;
@@ -1457,12 +1459,14 @@ void FinalizeSkyClusterVisibility(const ProcParsedData &proc, const std::vector<
     {
         return;
     }
+    bool anySky = false;
     for (size_t i = 1; i < areaSkyFlags.size() && i < wc.leafCluster.size(); ++i)
     {
         if (areaSkyFlags[i])
         {
             const uint32_t c = wc.leafCluster[i];
-            wc.skyVis[c] = 1u;
+            SetD3ClusterSkyVisBit(wc.skyVis, c);
+            anySky = true;
             const size_t areaIdx = i - 1u;
             if (areaIdx < proc.areaAdjacency.size())
             {
@@ -1470,11 +1474,19 @@ void FinalizeSkyClusterVisibility(const ProcParsedData &proc, const std::vector<
                 {
                     if (adjArea >= 0 && static_cast<size_t>(adjArea + 1) < wc.leafCluster.size())
                     {
-                        wc.skyVis[wc.leafCluster[static_cast<size_t>(adjArea + 1)]] = 1u;
+                        SetD3ClusterSkyVisBit(wc.skyVis,
+                                              wc.leafCluster[static_cast<size_t>(adjArea + 1)]);
                     }
                 }
             }
         }
+    }
+    // Cluster 0 holds fallback/unclustered geometry; on maps with sky surfaces it keeps sky
+    // visibility so unclustered outdoor geometry still sees the sky, while completely indoor
+    // maps stay all-zero.
+    if (anySky)
+    {
+        SetD3ClusterSkyVisBit(wc.skyVis, 0u);
     }
 }
 
@@ -1662,6 +1674,54 @@ void AppendLightsFromEntities(const std::vector<MapEntity> &entities, const Edit
         {
             AppendLightFromEntity(ent, scene, matLib, outLights);
         }
+    }
+}
+
+// Map FX points (func_emitter / func_fx / func_smoke) shown in the editor's FX marker list so
+// each one can be replaced with an authored emitter preset.
+void AppendD3FxMarkers(const std::vector<MapEntity> &entities, EditorScene &scene)
+{
+    scene.spriteMarkers.clear();
+    for (const MapEntity &ent : entities)
+    {
+        const std::string cls = ToLowerAscii(ent.Get("classname"));
+        std::string asset;
+        if (cls == "func_emitter")
+        {
+            asset = ent.Get("model");
+        }
+        else if (cls == "func_fx")
+        {
+            asset = ent.Get("fx");
+        }
+        else if (cls == "func_smoke")
+        {
+            asset = ent.Get("smoke");
+        }
+        else
+        {
+            continue;
+        }
+        if (asset.empty() || !ent.Has("origin"))
+        {
+            continue;
+        }
+
+        EditorSpriteMarker marker;
+        marker.className = ent.Get("classname");
+        marker.spriteModel = asset;
+        marker.groupTag = asset;
+        ParseVec3String(ent.Get("origin"), marker.origin);
+
+        float rot[3][3];
+        if (ParseDoom3RotationOrAngle(ent, rot))
+        {
+            // Local Z (up) axis is the emission direction.
+            marker.direction[0] = rot[2][0];
+            marker.direction[1] = rot[2][1];
+            marker.direction[2] = rot[2][2];
+        }
+        scene.spriteMarkers.push_back(std::move(marker));
     }
 }
 
@@ -2099,6 +2159,8 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
         BakeStaticMapEntities(entities, namedSubmodels, options, sourceName,
                               options.includeInlineSubmodels, &builder, nullptr);
 
+        AppendD3FxMarkers(entities, scene);
+
         // Strict Pitfall 3/4 compliance: populate scene.lights ONLY when parseBspLights == true
         if (options.parseBspLights)
         {
@@ -2513,4 +2575,475 @@ bool ProbeD3EditorSceneRayFast(const EditorScene &scene, const D3SceneRayAcceler
                                bool skipLeafLookup)
 {
     return ProbeD3EditorSceneRayImpl(scene, &accel, originUnits, dir, maxDistUnits, outHit, skipLeafLookup);
+}
+
+float D3SrgbToLinear(float c)
+{
+    if (!std::isfinite(c) || c <= 0.0f)
+    {
+        return 0.0f;
+    }
+    if (c <= 0.04045f)
+    {
+        return c / 12.92f;
+    }
+    return std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+
+bool BuildD3VulkanCubemapFaces(const EditorScene &scene,
+                               std::array<std::vector<uint8_t>, 6> &outFaces,
+                               uint32_t &outSideSize)
+{
+    outSideSize = 0;
+    for (std::vector<uint8_t> &face : outFaces)
+    {
+        face.clear();
+    }
+
+    const uint32_t size = scene.generatedSkyboxSize;
+    if (size == 0u)
+    {
+        return false;
+    }
+    const size_t n = static_cast<size_t>(size);
+    const size_t expectedBytes = n * n * 4u;
+    for (int slot = 0; slot < 6; ++slot)
+    {
+        if (scene.generatedSkyboxFaces[static_cast<size_t>(slot)].size() < expectedBytes)
+        {
+            return false;
+        }
+    }
+
+    // QuakeRay skybox slots [0..5] = [+X, +Y, -X, -Y, +Z, -Z] -> Vulkan QrCubemapFaceData
+    // [+X, -X, +Y, -Y, +Z, -Z]. Each per-face mapping is an involution, so the same
+    // reorientation used by TransformNativeCubeFaceToSkyboxSlot maps slot -> Vulkan face.
+    static constexpr int kVulkanFaceForSlot[6] = { 0, 2, 1, 3, 4, 5 };
+    for (int slot = 0; slot < 6; ++slot)
+    {
+        const int vkFace = kVulkanFaceForSlot[slot];
+        const std::vector<uint8_t> &src = scene.generatedSkyboxFaces[static_cast<size_t>(slot)];
+        std::vector<uint8_t> &dst = outFaces[static_cast<size_t>(vkFace)];
+        dst.resize(expectedBytes);
+        for (size_t y = 0; y < n; ++y)
+        {
+            for (size_t x = 0; x < n; ++x)
+            {
+                size_t sx = x;
+                size_t sy = y;
+                switch (slot)
+                {
+                case 0: // +X: transpose
+                case 4: // +Z: transpose
+                case 5: // -Z: transpose
+                    sx = y;
+                    sy = x;
+                    break;
+                case 1: // +Y: vertical flip
+                    sx = x;
+                    sy = n - 1u - y;
+                    break;
+                case 2: // -X: horizontal + vertical flip + transpose
+                    sx = n - 1u - y;
+                    sy = n - 1u - x;
+                    break;
+                case 3: // -Y: horizontal flip
+                    sx = n - 1u - x;
+                    sy = y;
+                    break;
+                default:
+                    break;
+                }
+                const size_t dstOfs = (y * n + x) * 4u;
+                const size_t srcOfs = (sy * n + sx) * 4u;
+                dst[dstOfs + 0u] = src[srcOfs + 0u];
+                dst[dstOfs + 1u] = src[srcOfs + 1u];
+                dst[dstOfs + 2u] = src[srcOfs + 2u];
+                dst[dstOfs + 3u] = 255u;
+            }
+        }
+    }
+    outSideSize = size;
+    return true;
+}
+
+bool ComputeD3SkyboxBrightPoint(const EditorScene &scene, float lumaThreshold,
+                                float outDir[3], float outLinearRgb[3])
+{
+    static constexpr int kSkyTexOrder[6] = { 0, 2, 1, 3, 4, 5 };
+    static constexpr int kStToVec[6][3] = {
+        { 3, -1, 2 },  { -3, 1, 2 },  { 1, 3, 2 },
+        { -1, -3, 2 }, { -2, -1, 3 }, { 2, -1, -3 },
+    };
+
+    const uint32_t size = scene.generatedSkyboxSize;
+    if (size == 0u)
+    {
+        return false;
+    }
+    const size_t n = static_cast<size_t>(size);
+    const size_t expectedBytes = n * n * 4u;
+    const float threshold = std::clamp(std::isfinite(lumaThreshold) ? lumaThreshold : 0.0f, 0.0f, 1.0f);
+    const size_t step = std::max<size_t>(1u, n / 64u);
+
+    bool hasUpper = false;
+    bool hasAny = false;
+    float bestUpperLum = -1.0f;
+    float bestAnyLum = -1.0f;
+    float bestUpperDir[3] = { 0.0f, 0.0f, 1.0f };
+    float bestAnyDir[3] = { 0.0f, 0.0f, 1.0f };
+    float bestUpperRgb[3] = { 1.0f, 1.0f, 1.0f };
+    float bestAnyRgb[3] = { 1.0f, 1.0f, 1.0f };
+
+    for (int axis = 0; axis < 6; ++axis)
+    {
+        const int face = kSkyTexOrder[axis];
+        const std::vector<uint8_t> &rgba = scene.generatedSkyboxFaces[static_cast<size_t>(face)];
+        if (rgba.size() < expectedBytes)
+        {
+            continue;
+        }
+        for (size_t row = 0; row < n; row += step)
+        {
+            const float t = 1.0f - (2.0f * (static_cast<float>(row) + 0.5f) / static_cast<float>(n));
+            for (size_t col = 0; col < n; col += step)
+            {
+                const float s = (2.0f * (static_cast<float>(col) + 0.5f) / static_cast<float>(n)) - 1.0f;
+                const float b[3] = { s, t, 1.0f };
+                float dir[3] = { 0.0f, 0.0f, 1.0f };
+                for (int j = 0; j < 3; ++j)
+                {
+                    const int k = kStToVec[axis][j];
+                    const int axisIdx = std::clamp((k < 0 ? -k : k) - 1, 0, 2);
+                    dir[j] = (k < 0) ? -b[axisIdx] : b[axisIdx];
+                }
+                const float lenSq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                if (lenSq <= 1e-8f)
+                {
+                    continue;
+                }
+                const float invLen = 1.0f / std::sqrt(lenSq);
+                dir[0] *= invLen;
+                dir[1] *= invLen;
+                dir[2] *= invLen;
+
+                const size_t ofs = (row * n + col) * 4u;
+                const float lr = D3SrgbToLinear(static_cast<float>(rgba[ofs + 0u]) / 255.0f);
+                const float lg = D3SrgbToLinear(static_cast<float>(rgba[ofs + 1u]) / 255.0f);
+                const float lb = D3SrgbToLinear(static_cast<float>(rgba[ofs + 2u]) / 255.0f);
+                const float lum = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb;
+                if (lum <= threshold)
+                {
+                    continue;
+                }
+                if (lum > bestAnyLum)
+                {
+                    bestAnyLum = lum;
+                    hasAny = true;
+                    std::memcpy(bestAnyDir, dir, sizeof(dir));
+                    bestAnyRgb[0] = lr;
+                    bestAnyRgb[1] = lg;
+                    bestAnyRgb[2] = lb;
+                }
+                if (dir[2] > 0.02f && lum > bestUpperLum)
+                {
+                    bestUpperLum = lum;
+                    hasUpper = true;
+                    std::memcpy(bestUpperDir, dir, sizeof(dir));
+                    bestUpperRgb[0] = lr;
+                    bestUpperRgb[1] = lg;
+                    bestUpperRgb[2] = lb;
+                }
+            }
+        }
+    }
+
+    if (hasUpper)
+    {
+        std::memcpy(outDir, bestUpperDir, sizeof(bestUpperDir));
+        std::memcpy(outLinearRgb, bestUpperRgb, sizeof(bestUpperRgb));
+        return true;
+    }
+    if (hasAny)
+    {
+        std::memcpy(outDir, bestAnyDir, sizeof(bestAnyDir));
+        std::memcpy(outLinearRgb, bestAnyRgb, sizeof(bestAnyRgb));
+        return true;
+    }
+    return false;
+}
+
+bool BuildD3MetricFogVolume(const D3FogLightInput &input, QrFogVolume &outVolume)
+{
+    outVolume = {};
+    if (!input.valid)
+    {
+        return false;
+    }
+
+    constexpr float kUnitsPerMeter = 40.0f;
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        float lo = std::min(input.minsUnits[axis], input.maxsUnits[axis]);
+        float hi = std::max(input.minsUnits[axis], input.maxsUnits[axis]);
+        if (!std::isfinite(lo) || !std::isfinite(hi))
+        {
+            return false;
+        }
+        if (hi - lo < 1e-3f)
+        {
+            hi = lo + 1.0f;
+        }
+        outVolume.pointA.data[axis] = lo / kUnitsPerMeter;
+        outVolume.pointB.data[axis] = hi / kUnitsPerMeter;
+    }
+
+    // Doom 3 R_FogImage decay: step[256] *= 0.982f per radius bin (DEFAULT_FOG_DISTANCE = 500u).
+    // alpha(d) = 1 - 0.982^(255 * d / fogDist) => exponential rate k = 255 * -ln(0.982) / fogDist.
+    // QrFogVolume stores half-extinction distance (density = ln(2) / halfExtinctionDistance).
+    const float fogDistUnits =
+        (std::isfinite(input.fogDistanceUnits) && input.fogDistanceUnits > 1.0f)
+            ? input.fogDistanceUnits
+            : 500.0f;
+    constexpr float kLn2 = 0.6931471805599453f;
+    const float decayPerStep = -std::log(0.982f);
+    const float halfExtinctionMeters =
+        fogDistUnits * (kLn2 / (255.0f * decayPerStep)) / kUnitsPerMeter;
+    outVolume.halfExtinctionDistance = std::max(0.05f, halfExtinctionMeters);
+
+    for (int c = 0; c < 3; ++c)
+    {
+        const float v =
+            std::isfinite(input.colorRgb[c]) ? std::clamp(input.colorRgb[c], 0.0f, 1.0f) : 0.0f;
+        outVolume.color.data[c] = D3SrgbToLinear(v);
+    }
+    outVolume.softface = (input.softface >= 1u && input.softface <= 6u) ? input.softface : 0u;
+    return true;
+}
+
+void SelectTopD3FogVolumes(const std::vector<D3FogLightInput> &inputs,
+                           const float viewerPosUnits[3],
+                           std::vector<QrFogVolume> &outVolumes,
+                           uint32_t maxCount)
+{
+    outVolumes.clear();
+    if (inputs.empty() || maxCount == 0u)
+    {
+        return;
+    }
+    const uint32_t limit = std::min<uint32_t>(
+        maxCount, static_cast<uint32_t>(QR_MAX_FOG_VOLUMES));
+
+    struct RankedFog
+    {
+        float distSq = 0.0f;
+        uint64_t sortKey = 0ull;
+        size_t index = 0;
+    };
+    std::vector<RankedFog> ranked;
+    ranked.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i)
+    {
+        if (!inputs[i].valid)
+        {
+            continue;
+        }
+        float distSq = 0.0f;
+        for (int a = 0; a < 3; ++a)
+        {
+            const float lo = std::min(inputs[i].minsUnits[a], inputs[i].maxsUnits[a]);
+            const float hi = std::max(inputs[i].minsUnits[a], inputs[i].maxsUnits[a]);
+            const float v = viewerPosUnits ? viewerPosUnits[a] : 0.0f;
+            const float d = (v < lo) ? (lo - v) : ((v > hi) ? (v - hi) : 0.0f);
+            distSq += d * d;
+        }
+        ranked.push_back(RankedFog{ distSq, inputs[i].sortKey, i });
+    }
+
+    std::sort(ranked.begin(), ranked.end(),
+              [](const RankedFog &a, const RankedFog &b) {
+                  if (a.distSq != b.distSq)
+                  {
+                      return a.distSq < b.distSq;
+                  }
+                  if (a.sortKey != b.sortKey)
+                  {
+                      return a.sortKey < b.sortKey;
+                  }
+                  return a.index < b.index;
+              });
+
+    const size_t take = std::min<size_t>(ranked.size(), limit);
+    outVolumes.reserve(take);
+    for (size_t i = 0; i < take; ++i)
+    {
+        QrFogVolume vol{};
+        if (BuildD3MetricFogVolume(inputs[ranked[i].index], vol))
+        {
+            outVolumes.push_back(vol);
+        }
+    }
+}
+
+bool ExtractD3ProcFogVolumesMemory(const std::vector<uint8_t> &bytes,
+                                   const std::string &sourceName,
+                                   const EditorSceneLoadOptions &options,
+                                   const float viewerPosUnits[3],
+                                   std::vector<QrFogVolume> &outVolumes,
+                                   uint32_t maxCount)
+{
+    outVolumes.clear();
+    if (!IsDoom3ProcMemory(bytes))
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> mapBytes;
+    if (!LoadCompanionMapBytes(sourceName, options, mapBytes))
+    {
+        return true;
+    }
+
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(options.assets);
+    const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+    std::vector<D3FogLightInput> inputs;
+    uint64_t orderIdx = 0ull;
+
+    for (const MapEntity &ent : entities)
+    {
+        ++orderIdx;
+        if (ToLowerAscii(ent.Get("classname")) != "light")
+        {
+            continue;
+        }
+        if (ent.Get("start_off") == "1" || ent.Get("cinematic") == "1" || ent.Get("parallel") == "1")
+        {
+            continue;
+        }
+        const std::string texNorm = NormalizeD3MaterialName(ent.Get("texture"));
+        if (texNorm.rfind("fogs/", 0) != 0)
+        {
+            continue;
+        }
+        const D3MaterialDef *matDef = matLib ? matLib->Find(texNorm) : nullptr;
+        if (matDef != nullptr)
+        {
+            if (!matDef->isFogLight || matDef->isBlendLight || matDef->spectrum != 0)
+            {
+                continue;
+            }
+        }
+        else
+        {
+            // Fallback when no material library is mounted: skip known blendLight fog entries.
+            if (texNorm == "fogs/pitfog" || texNorm == "fogs/sentest" || texNorm == "fogs/filter" ||
+                texNorm.rfind("fogs/glare", 0) == 0)
+            {
+                continue;
+            }
+        }
+
+        D3FogLightInput input{};
+        float tint[3] = { 1.0f, 1.0f, 1.0f };
+        if (ent.Has("_color"))
+        {
+            ParseVec3String(ent.Get("_color"), tint, 1.0f, 1.0f, 1.0f);
+            const float scale =
+                (tint[0] > 1.0f || tint[1] > 1.0f || tint[2] > 1.0f) ? (1.0f / 255.0f) : 1.0f;
+            for (int c = 0; c < 3; ++c)
+            {
+                input.colorRgb[c] =
+                    std::clamp(std::isfinite(tint[c]) ? tint[c] * scale : 0.0f, 0.0f, 1.0f);
+            }
+        }
+        else
+        {
+            input.colorRgb[0] = input.colorRgb[1] = input.colorRgb[2] = 1.0f;
+        }
+
+        float fogDist = 500.0f;
+        if (ent.Has("shaderParm3") && !ent.Get("shaderParm3").empty())
+        {
+            const float parsed = std::strtof(ent.Get("shaderParm3").c_str(), nullptr);
+            if (std::isfinite(parsed) && parsed > 1.0f)
+            {
+                fogDist = parsed;
+            }
+        }
+        input.fogDistanceUnits = fogDist;
+        input.softface = (texNorm.find("pitfog") != std::string::npos) ? 6u : 0u;
+
+        float basePos[3]{};
+        float rot[3][3]{};
+        bool hasRot = false;
+        float centerOffset[3]{};
+        bool hasCenterOffset = false;
+        ResolveDoom3LightTransform(ent, basePos, rot, hasRot, centerOffset, hasCenterOffset);
+
+        float lightRadiusVec[3]{};
+        const std::string radiusStr = ent.Get("light_radius");
+        if (!radiusStr.empty())
+        {
+            ParseVec3String(radiusStr, lightRadiusVec, 300.0f, 300.0f, 300.0f);
+        }
+        else
+        {
+            const float r = ent.Has("light") ? std::strtof(ent.Get("light").c_str(), nullptr) : 300.0f;
+            lightRadiusVec[0] = lightRadiusVec[1] = lightRadiusVec[2] = (r > 0.0f ? r : 300.0f);
+        }
+        const float rx = std::fabs(lightRadiusVec[0]);
+        const float ry = std::fabs(lightRadiusVec[1]);
+        const float rz = std::fabs(lightRadiusVec[2]);
+        float center[3] = { basePos[0], basePos[1], basePos[2] };
+        if (hasCenterOffset)
+        {
+            center[0] += centerOffset[0];
+            center[1] += centerOffset[1];
+            center[2] += centerOffset[2];
+        }
+        if (!hasRot)
+        {
+            input.minsUnits[0] = center[0] - rx;
+            input.minsUnits[1] = center[1] - ry;
+            input.minsUnits[2] = center[2] - rz;
+            input.maxsUnits[0] = center[0] + rx;
+            input.maxsUnits[1] = center[1] + ry;
+            input.maxsUnits[2] = center[2] + rz;
+        }
+        else
+        {
+            float mins[3] = { 1e30f, 1e30f, 1e30f };
+            float maxs[3] = { -1e30f, -1e30f, -1e30f };
+            for (int sx = -1; sx <= 1; sx += 2)
+            {
+                for (int sy = -1; sy <= 1; sy += 2)
+                {
+                    for (int sz = -1; sz <= 1; sz += 2)
+                    {
+                        const float lx = static_cast<float>(sx) * rx;
+                        const float ly = static_cast<float>(sy) * ry;
+                        const float lz = static_cast<float>(sz) * rz;
+                        for (int a = 0; a < 3; ++a)
+                        {
+                            const float wp = center[a] + rot[0][a] * lx + rot[1][a] * ly +
+                                             rot[2][a] * lz;
+                            mins[a] = std::min(mins[a], wp);
+                            maxs[a] = std::max(maxs[a], wp);
+                        }
+                    }
+                }
+            }
+            for (int a = 0; a < 3; ++a)
+            {
+                input.minsUnits[a] = mins[a];
+                input.maxsUnits[a] = maxs[a];
+            }
+        }
+        input.sortKey = orderIdx;
+        input.valid = true;
+        inputs.push_back(input);
+    }
+
+    SelectTopD3FogVolumes(inputs, viewerPosUnits, outVolumes, maxCount);
+    return true;
 }

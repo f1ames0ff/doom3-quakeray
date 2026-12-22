@@ -448,6 +448,261 @@ bool ParseAudioHrtf(const char *text, QrayRuntimeBridgeState &s)
     return true;
 }
 
+std::string FmtHostSmokeWind(const QrayRuntimeBridgeState &s)
+{
+    return FormatVec3Raw(s.host.smokeWindDir.data());
+}
+bool ParseHostSmokeWind(const char *text, QrayRuntimeBridgeState &s)
+{
+    float parsed[3]{};
+    if (!ParseRawVec3(text, -1000.0f, 1000.0f, parsed))
+    {
+        return false;
+    }
+    const float lenSq = parsed[0] * parsed[0] + parsed[1] * parsed[1] + parsed[2] * parsed[2];
+    if (!std::isfinite(lenSq) || lenSq <= 1e-8f)
+    {
+        return false;
+    }
+    s.host.smokeWindDir = { parsed[0], parsed[1], parsed[2] };
+    return true;
+}
+
+} // namespace
+
+uint32_t ParseQrayDebugDrawFlags(const char *text, bool &outValid)
+{
+    outValid = false;
+    if (!text)
+    {
+        return 0u;
+    }
+    const std::string lower = ToLowerAsciiLocal(text);
+    size_t begin = 0;
+    while (begin < lower.size() && std::isspace(static_cast<unsigned char>(lower[begin])))
+    {
+        ++begin;
+    }
+    size_t end = lower.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(lower[end - 1u])))
+    {
+        --end;
+    }
+    if (begin == end)
+    {
+        return 0u;
+    }
+    const std::string expr = lower.substr(begin, end - begin);
+    if (expr == "off" || expr == "none" || expr == "0")
+    {
+        outValid = true;
+        return 0u;
+    }
+
+    uint32_t flags = 0u;
+    size_t pos = 0u;
+    while (pos < expr.size())
+    {
+        while (pos < expr.size() &&
+               (std::isspace(static_cast<unsigned char>(expr[pos])) || expr[pos] == ',' ||
+                expr[pos] == '+' || expr[pos] == '|'))
+        {
+            ++pos;
+        }
+        if (pos >= expr.size())
+        {
+            break;
+        }
+        size_t tokEnd = pos;
+        while (tokEnd < expr.size() && !std::isspace(static_cast<unsigned char>(expr[tokEnd])) &&
+               expr[tokEnd] != ',' && expr[tokEnd] != '+' && expr[tokEnd] != '|')
+        {
+            ++tokEnd;
+        }
+        const std::string_view tok(expr.data() + pos, tokEnd - pos);
+        pos = tokEnd;
+
+        if (tok.rfind("0x", 0) == 0 || tok.rfind("0X", 0) == 0)
+        {
+            const std::string tokenStr(tok);
+            char *parseEnd = nullptr;
+            const unsigned long long v = std::strtoull(tokenStr.c_str(), &parseEnd, 16);
+            if (parseEnd == tokenStr.c_str() || parseEnd != tokenStr.c_str() + tokenStr.size())
+            {
+                return 0u;
+            }
+            flags |= static_cast<uint32_t>(v);
+            continue;
+        }
+        if (tok == "off" || tok == "none")
+        {
+            continue;
+        }
+        if (tok == "direct" || tok == "diffuse_direct" || tok == "only_direct" ||
+            tok == "only_diffuse_direct")
+        {
+            flags |= QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT;
+        }
+        else if (tok == "indirect" || tok == "diffuse_indirect" || tok == "only_indirect" ||
+                 tok == "only_diffuse_indirect")
+        {
+            flags |= QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT;
+        }
+        else if (tok == "specular" || tok == "only_specular")
+        {
+            flags |= QR_DEBUG_DRAW_ONLY_SPECULAR_BIT;
+        }
+        else if (tok == "unfiltered_direct" || tok == "unfiltered_diffuse_direct")
+        {
+            flags |= QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT;
+        }
+        else if (tok == "unfiltered_indirect" || tok == "unfiltered_diffuse_indirect")
+        {
+            flags |= QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_INDIRECT_BIT;
+        }
+        else if (tok == "unfiltered_specular")
+        {
+            flags |= QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT;
+        }
+        else if (tok == "albedo_white" || tok == "white_albedo")
+        {
+            flags |= QR_DEBUG_DRAW_ALBEDO_WHITE_BIT;
+        }
+        else if (tok == "motion_vectors" || tok == "motion")
+        {
+            flags |= QR_DEBUG_DRAW_MOTION_VECTORS_BIT;
+        }
+        else if (tok == "gradients")
+        {
+            flags |= QR_DEBUG_DRAW_GRADIENTS_BIT;
+        }
+        else if (tok == "q2rtx_core" || tok == "core")
+        {
+            flags |= QR_DEBUG_DRAW_Q2RTX_CORE_BIT;
+        }
+        else if (tok == "god_rays" || tok == "godrays")
+        {
+            flags |= QR_DEBUG_DRAW_GOD_RAYS_BIT;
+        }
+        else if (tok == "stats" || tok == "ray_stats")
+        {
+            flags |= QR_DEBUG_DRAW_STATS_BIT;
+        }
+        else if (tok == "luma")
+        {
+            flags |= QR_DEBUG_DRAW_LUMA_BIT;
+        }
+        else if (tok == "pass_stats")
+        {
+            flags |= QR_DEBUG_DRAW_PASS_STATS_BIT;
+        }
+        else if (tok == "spec_history_len" || tok == "spec_history" ||
+                 tok == "specular_history_len")
+        {
+            flags |= QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT;
+        }
+        else if (tok == "spec_gradient" || tok == "specular_gradient")
+        {
+            flags |= QR_DEBUG_DRAW_SPEC_GRADIENT_BIT;
+        }
+        else
+        {
+            bool allDigits = true;
+            for (char ch : tok)
+            {
+                if (!std::isdigit(static_cast<unsigned char>(ch)))
+                {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (!allDigits)
+            {
+                return 0u;
+            }
+            char *parseEnd = nullptr;
+            const unsigned long long v = std::strtoull(std::string(tok).c_str(), &parseEnd, 10);
+            flags |= static_cast<uint32_t>(v);
+        }
+    }
+    outValid = true;
+    return flags;
+}
+
+std::string FormatQrayDebugDrawFlags(uint32_t flags)
+{
+    if (flags == 0u)
+    {
+        return "off";
+    }
+    struct FlagName
+    {
+        uint32_t bit;
+        const char *name;
+    };
+    static constexpr FlagName kFlags[] = {
+        { QR_DEBUG_DRAW_ONLY_DIFFUSE_DIRECT_BIT, "direct" },
+        { QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "indirect" },
+        { QR_DEBUG_DRAW_ONLY_SPECULAR_BIT, "specular" },
+        { QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_DIRECT_BIT, "unfiltered_direct" },
+        { QR_DEBUG_DRAW_UNFILTERED_DIFFUSE_INDIRECT_BIT, "unfiltered_indirect" },
+        { QR_DEBUG_DRAW_UNFILTERED_SPECULAR_BIT, "unfiltered_specular" },
+        { QR_DEBUG_DRAW_ALBEDO_WHITE_BIT, "albedo_white" },
+        { QR_DEBUG_DRAW_MOTION_VECTORS_BIT, "motion_vectors" },
+        { QR_DEBUG_DRAW_GRADIENTS_BIT, "gradients" },
+        { QR_DEBUG_DRAW_Q2RTX_CORE_BIT, "q2rtx_core" },
+        { QR_DEBUG_DRAW_GOD_RAYS_BIT, "god_rays" },
+        { QR_DEBUG_DRAW_STATS_BIT, "stats" },
+        { QR_DEBUG_DRAW_LUMA_BIT, "luma" },
+        { QR_DEBUG_DRAW_PASS_STATS_BIT, "pass_stats" },
+        { QR_DEBUG_DRAW_SPEC_HISTORY_LEN_BIT, "spec_history_len" },
+        { QR_DEBUG_DRAW_SPEC_GRADIENT_BIT, "spec_gradient" },
+    };
+    std::string out;
+    uint32_t remaining = flags;
+    for (const FlagName &f : kFlags)
+    {
+        if ((remaining & f.bit) != 0u)
+        {
+            if (!out.empty())
+            {
+                out.push_back('+');
+            }
+            out += f.name;
+            remaining &= ~f.bit;
+        }
+    }
+    if (remaining != 0u)
+    {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "0x%x", static_cast<unsigned>(remaining));
+        if (!out.empty())
+        {
+            out.push_back('+');
+        }
+        out += buf;
+    }
+    return out;
+}
+
+namespace {
+
+std::string FmtDebugDrawFlags(const QrayRuntimeBridgeState &s)
+{
+    return FormatQrayDebugDrawFlags(s.host.debugDrawFlags);
+}
+bool ParseDebugDrawFlags(const char *text, QrayRuntimeBridgeState &s)
+{
+    bool valid = false;
+    const uint32_t flags = ParseQrayDebugDrawFlags(text, valid);
+    if (!valid)
+    {
+        return false;
+    }
+    s.host.debugDrawFlags = flags;
+    return true;
+}
+
 #define QRAY_BOOL(cvar, edKey, grp, field, dtal, stRebuild, desc) \
     { cvar, edKey, QrayParamGroup::grp, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", desc, dtal, stRebuild, &FmtSettingsBool<&EditorRenderSettings::field>, &ParseSettingsBool<&EditorRenderSettings::field> }
 
@@ -491,7 +746,8 @@ std::vector<QrayParamDesc> BuildParamRegistry()
 
         // 2. GI & Denoiser
         QRAY_FLOAT("qray_denoiser", "rt_denoiser", Gi, denoiser, 0.0, 1.0, false, false, "Enable spatial/temporal path-traced denoiser"),
-        QRAY_FLOAT("qray_gi_level", "rt_gi_level", Gi, giLevel, 0.0, 2.0, false, false, "Global illumination bounce level (0=off, 1=1-bounce, 2=2-bounce)"),
+        QRAY_FLOAT("qray_gi_level", "rt_gi_level", Gi, giLevel, 0.0, 2.0, false, false, "Global illumination bounce level (0=off, 0.5=half-res, 1=1-bounce, 2=2-bounce)"),
+        { "qray_second_bounce", nullptr, QrayParamGroup::Gi, QrayParamType::Int, -1.0f, 1.0f, "-1=auto,0=off,1=on", "Override second indirect bounce independently (at gi_level=2; -1=auto from gi_level>=1.5)", false, false, &FmtHostInt<&QrayHostExtras::secondBounceOverride>, &ParseHostInt<&QrayHostExtras::secondBounceOverride, -1, 1> },
         QRAY_BOOL("qray_restir_gi", "rt_restir_gi", Gi, restirGi, false, false, "Enable ReSTIR GI spatiotemporal indirect resampling"),
         QRAY_BOOL("qray_light_volume", "rt_light_volume", Gi, lightVolume, false, false, "Enable idTech 8 LightVolume irradiance cache"),
         QRAY_FLOAT("qray_light_volume_weight", "rt_light_volume_weight", Gi, lightVolumeWeight, 0.0, 1.0, false, false, "Blend weight of LightVolume indirect lighting contribution"),
@@ -565,16 +821,16 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         QRAY_COLOR("qray_sky_clouds_color", "rt_sky_clouds_color", Sky, cloudsColor, "Cloud albedo tint RGB (0..255 or 0..1)"),
         QRAY_FLOAT("qray_sky_clouds_alpha", "rt_sky_clouds_alpha", Sky, cloudsAlpha, 0.0, 1.0, false, false, "Volumetric cloud opacity"),
         QRAY_FLOAT("qray_sky_clouds_coverage", "rt_sky_clouds_coverage", Sky, cloudsCoverage, 0.0, 1.0, false, false, "Cumulus cloud sky coverage (0..1)"),
-        QRAY_FLOAT("qray_sky_clouds_density", "rt_sky_clouds_density", Sky, cloudsDensity, 0.0, 5.0, false, false, "Cumulus cloud optical density"),
+        QRAY_FLOAT("qray_sky_clouds_density", "rt_sky_clouds_density", Sky, cloudsDensity, 0.0, 10.0, false, false, "Cumulus cloud optical density (0..10)"),
         QRAY_FLOAT("qray_sky_clouds_speed", "rt_sky_clouds_speed", Sky, cloudsSpeed, 0.0, 20.0, false, false, "Cloud wind drift speed"),
-        QRAY_INT("qray_sky_clouds_quality", "rt_sky_clouds_quality", Sky, cloudsQuality, 0, 4, "0..4", false, false, "Volumetric cloud raymarch quality"),
+        QRAY_INT("qray_sky_clouds_quality", "rt_sky_clouds_quality", Sky, cloudsQuality, 0, 3, "0=low,1=medium,2=high,3=ultra", false, false, "Volumetric cloud raymarch quality (0..3)"),
         QRAY_FLOAT("qray_sky_clouds_height", "rt_sky_clouds_height", Sky, cloudsHeight, 1000.0, 1000000.0, false, false, "Cloud base altitude in units"),
         QRAY_FLOAT("qray_sky_clouds_thickness", "rt_sky_clouds_thickness", Sky, cloudsThickness, 1000.0, 1000000.0, false, false, "Cloud layer vertical thickness in units"),
-        QRAY_FLOAT("qray_sky_clouds_scale", "rt_sky_clouds_scale", Sky, cloudsScale, 0.1, 10.0, false, false, "Cloud horizontal noise scale"),
-        QRAY_FLOAT("qray_sky_clouds_detail", "rt_sky_clouds_detail", Sky, cloudsDetail, 0.0, 2.0, false, false, "Cloud billow FBM detail intensity"),
-        QRAY_FLOAT("qray_sky_clouds_type", "rt_sky_clouds_type", Sky, cloudsType, 0.0, 2.0, false, false, "Cloud silhouette morph (stratus..cumulonimbus)"),
-        QRAY_FLOAT("qray_sky_clouds_silver_lining", "rt_sky_clouds_silver_lining", Sky, cloudsSilverLining, 0.0, 5.0, false, false, "Cloud forward-scattering silver lining intensity"),
-        QRAY_FLOAT("qray_sky_clouds_softness", "rt_sky_clouds_softness", Sky, cloudsSoftness, 0.0, 2.0, false, false, "Cloud edge softness"),
+        QRAY_FLOAT("qray_sky_clouds_scale", "rt_sky_clouds_scale", Sky, cloudsScale, 0.25, 4.0, false, false, "Cloud horizontal noise scale (0.25..4.0)"),
+        QRAY_FLOAT("qray_sky_clouds_detail", "rt_sky_clouds_detail", Sky, cloudsDetail, 0.0, 1.0, false, false, "Cloud billow FBM detail intensity (0..1)"),
+        QRAY_FLOAT("qray_sky_clouds_type", "rt_sky_clouds_type", Sky, cloudsType, 0.0, 1.0, false, false, "Cloud silhouette morph (0=stratus, 1=cumulus)"),
+        QRAY_FLOAT("qray_sky_clouds_silver_lining", "rt_sky_clouds_silver_lining", Sky, cloudsSilverLining, 0.0, 2.0, false, false, "Cloud forward-scattering silver lining intensity (0..2)"),
+        QRAY_FLOAT("qray_sky_clouds_softness", "rt_sky_clouds_softness", Sky, cloudsSoftness, 0.0, 1.0, false, false, "Cloud edge softness (0..1)"),
         QRAY_BOOL("qray_sky_cirrus", "rt_sky_cirrus", Sky, cirrusEnabled, false, false, "Enable high-altitude cirrus cloud layer"),
         QRAY_FLOAT("qray_sky_cirrus_coverage", "rt_sky_cirrus_coverage", Sky, cirrusCoverage, 0.0, 0.99, false, false, "Cirrus layer sky coverage"),
         QRAY_FLOAT("qray_sky_cirrus_density", "rt_sky_cirrus_density", Sky, cirrusDensity, 0.0, 4.0, false, false, "Cirrus layer optical density"),
@@ -589,7 +845,7 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         QRAY_COLOR("qray_sky_cosmic_color2", "rt_sky_cosmic_color2", Sky, cosmicColor2, "Cosmic secondary color RGB"),
         QRAY_FLOAT("qray_sky_space_factor", "rt_sky_space_factor", Sky, spaceFactor, 0.0, 1.0, false, false, "Blend factor toward deep-space backdrop"),
         QRAY_BOOL("qray_sky_planet", "rt_sky_planet", Sky, planetEnabled, false, false, "Render analytic 4K foreground planet in sky"),
-        QRAY_INT("qray_sky_planet_type", "rt_sky_planet_type", Sky, planetType, 0, 2, "0=gas,1=rocky,2=volcanic", false, false, "Procedural sky planet surface class"),
+        QRAY_INT("qray_sky_planet_type", "rt_sky_planet_type", Sky, planetType, 0, 2, "0=rocky,1=gas,2=volcanic", false, false, "Procedural sky planet surface class"),
         QRAY_FLOAT("qray_sky_planet_size", "rt_sky_planet_size", Sky, planetSize, 0.2, 3.0, false, false, "Procedural planet angular size"),
         QRAY_FLOAT("qray_sky_planet_pitch", "rt_sky_planet_pitch", Sky, planetPitch, -89.0, 89.0, false, false, "Procedural planet sky pitch degrees"),
         QRAY_FLOAT("qray_sky_planet_yaw", "rt_sky_planet_yaw", Sky, planetYaw, 0.0, 360.0, false, false, "Procedural planet sky yaw degrees"),
@@ -599,29 +855,30 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         // 5. Volumetrics, Fog & Light Shafts
         QRAY_BOOL("qray_sky_godrays", "rt_sky_godrays", Volumetrics, godRays, false, false, "Enable sun/sky god rays scattering"),
         QRAY_FLOAT("qray_sky_godrays_intensity", "rt_sky_godrays_intensity", Volumetrics, godRaysIntensity, 0.0, 10.0, false, false, "Sun/sky god ray intensity"),
-        QRAY_INT("qray_sky_godrays_quality", nullptr, Volumetrics, godRaysQuality, 0, 2, "0=low,1=medium,2=high", false, false, "God rays step quality (0..2)"),
+        QRAY_INT("qray_sky_godrays_quality", "rt_sky_godrays_quality", Volumetrics, godRaysQuality, 0, 4, "0=very_low,1=low,2=medium,3=high,4=ultra", false, false, "God rays step quality (0..4 -> sunStepScale)"),
         QRAY_FLOAT("qray_sky_godrays_sky_threshold", "rt_sky_godrays_sky_threshold", Volumetrics, godRaysSkyThreshold, 0.0, 1.0, false, false, "Sky luminance threshold for god rays"),
-        QRAY_INT("qray_volume_type", "rt_volume_type", Volumetrics, volumeType, 0, 2, "0=off,1=simple,2=volumetric", false, false, "Volumetric air scattering mode (0=off, 1=depth, 2=froxel)"),
-        QRAY_FLOAT("qray_volume_scatter", "rt_volume_scatter", Volumetrics, volumeScatter, 0.0, 2.0, false, false, "Volumetric air scattering coefficient"),
-        QRAY_FLOAT("qray_volume_ambient", "rt_volume_ambient", Volumetrics, volumeAmbient, 0.0, 20.0, false, false, "Volumetric ambient illumination multiplier"),
-        QRAY_FLOAT("qray_volume_far", "rt_volume_far", Volumetrics, volumeFar, 10.0, 20000.0, false, false, "Volumetric frustum far plane distance in units"),
-        QRAY_FLOAT("qray_volume_lintensity", "rt_volume_lintensity", Volumetrics, volumeLightIntensity, 0.0, 5000.0, false, false, "Volumetric sunlight scatter intensity"),
-        QRAY_FLOAT("qray_volume_lassymetry", "rt_volume_lassymetry", Volumetrics, volumeAsymmetry, -1.0, 1.0, false, false, "Henyey-Greenstein phase asymmetry (-1..1)"),
-        QRAY_BOOL("qray_fog_enable", nullptr, Volumetrics, fogEnabled, false, false, "Enable global exponential distance fog"),
-        QRAY_COLOR("qray_fog_color", nullptr, Volumetrics, fogColor, "Global fog color RGB (0..255 or 0..1)"),
-        QRAY_FLOAT("qray_fog_density", nullptr, Volumetrics, fogDensity, 0.0, 10.0, false, false, "Global distance fog density"),
-        QRAY_FLOAT("qray_fog_sky_blend", nullptr, Volumetrics, fogSkyBlend, 0.0, 1.0, false, false, "Blend fog extinction into sky dome"),
+        QRAY_INT("qray_volume_type", "rt_volume_type", Volumetrics, volumeType, 0, 2, "0=off,1=simple,2=volumetric", false, false, "Volumetric air scattering mode (bypassed under coreQ2RTX=1u; only qray_volume_far is active)"),
+        QRAY_FLOAT("qray_volume_scatter", "rt_volume_scatter", Volumetrics, volumeScatter, 0.0, 2.0, false, false, "Volumetric air scattering coefficient (bypassed under coreQ2RTX=1u)"),
+        QRAY_FLOAT("qray_volume_ambient", "rt_volume_ambient", Volumetrics, volumeAmbient, 0.0, 20.0, false, false, "Volumetric ambient illumination multiplier (bypassed under coreQ2RTX=1u)"),
+        QRAY_FLOAT("qray_volume_far", "rt_volume_far", Volumetrics, volumeFar, 10.0, 20000.0, false, false, "Volumetric frustum far plane distance in units (active via ResolveVolumetricCameraFar)"),
+        QRAY_FLOAT("qray_volume_lintensity", "rt_volume_lintensity", Volumetrics, volumeLightIntensity, 0.0, 5000.0, false, false, "Volumetric sunlight scatter intensity (bypassed under coreQ2RTX=1u)"),
+        QRAY_FLOAT("qray_volume_lassymetry", "rt_volume_lassymetry", Volumetrics, volumeAsymmetry, -1.0, 1.0, false, false, "Henyey-Greenstein phase asymmetry (-1..1; bypassed under coreQ2RTX=1u)"),
+        QRAY_BOOL("qray_fog_enable", "rt_fog_enable", Volumetrics, fogEnabled, false, false, "Enable global exponential distance fog"),
+        QRAY_COLOR("qray_fog_color", "rt_fog_color", Volumetrics, fogColor, "Global fog color RGB (0..255 or 0..1)"),
+        QRAY_FLOAT("qray_fog_density", "rt_fog_density", Volumetrics, fogDensity, 0.0, 10.0, false, false, "Global distance fog density"),
+        QRAY_FLOAT("qray_fog_sky_blend", "rt_fog_sky_blend", Volumetrics, fogSkyBlend, 0.0, 1.0, false, false, "Blend fog extinction into sky dome"),
         QRAY_BOOL("qray_light_shafts", "rt_light_shafts", Volumetrics, lightShafts, false, false, "Enable volumetric local light shafts"),
         QRAY_FLOAT("qray_light_shafts_intensity", "rt_light_shafts_intensity", Volumetrics, lightShaftsIntensity, 0.0, 10.0, false, false, "Volumetric light shafts brightness"),
         QRAY_INT("qray_light_shafts_resolution", "rt_light_shafts_resolution", Volumetrics, lightShaftsResolution, 0, 2, "0=quarter,1=half,2=full", false, false, "Light shafts internal trace resolution"),
-        QRAY_FLOAT("qray_light_shafts_density", nullptr, Volumetrics, lightShaftsDensity, 0.0, 1.0, false, false, "Light shafts media density (1/unit)"),
-        QRAY_FLOAT("qray_light_shafts_albedo", nullptr, Volumetrics, lightShaftsAlbedo, 0.0, 1.0, false, false, "Light shafts single-scattering albedo"),
-        QRAY_FLOAT("qray_light_shafts_local_fog", nullptr, Volumetrics, lightShaftsLocalFogScale, 0.0, 16.0, false, false, "Per-volume local fog density multiplier for shafts"),
-        QRAY_VEC3("qray_light_shafts_emissive", nullptr, Volumetrics, lightShaftsEmissive, 0.0, 16.0, "Ambient emissive mist color RGB for light shafts"),
-        QRAY_BOOL("qray_light_shafts_temporal", nullptr, Volumetrics, lightShaftsTemporal, false, false, "Enable temporal reprojection on volumetric light shafts"),
-        QRAY_BOOL("qray_light_shafts_sun", nullptr, Volumetrics, lightShaftsSun, false, false, "Include directional sun in light shafts pass"),
-        QRAY_INT("qray_light_shafts_debug", nullptr, Volumetrics, lightShaftsDebug, 0, 5, "0=off,1..5=debug", false, false, "Light shafts diagnostic visualization mode"),
-        QRAY_INT("qray_light_shafts_rays", nullptr, Volumetrics, lightShaftsRayBudget, 0, 1048576, nullptr, false, false, "Per-frame volumetric light shaft ray budget"),
+        QRAY_FLOAT("qray_light_shafts_density", "rt_light_shafts_density", Volumetrics, lightShaftsDensity, 0.0, 1.0, false, false, "Light shafts media density (1/unit)"),
+        QRAY_FLOAT("qray_light_shafts_albedo", "rt_light_shafts_albedo", Volumetrics, lightShaftsAlbedo, 0.0, 1.0, false, false, "Light shafts single-scattering albedo"),
+        QRAY_FLOAT("qray_light_shafts_local_fog", "rt_light_shafts_local_fog", Volumetrics, lightShaftsLocalFogScale, 0.0, 16.0, false, false, "Per-volume local fog density multiplier for shafts"),
+        QRAY_VEC3("qray_light_shafts_emissive", "rt_light_shafts_emissive", Volumetrics, lightShaftsEmissive, 0.0, 16.0, "Ambient emissive mist color RGB for light shafts"),
+        QRAY_BOOL("qray_light_shafts_temporal", "rt_light_shafts_temporal", Volumetrics, lightShaftsTemporal, false, false, "Enable temporal reprojection on volumetric light shafts"),
+        QRAY_BOOL("qray_light_shafts_sun", "rt_light_shafts_sun", Volumetrics, lightShaftsSun, false, false, "Include directional sun in light shafts pass"),
+        QRAY_INT("qray_light_shafts_debug", "rt_light_shafts_debug", Volumetrics, lightShaftsDebug, 0, 5, "0=off,1..5=debug", false, false, "Light shafts diagnostic visualization mode"),
+        QRAY_INT("qray_light_shafts_rays", "rt_light_shafts_rays", Volumetrics, lightShaftsRayBudget, 0, 1048576, nullptr, false, false, "Per-frame volumetric light shaft ray budget"),
+        { "qray_smoke_wind", nullptr, QrayParamGroup::Volumetrics, QrayParamType::Vec3Raw, -1000.0f, 1000.0f, nullptr, "Volumetric smoke wind direction vector in host scene space (+Z up)", false, false, &FmtHostSmokeWind, &ParseHostSmokeWind },
 
         // 6. Tonemapping & HDR Display
         { "qray_tonemap", "rt_tonemap", QrayParamGroup::Tonemap, QrayParamType::Enum, 0.0f, float(QR_TONEMAP_MODE_MAX), "0=q2rtx,1=agx,2=aces,3=reinhard,4=sdr,5=off", "Tonemapper curve (0/q2rtx, 1/agx, 2/aces, 3/reinhard, 4/sdr, 5/off)", false, false, &FmtTonemapType, &ParseTonemapType },
@@ -681,10 +938,6 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         QRAY_FLOAT("qray_waterdrops_intensity", "rt_waterdrops_intensity", PostFx, waterDropsIntensity, 0.0, 2.0, false, false, "Lens water droplet refraction intensity"),
         QRAY_FLOAT("qray_waterdrops_duration", "rt_waterdrops_duration", PostFx, waterDropsDuration, 1.0, 12.0, false, false, "Lens droplet evaporation duration in seconds"),
         QRAY_FLOAT("qray_waterdrops_density", "rt_waterdrops_density", PostFx, waterDropsDensity, 0.25, 2.0, false, false, "Lens droplet coverage density"),
-        { "qray_screenliquids", nullptr, QrayParamGroup::PostFx, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Enable QuakeRay screen liquids (blood droplets from damage)", false, false, &FmtHostBool<&QrayHostExtras::screenLiquids>, &ParseHostBool<&QrayHostExtras::screenLiquids> },
-        { "qray_screenliquids_intensity", nullptr, QrayParamGroup::PostFx, QrayParamType::Float, 0.0f, 2.0f, nullptr, "Screen blood droplet refraction/absorption intensity (0..2)", false, false, &FmtHostFloat<&QrayHostExtras::screenLiquidsIntensity>, &ParseHostFloat<&QrayHostExtras::screenLiquidsIntensity, 0, 2000> },
-        { "qray_screenliquids_duration", nullptr, QrayParamGroup::PostFx, QrayParamType::Float, 1.0f, 24.0f, nullptr, "Screen blood droplet drain duration in seconds (1..24)", false, false, &FmtHostFloat<&QrayHostExtras::screenLiquidsDuration>, &ParseHostFloat<&QrayHostExtras::screenLiquidsDuration, 1000, 24000> },
-        { "qray_screenliquids_density", nullptr, QrayParamGroup::PostFx, QrayParamType::Float, 0.25f, 2.0f, nullptr, "Screen blood droplet coverage density (0.25..2)", false, false, &FmtHostFloat<&QrayHostExtras::screenLiquidsDensity>, &ParseHostFloat<&QrayHostExtras::screenLiquidsDensity, 250, 2000> },
         QRAY_BOOL("qray_underwater", "rt_underwater", PostFx, underwaterEnabled, false, false, "Enable underwater murk, particles, and blur"),
         QRAY_FLOAT("qray_underwater_murk", "rt_underwater_murk", PostFx, underwaterMurkIntensity, 0.0, 2.0, false, false, "Underwater murk absorption tint strength"),
         QRAY_FLOAT("qray_underwater_murk_density", "rt_underwater_murk_density", PostFx, underwaterMurkDensity, 0.0, 3.0, false, false, "Underwater murk distance density"),
@@ -728,7 +981,6 @@ std::vector<QrayParamDesc> BuildParamRegistry()
 
         // 11. Physics & Ray Acoustics
         { "qray_physics_enable", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Enable QuakeRay Jolt physics/dismemberment core (mirrors r_qrayPhysics)", false, false, &FmtHostBool<&QrayHostExtras::physicsEnable>, &ParseHostBool<&QrayHostExtras::physicsEnable> },
-        { "qray_physics_dismember", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Enable QuakeRay mesh dismemberment & chunk cutting (mirrors r_qrayDismember)", false, false, &FmtHostBool<&QrayHostExtras::physicsDismember>, &ParseHostBool<&QrayHostExtras::physicsDismember> },
         { "qray_physics_collision_boxes", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Draw wireframe debug collision AABBs around active Jolt bodies", false, false, &FmtHostBool<&QrayHostExtras::physicsCollisionBoxes>, &ParseHostBool<&QrayHostExtras::physicsCollisionBoxes> },
         { "qray_audio_enable", nullptr, QrayParamGroup::Physics, QrayParamType::Bool, 0.0f, 1.0f, "0=off,1=on", "Enable QuakeRay HRTF & ray acoustics (mirrors s_qrayAudio)", false, false, &FmtHostBool<&QrayHostExtras::audioEnable>, &ParseHostBool<&QrayHostExtras::audioEnable> },
         { "qray_audio_hrtf", nullptr, QrayParamGroup::Physics, QrayParamType::String, 0.0f, 0.0f, nullptr, "HRTF profile name (mirrors s_qrayHrtfProfile)", false, false, &FmtAudioHrtf, &ParseAudioHrtf },
@@ -738,6 +990,7 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         // 12. Debug
         QRAY_FLOAT("qray_no_textures", "rt_no_textures", Debug, noTextures, 0.0, 1.0, false, false, "Gray lighting diagnostic mode (1=flat white albedo without textures)"),
         QRAY_BOOL("qray_pause_world", "rt_pause_world", Debug, pauseWorld, false, false, "Freeze animated world effects/textures for inspection"),
+        { "qray_debug_view", nullptr, QrayParamGroup::Debug, QrayParamType::String, 0.0f, 0.0f, nullptr, "GI/denoiser/specular debug draw flags (off, direct, indirect, specular, unfiltered_*, albedo_white, motion_vectors, gradients, stats, luma, pass_stats, spec_history_len, spec_gradient)", false, false, &FmtDebugDrawFlags, &ParseDebugDrawFlags },
     };
 }
 
@@ -809,7 +1062,7 @@ const std::vector<QrayParamGroupMeta> &GetQrayParamGroupMetas()
         { QrayParamGroup::Water, "water", "qray_water", "Water ripples, water/acid absorption tint, caustics" },
         { QrayParamGroup::Materials, "materials", "qray_materials", "Normal strength, emission boost/cap, min roughness, flares" },
         { QrayParamGroup::Physics, "physics", "qray_physics_cfg", "Jolt physics, collision wireframe overlay, ray acoustics/HRTF" },
-        { QrayParamGroup::Debug, "debug", "qray_debug", "Diagnostic gray mode (no textures) and pause world" },
+        { QrayParamGroup::Debug, "debug", "qray_debug", "Diagnostic gray mode, pause world, and GI/denoiser debug draw probes" },
     };
     return kGroups;
 }
@@ -902,6 +1155,90 @@ std::string SerializeEditorSettingsToConfigText(const EditorRenderSettings &sett
         out << desc.editorKey << " \"" << desc.formatValue(state) << "\"\n";
     }
     return out.str();
+}
+
+int ApplyD3ParamRegistryConfigText(const std::string &cfgText,
+                                   EditorRenderSettings &settings,
+                                   EditorSunState &sun)
+{
+    QrayRuntimeBridgeState state;
+    state.settings = settings;
+    state.sun = sun;
+    int applied = 0;
+
+    size_t pos = 0;
+    while (pos < cfgText.size())
+    {
+        size_t lineEnd = cfgText.find('\n', pos);
+        if (lineEnd == std::string::npos)
+        {
+            lineEnd = cfgText.size();
+        }
+        std::string line = cfgText.substr(pos, lineEnd - pos);
+        pos = lineEnd + 1;
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.pop_back();
+        }
+        size_t start = 0;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t'))
+        {
+            ++start;
+        }
+        if (start >= line.size() || line[start] == '/' || line[start] == '#')
+        {
+            continue;
+        }
+        line.erase(0, start);
+        for (const char *prefix : { "seta ", "seta\t", "set ", "set\t" })
+        {
+            const size_t plen = std::strlen(prefix);
+            if (line.compare(0, plen, prefix) == 0)
+            {
+                line.erase(0, plen);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                {
+                    line.erase(line.begin());
+                }
+                break;
+            }
+        }
+        const size_t open = line.find('"');
+        if (open == std::string::npos || open == 0)
+        {
+            continue;
+        }
+        const size_t close = line.find('"', open + 1);
+        if (close == std::string::npos)
+        {
+            continue;
+        }
+        std::string key = line.substr(0, open);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t'))
+        {
+            key.pop_back();
+        }
+        const std::string val = line.substr(open + 1, close - open - 1);
+        if (key.empty() || val.empty())
+        {
+            continue;
+        }
+        for (const QrayParamDesc &desc : GetQrayParamRegistry())
+        {
+            if (desc.editorKey && key == desc.editorKey && desc.parseAndApply)
+            {
+                if (desc.parseAndApply(val.c_str(), state))
+                {
+                    ++applied;
+                }
+                break;
+            }
+        }
+    }
+
+    settings = state.settings;
+    sun = state.sun;
+    return applied;
 }
 
 size_t RemapD3SurfaceOverridesByCoordinate(const EditorScene &scene,

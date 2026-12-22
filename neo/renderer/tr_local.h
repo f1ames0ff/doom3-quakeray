@@ -729,8 +729,6 @@ public:
 	virtual void			CaptureRenderToFile( const char *fileName, bool fixAlpha );
 	virtual void			UnCrop();
 	virtual bool			UploadImage( const char *imageName, const byte *data, int width, int height );
-	virtual void			QrayScreenLiquidBloodSplash( int count, float sizeScale, float cooldownSec );
-	virtual void			QrayResetScreenLiquids( void );
 
 public:
 	// internal functions

@@ -4,6 +4,7 @@
 #include <EditorSettings.h>
 #include <Scene.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -45,16 +46,14 @@ struct QrayHostExtras
     float minLuminance = -1.0f;
     bool legacyFlares = false;
     bool physicsEnable = true;
-    bool physicsDismember = true;
     bool physicsCollisionBoxes = false;
     bool audioEnable = true;
     std::string audioHrtf = "neutral";
     int32_t audioAcoustics = 1;
     bool audioAcousticsOverride = false;
-    bool screenLiquids = true;
-    float screenLiquidsIntensity = 1.0f;
-    float screenLiquidsDuration = 9.0f;
-    float screenLiquidsDensity = 1.0f;
+    std::array<float, 3> smokeWindDir = { 0.45f, 0.20f, 0.87f };
+    uint32_t debugDrawFlags = 0u;
+    int32_t secondBounceOverride = -1;
 
     bool operator==(const QrayHostExtras &) const = default;
 };
@@ -100,10 +99,20 @@ std::string FormatQrayParamDefaultValue(const QrayParamDesc &desc);
 bool ValuesEqualForQrayParam(const QrayParamDesc &desc, const QrayRuntimeBridgeState &a,
                              const QrayRuntimeBridgeState &b);
 
+// Parses and formats QrDebugDrawFlagBits expressions (e.g. "spec_history_len+spec_gradient").
+uint32_t ParseQrayDebugDrawFlags(const char *text, bool &outValid);
+std::string FormatQrayDebugDrawFlags(uint32_t flags);
+
 // Serializes settings into QuakeRay editor config.cfg format (`rt_*` keys).
 std::string SerializeEditorSettingsToConfigText(const EditorRenderSettings &settings,
                                                 const EditorSunState &sun,
                                                 const QrayHostExtras *host = nullptr);
+
+// Applies editor-key (`rt_*`) config lines through the registry's own parsers (covers keys
+// such as rt_sky_godrays_quality, rt_fog_* and rt_light_shafts_* not handled by ApplyEditorConfigText).
+int ApplyD3ParamRegistryConfigText(const std::string &cfgText,
+                                   EditorRenderSettings &settings,
+                                   EditorSunState &sun);
 
 // Remaps stale surface override ordinals in `qray.lights.yaml` by matching `<tex>` prefix and
 // `@<x>_<y>_<z>` world center against rebuilt static islands in `scene`.

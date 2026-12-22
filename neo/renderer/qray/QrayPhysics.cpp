@@ -14,7 +14,6 @@
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayPhysicsPure.h"
 #include "renderer/qray/QrayScene.h"
-#include "renderer/qray/QrayStains.h"
 #include "renderer/qray/D3Model.h"
 #include "sound/sound.h"
 
@@ -156,8 +155,6 @@ struct ChunkSpawnSnapshot
 
 constexpr const char *kQrayMeatMaterialName = "models/gibs/pork";
 constexpr int kMaxChunkBloodBurstsPerFrame = 16;
-constexpr int kMaxChunkBloodStainsPerFrame = 6;
-constexpr int kMaxChunkBloodProbesPerFrame = 8;
 constexpr int kMaxChunkSpawnBurstsPerCall = 8;
 constexpr int kMaxChunkSoundsPerFrame = 4;
 constexpr size_t kPhysicsSoundEmitterPoolSize = 8u;
@@ -194,7 +191,6 @@ std::deque<PendingCrushEvent> g_pendingCrushedForGame;
 std::array<idSoundEmitter *, kPhysicsSoundEmitterPoolSize> g_soundEmitters{};
 idSoundWorld *g_soundEmitterWorld = nullptr;
 size_t g_nextSoundEmitter = 0u;
-uint32_t g_chunkBloodSeedCounter = 1u;
 uint32_t g_fleshSoundCounter = 0u;
 uint64_t g_chunkFrozenEpoch = 1ull;
 int g_cmWaterState = 0; // 0 = unchecked, 1 = model 0 has CONTENTS_WATER, -1 = unavailable / no water
@@ -1901,10 +1897,7 @@ void EmitChunkBloodBurst(const float originQu[3], const float dir[3], float scal
 void ProcessChunkBloodEvents(void)
 {
     static const float kUp[3] = { 0.0f, 0.0f, 1.0f };
-    const bool stainEnabled = QrayStains_IsEnabled();
     int burstBudget = kMaxChunkBloodBurstsPerFrame;
-    int stainBudget = stainEnabled ? kMaxChunkBloodStainsPerFrame : 0;
-    int probeBudget = kMaxChunkBloodProbesPerFrame;
     int soundBudget = kMaxChunkSoundsPerFrame;
     qr_chunk_impact_t impact{};
     while (QR_PhysicsCore_PopChunkImpact(&impact))
@@ -1937,59 +1930,24 @@ void ProcessChunkBloodEvents(void)
             PlayPhysicsWorldSound(impact.pos_qu, snd, volDb);
             --soundBudget;
         }
-        if (burstBudget <= 0 && stainBudget <= 0)
+        if (burstBudget <= 0)
         {
             continue;
         }
 
-        float hitPoint[3] = { impact.pos_qu[0], impact.pos_qu[1], impact.pos_qu[2] };
-        float hitNormal[3] = { kUp[0], kUp[1], kUp[2] };
-        bool haveSurface = false;
-        if (probeBudget > 0 && (burstBudget > 0 || (stainBudget > 0 && !impact.in_liquid)))
+        float scale = std::clamp(0.40f + speed * 0.06f, 0.40f, 0.85f);
+        if (impact.is_heavy_remnant)
         {
-            haveSurface = QrayStains_ProbeStaticSurface(impact.pos_qu, hitPoint, hitNormal);
-            --probeBudget;
+            scale *= 1.15f;
         }
-
-        if (burstBudget > 0)
+        if (impact.bounce_index > 0)
         {
-            float scale = std::clamp(0.40f + speed * 0.06f, 0.40f, 0.85f);
-            if (impact.is_heavy_remnant)
-            {
-                scale *= 1.15f;
-            }
-            if (impact.bounce_index > 0)
-            {
-                scale *= 0.60f;
-            }
-            const int impactCount = std::clamp(static_cast<int>(std::lround(24.0f * scale)), 8, 32);
-            QrayGameplayFx_SpawnBlood(hitPoint, nullptr, hitNormal, impactCount,
-                                      impact.in_liquid != 0, false);
-            --burstBudget;
+            scale *= 0.60f;
         }
-
-        if (haveSurface && stainBudget > 0 && !impact.in_liquid)
-        {
-            float radiusMeters =
-                std::clamp(0.07f + speed * 0.025f + (impact.is_heavy_remnant ? 0.04f : 0.0f),
-                           0.07f, 0.30f);
-            if (impact.bounce_index > 0)
-            {
-                radiusMeters *= 0.70f;
-            }
-            uint32_t seed = g_chunkBloodSeedCounter++;
-            if (g_chunkBloodSeedCounter == 0u)
-            {
-                g_chunkBloodSeedCounter = 1u;
-            }
-            seed ^= static_cast<uint32_t>(impact.chunk_seq) * 0x9E3779B9u;
-            seed ^= static_cast<uint32_t>(impact.bounce_index + 1) * 0x85EBCA6Bu;
-            const float opacityScale = (impact.bounce_index > 0) ? 0.65f : 0.95f;
-            if (QrayStains_StampBloodSplat(hitPoint, hitNormal, radiusMeters, seed, opacityScale))
-            {
-                --stainBudget;
-            }
-        }
+        const int impactCount = std::clamp(static_cast<int>(std::lround(24.0f * scale)), 8, 32);
+        QrayGameplayFx_SpawnBlood(impact.pos_qu, nullptr, kUp, impactCount,
+                                  impact.in_liquid != 0, false);
+        --burstBudget;
     }
 }
 
@@ -2614,16 +2572,6 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
         const float crushBloodPos[3] = { crush.pos_qu[0], crush.pos_qu[1], crush.pos_qu[2] + 8.0f };
         QrayGameplayFx_SpawnBlood(crushBloodPos, nullptr, nullptr, 48,
                                   QrayPointInLiquid(crushBloodPos), true);
-        if (QrayStains_IsEnabled())
-        {
-            float hitPoint[3] = { crush.pos_qu[0], crush.pos_qu[1], crush.pos_qu[2] };
-            float hitNormal[3] = { 0.0f, 0.0f, 1.0f };
-            if (QrayStains_ProbeStaticSurface(crush.pos_qu, hitPoint, hitNormal))
-            {
-                const uint32_t seed = (g_chunkBloodSeedCounter++) * 0x9E3779B9u + 1u;
-                QrayStains_StampBloodSplat(hitPoint, hitNormal, 0.30f, seed, 1.0f);
-            }
-        }
         PlayPhysicsWorldSound(crush.pos_qu, "sound_giblets", 0.0f);
         EraseActiveRagdollAndToken(crush.entnum);
         if (g_pendingCrushedForGame.size() < 64u)

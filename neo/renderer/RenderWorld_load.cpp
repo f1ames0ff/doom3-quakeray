@@ -32,8 +32,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
+#ifdef D3_QUAKERAY
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayScene.h"
+#endif
 
 /*
 ================
@@ -97,9 +99,11 @@ void idRenderWorldLocal::FreeWorld() {
 	interactionAllocator.Shutdown();
 	areaNumRefAllocator.Shutdown();
 
+#ifdef D3_QUAKERAY
 	if ( R_UseQuakeRay() ) {
 		QrayScene_OnWorldFreed( this );
 	}
+#endif
 
 	mapName = "<FREED>";
 }
@@ -517,9 +521,11 @@ bool idRenderWorldLocal::InitFromMap( const char *name ) {
 			TouchWorldModels();
 			AddWorldModelEntities();
 			ClearPortalStates();
+#ifdef D3_QUAKERAY
 			if ( R_UseQuakeRay() ) {
 				QrayScene_OnWorldLoaded( this, filename.c_str() );
 			}
+#endif
 			return true;
 		}
 		common->Printf( "idRenderWorldLocal::InitFromMap: timestamp has changed, reloading.\n" );
@@ -602,9 +608,11 @@ bool idRenderWorldLocal::InitFromMap( const char *name ) {
 
 	AddWorldModelEntities();
 	ClearPortalStates();
+#ifdef D3_QUAKERAY
 	if ( R_UseQuakeRay() ) {
 		QrayScene_OnWorldLoaded( this, filename.c_str() );
 	}
+#endif
 
 	// done!
 	return true;
