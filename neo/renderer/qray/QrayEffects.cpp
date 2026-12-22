@@ -152,21 +152,6 @@ bool IsFxParticleModel(const idRenderModel *model)
     return isPrt;
 }
 
-struct FxMatMetaCacheEntry
-{
-    std::string normName;
-    const D3MaterialDef *d3Def = nullptr;
-    bool isToolOrBlob = false;
-    bool hasCinematicStage = false;
-    bool isHelperNoDraw = false;
-    bool isFakeFlare = false;
-    bool isDistortion = false;
-    bool isTracedOpaqueGlassWaterMirror = false;
-    bool isDecalOrOverlay = false;
-};
-const D3MaterialLibrary *g_fxMatMetaCacheLib = nullptr;
-std::unordered_map<const idMaterial *, FxMatMetaCacheEntry> g_fxMatMetaCache;
-
 D3RasterBatcher g_fxBatcher;
 std::vector<std::array<float, 3>> g_fxWorldPts;
 std::vector<QrVertex> g_fxVerts;
@@ -1901,15 +1886,15 @@ FxMatMeta BuildFxMatMeta(const idMaterial *mat, const D3MaterialLibrary *matLib)
     meta.isShockwave = ContainsLower(meta.normName, "shockwave");
 
     bool fxAuthored = false;
-    const EditorMaterialParams fxParams = ResolveAuthoredFxMaterialParams(meta.normName, &fxAuthored);
+    const EditorMaterialParams *fxParams = ResolveAuthoredFxMaterialParams(meta.normName, &fxAuthored);
     meta.fxAllowed =
-        fxParams.enabled &&
-        !((meta.d3Def && meta.d3Def->IsOverlayOnly()) && (fxParams.disabledStagesMask & 1u) != 0u);
-    meta.fxColorScale = std::max(0.0f, fxParams.baseFactor);
+        fxParams->enabled &&
+        !((meta.d3Def && meta.d3Def->IsOverlayOnly()) && (fxParams->disabledStagesMask & 1u) != 0u);
+    meta.fxColorScale = std::max(0.0f, fxParams->baseFactor);
     meta.fxScreenEmission =
-        fxAuthored && fxParams.emissiveEnabled &&
-        (!fxParams.emissiveTexture.empty() || fxParams.luma);
-    meta.fxEmissiveScale = std::max(0.0f, fxParams.emissiveFactor);
+        fxAuthored && fxParams->emissiveEnabled &&
+        (!fxParams->emissiveTexture.empty() || fxParams->luma);
+    meta.fxEmissiveScale = std::max(0.0f, fxParams->emissiveFactor);
 
     meta.isTracedOpaqueGlassWaterMirror =
         IsTracedOpaqueGlassWaterMirror(mat, meta.d3Def, meta.normName);
@@ -1937,44 +1922,12 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
 
     EditorAssetSource &assets = QrayScene_GetAssets();
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
-    if (matLib.get() != g_fxMatMetaCacheLib)
-    {
-        g_fxMatMetaCache.clear();
-        g_fxMatMetaCacheLib = matLib.get();
-    }
-    auto getFxMatMeta = [&](const idMaterial *mat) -> const FxMatMetaCacheEntry & {
-        if (const auto it = g_fxMatMetaCache.find(mat); it != g_fxMatMetaCache.end())
-        {
-            return it->second;
-        }
-        FxMatMetaCacheEntry entry;
-        entry.normName = NormalizeD3MaterialName(mat->GetName());
-        entry.isToolOrBlob =
-            IsDoom3ToolNoDrawMaterialName(entry.normName) || IsFakeBlobShadow(entry.normName);
-        if (!entry.isToolOrBlob)
-        {
-            entry.hasCinematicStage = HasCinematicStage(mat);
-            entry.d3Def = matLib ? matLib->Find(entry.normName) : nullptr;
-            entry.isHelperNoDraw = (entry.d3Def && entry.d3Def->IsHelperNoDraw());
-            entry.isFakeFlare =
-                (mat->Deform() == DFRM_FLARE || (entry.d3Def && entry.d3Def->IsFakeLightFlare()));
-            entry.isDistortion =
-                !IsGlassExcludedFromDistortion(mat, entry.d3Def, entry.normName) &&
-                IsHeatHazeOrDistortion(mat, entry.d3Def, entry.normName);
-            entry.isTracedOpaqueGlassWaterMirror =
-                IsTracedOpaqueGlassWaterMirror(mat, entry.d3Def, entry.normName);
-            entry.isDecalOrOverlay =
-                IsDecalOrOverlayMaterial(mat, entry.d3Def, entry.normName);
-        }
-        return g_fxMatMetaCache.emplace(mat, std::move(entry)).first->second;
-    };
 
     CollectActiveSpectrumLights(vd, g_frameState.spectrumLights);
     static std::unordered_map<uint64_t, uint32_t> entityMatOccurrences;
     entityMatOccurrences.clear();
     const idVec3 &camOrg = vd->renderView.vieworg;
     const float fxCullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
-    const bool legacyFlares = r_qrayLegacyFlares.GetBool();
 
     const bool cacheMatMeta = QrayScene_HasLoadedWorld();
     for (int i = 0; i < vd->numDrawSurfs; ++i)
