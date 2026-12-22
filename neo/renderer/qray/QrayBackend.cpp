@@ -25,6 +25,7 @@
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
+#include "renderer/qray/D3ScreenEffects.h"
 #include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/D3WorkerPool.h"
 #include "sys/sys_imgui.h"
@@ -56,6 +57,8 @@ idCVar r_backend("r_backend", "qray", CVAR_RENDERER | CVAR_ARCHIVE,
                  "rendering backend: qray (Vulkan path tracer) or opengl");
 idCVar r_qrayNoTextures("r_qrayNoTextures", "0", CVAR_RENDERER,
                         "render QuakeRay lighting with flat white albedo (gray mode)");
+idCVar r_qrayLegacyCopyRender("r_qrayLegacyCopyRender", "0", CVAR_RENDERER | CVAR_ARCHIVE,
+                              "allow legacy RC_COPY_RENDER framebuffer readbacks (0=disabled, use native RT post-effects)");
 
 namespace
 {
@@ -96,6 +99,10 @@ struct Main3DViewSnapshot
 Main3DViewSnapshot g_main3DView;
 
 EditorFrameParams g_frameParams;
+D3QrayScreenPostState g_screenEffects;
+QrPostEffectsGameplayFeedback g_frameGameplayFeedback{};
+QrPostEffectColorTint g_frameColorTint{};
+QrPostEffectWaves g_frameWaves{};
 float g_prevFrameTime = -1.0f;
 int g_prevViewId = -1;
 
@@ -875,6 +882,10 @@ void EndQrayFrameWorld3D()
     runtime.PopulateDrawFrame(g_instance, g_main3DView.origin, evenWidth, height, g_frameParams,
                               drawInfo);
     ApplyHostSkyAndFogFrameOverrides(runtime, drawInfo);
+    ApplyD3ScreenEffectsToPostParams(g_screenEffects, g_frameGameplayFeedback,
+                                     g_frameColorTint, g_frameWaves,
+                                     &g_frameParams.chromaticAberration,
+                                     g_frameParams.postEffects);
     g_frameParams.reflectRefract.glassParticles =
         QrayEffects_GetGlassParticlesEnabled() ? 1u : 0u;
     float customMinLum = 0.0f;
@@ -918,6 +929,7 @@ void EndQrayFrameWorld3D()
     g_frameStarted = false;
     g_main3DViewUploadedThisFrame = false;
     g_main3DView.active = false;
+    g_screenEffects = D3QrayScreenPostState{};
     QrayGpuContext_DrainCompletedCaptures();
     QrayGpuContext_SyncHooksAfterFrame(g_instance);
 }
@@ -1051,12 +1063,20 @@ void ConfigureDynamicBlasControls(QrInstance inst)
 
 bool BatchHasCopyRender(const emptyCommand_t *cmds)
 {
+    if (!r_qrayLegacyCopyRender.GetBool())
+    {
+        return false;
+    }
     for (const emptyCommand_t *scout = cmds; scout;
          scout = reinterpret_cast<const emptyCommand_t *>(scout->next))
     {
         if (scout->commandId == RC_COPY_RENDER)
         {
-            return true;
+            const copyRenderCommand_t *copyCmd = reinterpret_cast<const copyRenderCommand_t *>(scout);
+            if (copyCmd->image && !ShouldIgnoreQrayCopyRenderTarget(copyCmd->image->imgName.c_str()))
+            {
+                return true;
+            }
         }
     }
     return false;
@@ -1064,8 +1084,13 @@ bool BatchHasCopyRender(const emptyCommand_t *cmds)
 
 void HandleCopyRenderCommand(const void *rawCmd)
 {
+    if (!r_qrayLegacyCopyRender.GetBool())
+    {
+        return;
+    }
     const copyRenderCommand_t *copyCmd = static_cast<const copyRenderCommand_t *>(rawCmd);
-    if (!copyCmd->image || copyCmd->imageWidth <= 0 || copyCmd->imageHeight <= 0)
+    if (!copyCmd->image || copyCmd->imageWidth <= 0 || copyCmd->imageHeight <= 0 ||
+        ShouldIgnoreQrayCopyRenderTarget(copyCmd->image->imgName.c_str()))
     {
         return;
     }
@@ -1369,8 +1394,75 @@ void QrayBackend_ClearViewPose(void)
     g_main3DView.active = false;
     g_main3DView.hasPose = false;
     g_main3DViewUploadedThisFrame = false;
+    g_screenEffects = D3QrayScreenPostState{};
     g_prevFrameTime = -1.0f;
     g_prevViewId = -1;
+}
+
+void QrayBackend_SetScreenEffects(float damageIntensity, float chromaticAberration,
+                                  float tintIntensity, const float tintColor[3],
+                                  float suitIntensity, float waveIntensity)
+{
+    g_screenEffects.damageIntensity = damageIntensity;
+    g_screenEffects.chromaticAberration = chromaticAberration;
+    g_screenEffects.tintIntensity = tintIntensity;
+    if (tintColor)
+    {
+        g_screenEffects.tintColor[0] = tintColor[0];
+        g_screenEffects.tintColor[1] = tintColor[1];
+        g_screenEffects.tintColor[2] = tintColor[2];
+    }
+    else
+    {
+        g_screenEffects.tintColor[0] = 1.0f;
+        g_screenEffects.tintColor[1] = 1.0f;
+        g_screenEffects.tintColor[2] = 1.0f;
+    }
+    g_screenEffects.suitIntensity = suitIntensity;
+    g_screenEffects.waveIntensity = waveIntensity;
+}
+
+void QrayBackend_PrewarmCommonUiMaterials(void)
+{
+    if (!g_instance || !declManager)
+    {
+        return;
+    }
+    static const char *const kCommonUiMaterials[] = {
+        "genericDamage",
+        "leftSlash",
+        "rightSlash",
+        "toxinDamage",
+        "textures/decals/tunnel",
+        "textures/decals/berserk",
+        "textures/decals/bloodspray",
+        "armorViewEffect",
+    };
+    for (const char *matName : kCommonUiMaterials)
+    {
+        const idMaterial *mat = declManager->FindMaterial(matName, false);
+        if (!mat)
+        {
+            continue;
+        }
+        const int numStages = mat->GetNumStages();
+        for (int s = 0; s < numStages; ++s)
+        {
+            const shaderStage_t *st = mat->GetStage(s);
+            if (!st || st->texture.cinematic || !st->texture.image)
+            {
+                continue;
+            }
+            const idImage *img = st->texture.image;
+            if (img->type == TT_CUBIC || img == globalImages->scratchImage ||
+                img == globalImages->scratchImage2 || img == globalImages->currentRenderImage ||
+                img == globalImages->currentDepthImage)
+            {
+                continue;
+            }
+            QrayBackend_EnsureImageMaterial(st->texture.image);
+        }
+    }
 }
 
 void QrayBackend_SetSmokeWindDirection(const float dir[3])

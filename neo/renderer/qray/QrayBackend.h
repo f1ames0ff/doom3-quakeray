@@ -59,6 +59,10 @@ D3ParallelWorkerPool &QrayBackend_GetUploadWorkerPool(void);
 void QrayBackend_ClearViewPose(void);
 void QrayBackend_SetSmokeWindDirection(const float dir[3]);
 void QrayBackend_GetSmokeWindDirection(float outDir[3]);
+void QrayBackend_SetScreenEffects(float damageIntensity, float chromaticAberration,
+                                  float tintIntensity, const float tintColor[3],
+                                  float suitIntensity, float waveIntensity);
+void QrayBackend_PrewarmCommonUiMaterials(void);
 
 // Backend render command execution replacement for RB_ExecuteBackEndCommands.
 void QrayBackend_ExecuteBackEndCommands(const void *cmds);
