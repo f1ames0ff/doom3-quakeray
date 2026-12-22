@@ -4270,6 +4270,24 @@ nodes { 1
                hasNonDefaultSpotCone,
            "mars_city1 extracted ~420 filtered lights, all className=='light', real spot cones");
 
+    {
+        std::vector<EditorLight> vfsExtracted;
+        const bool vfsExtractOk =
+            ExtractEditorSceneBspLights("maps/game/mars_city1.proc", mcScene, vfsExtracted, err,
+                                        mcOpts);
+        Expect(vfsExtractOk && vfsExtracted.size() == mcLights.size(),
+               "ExtractEditorSceneBspLights(.proc VFS) matches ExtractD3ProcLightsMemory count");
+
+        EditorSceneLoadOptions autoOpts = mcOpts;
+        autoOpts.parseBspLights = true;
+        EditorScene autoScene;
+        const bool autoLoadOk = LoadEditorSceneBspMemory(
+            mcBytes, "maps/game/mars_city1.proc", nullptr, autoScene, err, autoOpts);
+        Expect(autoLoadOk && autoScene.bspLightsExtracted &&
+                   autoScene.lights.size() == mcLights.size(),
+               "LoadEditorSceneBspMemory(parseBspLights=true) auto-extracts all mars_city1 lights");
+    }
+
     if (adapter && adapter->buildPlayLevelCommand)
     {
         EditorPlayLevelRequest req;
@@ -9833,6 +9851,198 @@ void RunGpuContextContractTests()
     }
 }
 
+void WriteSyntheticAutoLightTestMaps(const std::filesystem::path &tmpDir,
+                                     std::string &outProcText)
+{
+    outProcText = R"(mapProcFile003
+
+model { "_area0" 1
+  { "textures/test/brick" 3 3
+    ( 0 0 0 0 0 0 0 1 ) ( 0 64 0 0 1 0 0 1 ) ( 64 0 0 1 0 0 0 1 )
+    0 1 2
+  }
+}
+
+interAreaPortals { 1 0 }
+nodes { 1
+  ( 0 0 1 0 ) -1 0
+}
+)";
+    const std::string mapText = R"(
+{
+"classname" "worldspawn"
+}
+{
+"classname" "light"
+"origin" "10 20 30"
+"light_radius" "200 200 200"
+"_color" "1 1 1"
+}
+{
+"classname" "light_modbulb"
+"origin" "50 60 70"
+"light_radius" "150 150 150"
+"_color" "0.8 0.9 1.0"
+}
+{
+"classname" "light_custom_spot"
+"origin" "80 90 100"
+"light_target" "200 0 0"
+"light_right" "0 50 0"
+"light_up" "0 0 25"
+"_color" "0.7 0.7 1.0"
+}
+{
+"classname" "env_swinglight_long_wbulbs"
+"origin" "0 0 0"
+"_color" "1 1 1"
+}
+{
+"classname" "light"
+"origin" "5 5 5"
+"start_off" "1"
+"light_radius" "200 200 200"
+"_color" "1 1 1"
+}
+)";
+    WriteFileBytes(tmpDir / "maps/test_auto.proc", outProcText.data(), outProcText.size());
+    WriteFileBytes(tmpDir / "maps/test_auto.map", mapText.data(), mapText.size());
+    WriteFileBytes(tmpDir / "maps/test_auto.bsp", outProcText.data(), outProcText.size());
+}
+
+bool VerifyDerivedMapLightsAndOrigins(const EditorScene &scene, const std::string &procText,
+                                      const EditorSceneLoadOptions &opts)
+{
+    bool hasDerivedModBulb = false;
+    bool hasDerivedSpot = false;
+    for (const EditorLight &l : scene.lights)
+    {
+        if (std::fabs(l.position[0] - 50.0f) < 1e-2f &&
+            std::fabs(l.position[1] - 60.0f) < 1e-2f &&
+            std::fabs(l.position[2] - 70.0f) < 1e-2f)
+        {
+            hasDerivedModBulb = true;
+        }
+        if (std::fabs(l.position[0] - 80.0f) < 1e-2f &&
+            std::fabs(l.position[1] - 90.0f) < 1e-2f &&
+            std::fabs(l.position[2] - 100.0f) < 1e-2f && l.spot)
+        {
+            hasDerivedSpot = true;
+        }
+    }
+    Expect(hasDerivedModBulb && hasDerivedSpot,
+           "derived light_* entities with light keys are extracted");
+
+    std::vector<std::array<float, 3>> staticOrigins;
+    const bool originsOk = ExtractD3ProcStaticMapLightOriginsMemory(
+        std::vector<uint8_t>(procText.begin(), procText.end()), "maps/test_auto.proc", opts,
+        staticOrigins);
+    bool originsHaveDerived = false;
+    for (const auto &o : staticOrigins)
+    {
+        if (std::fabs(o[0] - 50.0f) < 1e-2f && std::fabs(o[1] - 60.0f) < 1e-2f &&
+            std::fabs(o[2] - 70.0f) < 1e-2f)
+        {
+            originsHaveDerived = true;
+        }
+    }
+    Expect(originsOk && staticOrigins.size() == 4u && originsHaveDerived,
+           "static map light origins mirror light_* extraction for runtime suppression");
+    return hasDerivedModBulb && hasDerivedSpot && originsOk && originsHaveDerived;
+}
+
+void VerifyAutoMapLightsSessionScenarios(const EditorScene &scene)
+{
+    EditorSceneRuntime rt;
+    rt.scene.bspLights = scene.lights;
+    rt.scene.lights = scene.bspLights;
+    rt.scene.bspLightsExtracted = true;
+
+    EditorLevelDocument newDoc;
+    EditorLevelApplyResult newRes = rt.ApplyLevelDocument(newDoc, "newmap");
+    Expect(!newRes.hasLights && rt.scene.lights.size() == 3u,
+           "new map without YAML section keeps auto-extracted map lights");
+
+    EditorLevelDocument skyOnlyDoc;
+    skyOnlyDoc.LoadFromText(RenderEditorLevelSection("admin", EditorLevelSky{}, EditorLevelFog{},
+                                                    {}, false));
+    rt.scene.lights = rt.scene.bspLights;
+    EditorLevelApplyResult skyRes = rt.ApplyLevelDocument(skyOnlyDoc, "admin");
+    Expect(!skyRes.hasLights && rt.scene.lights.size() == 3u,
+           "old map section with fog/effects only auto-populates 3 map lights");
+
+    const std::vector<EditorLevelLight> savedStd =
+        ConvertEditorLightsToLevelLights({ scene.lights[0] });
+    EditorLevelDocument stdDoc;
+    stdDoc.LoadFromText(
+        RenderEditorLevelSection("delta1", EditorLevelSky{}, EditorLevelFog{}, savedStd, true));
+    rt.scene.lights = rt.scene.bspLights;
+    EditorLevelApplyResult stdRes = rt.ApplyLevelDocument(stdDoc, "delta1");
+    Expect(stdRes.hasLights && stdRes.replacedStandardLights && rt.scene.lights.size() == 1u &&
+               rt.scene.bspLights.size() == 3u,
+           "old map with saved class: light replaces runtime lights while preserving bspLights");
+
+    EditorLevelDocument emptyDoc;
+    emptyDoc.LoadFromText(
+        RenderEditorLevelSection("empty", EditorLevelSky{}, EditorLevelFog{}, {}, true));
+    rt.scene.lights = rt.scene.bspLights;
+    EditorLevelApplyResult emptyRes = rt.ApplyLevelDocument(emptyDoc, "empty");
+    Expect(emptyRes.hasLights && emptyRes.replacedStandardLights && rt.scene.lights.empty() &&
+               rt.scene.bspLights.size() == 3u,
+           "old map with lights: [] closes with 0 lights and retains bspLights for restore");
+}
+
+void RunAutoMapLightsRegressionTests()
+{
+    std::cout << "\n=== Auto Map Lights Extraction & Persistence Regression Tests ===\n";
+
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "d3_auto_maplights_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    std::string procText;
+    WriteSyntheticAutoLightTestMaps(tmpDir, procText);
+
+    EditorAssetSource assets;
+    Expect(assets.AddDirectory(tmpDir.string()), "mount synthetic auto-light test assets");
+
+    EditorSceneLoadOptions opts;
+    opts.assets = &assets;
+    opts.parseBspLights = true;
+
+    EditorScene scene;
+    std::string err;
+    const bool diskLoadOk =
+        LoadEditorScene((tmpDir / "maps/test_auto.proc").string(), nullptr, scene, err, opts);
+    Expect(diskLoadOk && scene.bspLightsExtracted && scene.lights.size() == 3u &&
+               scene.bspLights.size() == 3u,
+           "LoadEditorScene(.proc disk, parseBspLights=true) auto-extracts standard + derived light_*");
+    VerifyDerivedMapLightsAndOrigins(scene, procText, opts);
+
+    std::vector<EditorLight> extracted;
+    Expect(ExtractEditorSceneBspLights((tmpDir / "maps/test_auto.proc").string(), scene, extracted,
+                                       err, opts) &&
+               extracted.size() == 3u,
+           "ExtractEditorSceneBspLights(.proc disk) returns all 3 map lights");
+    Expect(ExtractEditorSceneBspLights("maps/test_auto.proc", scene, extracted, err, opts) &&
+               extracted.size() == 3u,
+           "ExtractEditorSceneBspLights(.proc VFS) returns all 3 map lights");
+
+    EditorScene aliasScene;
+    Expect(LoadEditorScene((tmpDir / "maps/test_auto.bsp").string(), nullptr, aliasScene, err,
+                           opts) &&
+               aliasScene.lights.size() == 3u,
+           "LoadEditorScene(proc-as-.bsp alias) auto-extracts 3 map lights");
+    Expect(ExtractEditorSceneBspLights((tmpDir / "maps/test_auto.bsp").string(), aliasScene,
+                                       extracted, err, opts) &&
+               extracted.size() == 3u,
+           "ExtractEditorSceneBspLights(proc-as-.bsp alias) returns all 3 map lights");
+
+    VerifyAutoMapLightsSessionScenarios(scene);
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -9849,6 +10059,7 @@ int main(int argc, char **argv)
     RunRealD3xpParityChecks();
     RunPlayerReflectionHelperChecks();
     RunEditorStandardLightBindingTests();
+    RunAutoMapLightsRegressionTests();
     RunFakeLightFlareFilterTests();
     RunEditableDecalOverlayTests();
     RunInvisibleCollisionMeshFilterTests();
