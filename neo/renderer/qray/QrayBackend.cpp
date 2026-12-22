@@ -26,6 +26,7 @@
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
 #include "renderer/qray/D3SpatialHelpers.h"
+#include "renderer/qray/D3WorkerPool.h"
 #include "sys/sys_imgui.h"
 #include "sys/qray_surface_x11.h"
 
@@ -69,6 +70,7 @@ bool g_presentFallbackLogged = false;
 bool g_cmdRegistered = false;
 bool g_inExecuteBackEnd = false;
 D3SingleSlotWorker g_acquireWorker;
+D3ParallelWorkerPool g_uploadWorkerPool;
 
 struct ScopedBackEndGuard
 {
@@ -1236,6 +1238,7 @@ bool QrayBackend_Init(void)
     ConfigureDynamicBlasControls(g_instance);
     QrayProfiler_Init();
     g_acquireWorker.Start();
+    g_uploadWorkerPool.Start();
 
     const bool hasFsr4Up =
         qrIsRenderUpscaleTechniqueAvailable(g_instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
@@ -1292,6 +1295,7 @@ void QrayBackend_Shutdown(void)
     QrayPhysics_Shutdown();
     if (!g_instance)
     {
+        g_uploadWorkerPool.Stop();
         g_acquireWorker.Stop();
         QrayGpuContext_Shutdown(nullptr);
         QrayScene_DestroyGpuResources();
@@ -1305,6 +1309,7 @@ void QrayBackend_Shutdown(void)
         EndQrayFrameUiOnly();
     }
 
+    g_uploadWorkerPool.Stop();
     g_acquireWorker.Stop();
     // Release host NVRHI resources, remove GPU frame hooks and invalidate the borrowed context
     // before destroying SDK resources and the QrInstance.
@@ -1352,6 +1357,11 @@ QrInstance QrayBackend_GetInstance(void)
 uint32_t QrayBackend_GetWhiteMaterial(void)
 {
     return g_whiteMaterial;
+}
+
+D3ParallelWorkerPool &QrayBackend_GetUploadWorkerPool(void)
+{
+    return g_uploadWorkerPool;
 }
 
 void QrayBackend_ClearViewPose(void)

@@ -77,7 +77,7 @@ QrProfilerCounter RegisterCounter(const char *name, const char *label, QrProfile
 void RegisterScopesAndCounters(void)
 {
     g_hostScopes[static_cast<size_t>(QrayHostProfileStage::Scene)] =
-        RegisterHostScope("scene", "scene (sky/overlays/lights/fx)", QR_PROFILER_GROUP_SCENE);
+        RegisterHostScope("scene", "scene", QR_PROFILER_GROUP_SCENE);
     g_hostScopes[static_cast<size_t>(QrayHostProfileStage::Dynamics)] =
         RegisterHostScope("dynamics", "dynamics & DTAL", QR_PROFILER_GROUP_ENTITIES);
     g_hostScopes[static_cast<size_t>(QrayHostProfileStage::Physics)] =

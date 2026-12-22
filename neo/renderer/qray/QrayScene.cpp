@@ -9,6 +9,7 @@
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
 #include "renderer/qray/D3QrayParamRegistry.h"
+#include "renderer/qray/QrayAudio.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayConsole.h"
 #include "renderer/qray/QrayDecals.h"
@@ -1126,6 +1127,7 @@ void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFi
     {
         return;
     }
+    QrayAudio_OnMapUnload();
 
     const std::string normPath = NormalizeEditorAssetPath(procFilename);
     QrInstance activeInst = QrayBackend_GetInstance();
@@ -1186,6 +1188,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     {
         return;
     }
+    QrayAudio_OnMapUnload();
 
     QrayDynamics_DestroyGpuResources();
     QrayEffects_DestroyGpuResources();

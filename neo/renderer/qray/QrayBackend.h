@@ -6,6 +6,7 @@
 
 class idCVar;
 class idImage;
+class D3ParallelWorkerPool;
 struct SDL_Window;
 struct ImDrawData;
 struct renderView_s;
@@ -54,6 +55,7 @@ void QrayBackend_Shutdown(void);
 bool QrayBackend_IsInitialized(void);
 QrInstance QrayBackend_GetInstance(void);
 uint32_t QrayBackend_GetWhiteMaterial(void);
+D3ParallelWorkerPool &QrayBackend_GetUploadWorkerPool(void);
 void QrayBackend_ClearViewPose(void);
 void QrayBackend_SetSmokeWindDirection(const float dir[3]);
 void QrayBackend_GetSmokeWindDirection(float outDir[3]);

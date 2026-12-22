@@ -10,6 +10,7 @@
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
+#include "renderer/qray/D3WorkerPool.h"
 #include "renderer/qray/D3SpatialHelpers.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayDynamics.h"
@@ -158,11 +159,31 @@ struct DynResolvedMatKeyHash
 const D3MaterialLibrary *g_dynMatMetaLib = nullptr;
 std::unordered_map<const idMaterial *, DynMatMetaEntry> g_dynMatMetaCache;
 
-std::vector<QrVertex> g_vertsScratch;
+struct DynWorkerScratch
+{
+    std::vector<QrVertex> verts;
+    std::vector<uint32_t> indices;
+    std::vector<uint32_t> silRemap;
+    std::vector<QrVertex> meterVerts;
+    std::vector<D3EyeballOutVert> eyeballVerts;
+    std::vector<uint32_t> eyeballRawIndices;
+    uint32_t uploadedSurfaces = 0u;
+    uint32_t uploadedFpvSurfaces = 0u;
+    uint32_t instancedSurfaces = 0u;
+    uint32_t rigidCachedSurfaces = 0u;
+
+    void ResetCounters()
+    {
+        uploadedSurfaces = 0u;
+        uploadedFpvSurfaces = 0u;
+        instancedSurfaces = 0u;
+        rigidCachedSurfaces = 0u;
+    }
+};
+
+constexpr size_t kMaxDynWorkers = 6u;
+DynWorkerScratch g_dynWorkerScratch[kMaxDynWorkers];
 std::vector<QrVertex> g_dtalVertsScratch;
-std::vector<uint32_t> g_indicesScratch;
-std::vector<uint32_t> g_silRemapScratch;
-std::vector<QrVertex> g_meterScratch;
 std::vector<EditorEmissiveLight> g_dynEmissiveLights;
 int32_t g_dynDtalBudget = 0;
 
@@ -1157,7 +1178,7 @@ const RigidLocalMeshEntry *GetOrBuildRigidLocalMesh(const srfTriangles_t *geo, b
     {
         ComputeD3DynamicSmoothNormals(entry.localVertsMeters, nVerts, geo->indexes, nIndices,
                                       geo->silIndexes, geo->silIndexes ? nIndices : 0u,
-                                      entry.indices, twoSided, &g_silRemapScratch);
+                                      entry.indices, twoSided, &g_dynWorkerScratch[0].silRemap);
         for (size_t i = 0; i < nVerts; ++i)
         {
             entry.localAvgNormal[0] += entry.localVertsMeters[i].normal[0];
@@ -1191,9 +1212,11 @@ const RigidLocalMeshEntry *GetOrBuildRigidLocalMesh(const srfTriangles_t *geo, b
 void EmitRigidCachedDynamicDtal(uint64_t surfaceUid, const RigidLocalMeshEntry &rigid,
                                 uint32_t batchCluster, const float modelMatrix[16],
                                 const EditorRenderSettings &settings,
-                                const ResolvedDynamicMaterial &resolved, uint64_t dtalBaseUid)
+                                const ResolvedDynamicMaterial &resolved, uint64_t dtalBaseUid,
+                                int32_t &budgetRemaining,
+                                std::vector<EditorEmissiveLight> &outLights)
 {
-    if (g_dynDtalBudget <= 0)
+    if (budgetRemaining <= 0)
     {
         return;
     }
@@ -1203,13 +1226,13 @@ void EmitRigidCachedDynamicDtal(uint64_t surfaceUid, const RigidLocalMeshEntry &
     if (MatchesRigidDtalSignature(cacheEntry, rigid.opaqueMeshKey, modelMatrix, lightMat,
                                   batchCluster, settings, resolved.editorParams, resolved.emission) &&
         !cacheEntry.truncatedByBudget &&
-        cacheEntry.lights.size() <= static_cast<size_t>(g_dynDtalBudget))
+        cacheEntry.lights.size() <= static_cast<size_t>(budgetRemaining))
     {
         if (!cacheEntry.lights.empty())
         {
-            g_dynEmissiveLights.insert(g_dynEmissiveLights.end(), cacheEntry.lights.begin(),
-                                       cacheEntry.lights.end());
-            g_dynDtalBudget -= static_cast<int32_t>(cacheEntry.lights.size());
+            outLights.insert(outLights.end(), cacheEntry.lights.begin(),
+                             cacheEntry.lights.end());
+            budgetRemaining -= static_cast<int32_t>(cacheEntry.lights.size());
         }
         return;
     }
@@ -1243,14 +1266,14 @@ void EmitRigidCachedDynamicDtal(uint64_t surfaceUid, const RigidLocalMeshEntry &
     req.vertices = &g_dtalVertsScratch;
     req.indices = &rigid.indices;
     req.cluster = batchCluster;
-    req.budgetRemaining = &g_dynDtalBudget;
+    req.budgetRemaining = &budgetRemaining;
     req.nextUniqueId = &nextUid;
 
-    const size_t before = g_dynEmissiveLights.size();
-    BuildEditorDynamicMeshAreaLights(req, g_dynEmissiveLights);
-    cacheEntry.lights.assign(g_dynEmissiveLights.begin() + static_cast<ptrdiff_t>(before),
-                             g_dynEmissiveLights.end());
-    cacheEntry.truncatedByBudget = (g_dynDtalBudget <= 0);
+    const size_t before = outLights.size();
+    BuildEditorDynamicMeshAreaLights(req, outLights);
+    cacheEntry.lights.assign(outLights.begin() + static_cast<ptrdiff_t>(before),
+                             outLights.end());
+    cacheEntry.truncatedByBudget = (budgetRemaining <= 0);
     StoreRigidDtalSignature(cacheEntry, rigid.opaqueMeshKey, modelMatrix, lightMat, batchCluster,
                             settings, resolved.editorParams, resolved.emission);
 }
@@ -1370,13 +1393,56 @@ void ComputeEntityDistAndRadius(const idRenderEntityLocal *entDef, const idVec3 
     outDist = (entDef->parms.origin - camOrg).Length();
 }
 
-bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
-                               const D3MaterialLibrary *matLib, const idMaterial *mat,
-                               const srfTriangles_t *geo, const float modelMatrix[16],
-                               const idRenderEntityLocal *entDef, const viewDef_t *vd,
-                               const float *shaderRegisters, uint32_t batchIdx,
-                               bool isRigidStaticGeo, QrMaterial fallbackMat,
-                               float dynDtalFade, D3CullingStats *stats)
+struct PreparedDynSurfaceTask
+{
+    const idMaterial *mat = nullptr;
+    const srfTriangles_t *geo = nullptr;
+    const idRenderEntityLocal *entDef = nullptr;
+    float modelMatrix[16]{};
+    const float *directShaderRegs = nullptr;
+    size_t evalRegsOffset = SIZE_MAX;
+
+    const D3MaterialDef *d3Def = nullptr;
+    std::string normName;
+    QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    bool isDynamicSky = false;
+    bool isEyeball = false;
+    bool emitOverlayDtalOnly = false;
+    bool useSmoothRecompute = false;
+    bool backSided = false;
+    bool twoSided = false;
+    bool cutoutBias = false;
+    float det = 1.0f;
+
+    const shaderStage_t *eyeballStage = nullptr;
+    QrMaterial eyeballQrMat = QR_NO_MATERIAL;
+    const RigidLocalMeshEntry *rigidCached = nullptr;
+    float rigidCentroid[3]{};
+    float rigidAvgNormal[3]{};
+    uint32_t rigidBatchCluster = 0u;
+    bool rigidSurfDtalEnabled = true;
+
+    ResolvedDynamicMaterial resolved{};
+    uint32_t entIdx = 0u;
+    uint32_t batchIdx = 0u;
+    int viewId = 0;
+    float dynDtalFade = 1.0f;
+    bool explicitDtal = false;
+    bool emitDynamicDtal = false;
+    bool dtalCulled = false;
+    bool rigidDtalPrepared = false;
+};
+
+bool PrepareDynamicSurfaceTask(
+    QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
+    const D3MaterialLibrary *matLib, const idMaterial *mat,
+    const srfTriangles_t *geo, const float modelMatrix[16],
+    const idRenderEntityLocal *entDef, const viewDef_t *vd,
+    const float *directShaderRegs, size_t evalRegsOffset,
+    uint32_t batchIdx, bool isRigidStaticGeo, QrMaterial fallbackMat,
+    float dynDtalFade, int32_t dtalBudgetLimit,
+    PreparedDynSurfaceTask &outTask,
+    std::vector<EditorEmissiveLight> &outRigidDtalChunk)
 {
     if (!mat || !geo || !geo->verts || !geo->indexes || geo->numVerts <= 0 || geo->numIndexes < 3 ||
         !mat->IsDrawn() || mat->IsFogLight() || mat->IsBlendLight() || mat->HasGui() ||
@@ -1384,8 +1450,6 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     {
         return false;
     }
-    // FX-01: sprites, beams, flares and particle cards must stay on the raster FX path and
-    // never enter qrUploadGeometry.
     if (QrayDynamics_IsNonTracedFxDeform(static_cast<int>(mat->Deform())))
     {
         return false;
@@ -1405,7 +1469,7 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     const QrGeometryPassThroughType passThrough =
         isDynamicSky
             ? QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE
-            : ClassifyDynamicPassThrough(mat, d3Def, normName, shaderRegisters, skipOverlay);
+            : ClassifyDynamicPassThrough(mat, d3Def, normName, directShaderRegs, skipOverlay);
     const bool emitOverlayDtalOnly =
         !isDynamicSky && skipOverlay && d3Def != nullptr && !d3Def->IsHelperNoDraw() &&
         d3Def->IsOverlayOnly() && QrayScene_MaterialUsesAuthoredDtal(normName);
@@ -1425,20 +1489,38 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     const bool cutoutBias = !isEyeball && (d3Def && d3Def->IsLitDiffuseCutoutDecal());
     const float det = ComputeD3ModelMatrixDet(modelMatrix);
 
-    const shaderStage_t *eyeballStage = nullptr;
-    QrMaterial eyeballQrMat = QR_NO_MATERIAL;
-    const RigidLocalMeshEntry *rigidCached = nullptr;
-    float centroid[3] = { 0.0f, 0.0f, 0.0f };
-    float avgVertNormal[3] = { 0.0f, 0.0f, 0.0f };
+    outTask = PreparedDynSurfaceTask{};
+    outTask.mat = mat;
+    outTask.geo = geo;
+    outTask.entDef = entDef;
+    std::memcpy(outTask.modelMatrix, modelMatrix, sizeof(outTask.modelMatrix));
+    outTask.directShaderRegs = directShaderRegs;
+    outTask.evalRegsOffset = evalRegsOffset;
+    outTask.d3Def = d3Def;
+    outTask.normName = normName;
+    outTask.passThrough = passThrough;
+    outTask.isDynamicSky = isDynamicSky;
+    outTask.isEyeball = isEyeball;
+    outTask.emitOverlayDtalOnly = emitOverlayDtalOnly;
+    outTask.useSmoothRecompute = useSmoothRecompute;
+    outTask.backSided = backSided;
+    outTask.twoSided = twoSided;
+    outTask.cutoutBias = cutoutBias;
+    outTask.det = det;
+    outTask.entIdx = entDef ? static_cast<uint32_t>(std::max(0, entDef->index)) : 0u;
+    outTask.batchIdx = batchIdx;
+    outTask.viewId = vd ? vd->renderView.viewID : 0;
+    outTask.dynDtalFade = dynDtalFade;
+
     if (isEyeball)
     {
-        eyeballStage = FindActiveEyeballTextureStage(mat, shaderRegisters);
-        if (!eyeballStage)
+        outTask.eyeballStage = FindActiveEyeballTextureStage(mat, directShaderRegs);
+        if (!outTask.eyeballStage)
         {
             return false;
         }
-        eyeballQrMat = EnsureDynamicEyeballMaterial(inst, eyeballStage->texture.image);
-        if (eyeballQrMat == QR_NO_MATERIAL)
+        outTask.eyeballQrMat = EnsureDynamicEyeballMaterial(inst, outTask.eyeballStage->texture.image);
+        if (outTask.eyeballQrMat == QR_NO_MATERIAL)
         {
             return false;
         }
@@ -1446,35 +1528,128 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
         {
             R_DeriveTangents(const_cast<srfTriangles_t *>(geo), false);
         }
+        outTask.resolved.material = outTask.eyeballQrMat;
+    }
+    else
+    {
+        if (IsD3RigidInstancingEligible(isRigidStaticGeo, false, false, true, det, passThrough, 0u))
+        {
+            outTask.rigidCached = GetOrBuildRigidLocalMesh(geo, backSided, twoSided, cutoutBias,
+                                                           useSmoothRecompute);
+            if (!outTask.rigidCached)
+            {
+                return false;
+            }
+            TransformD3Point(modelMatrix, outTask.rigidCached->localCentroidQu, outTask.rigidCentroid);
+            TransformD3NormalInverseTranspose(modelMatrix, outTask.rigidCached->localAvgNormal,
+                                              outTask.rigidAvgNormal);
+            bool surfRenderEnabled = true;
+            bool surfDtalEnabled = true;
+            QrayScene_ResolveDynamicSurfaceOverride(normName, outTask.rigidCentroid,
+                                                    surfRenderEnabled, surfDtalEnabled);
+            if (!surfRenderEnabled)
+            {
+                return false;
+            }
+            outTask.rigidSurfDtalEnabled = surfDtalEnabled;
+            outTask.rigidBatchCluster = ProbeDynamicBatchCluster(
+                runtime, entDef, outTask.rigidCentroid, outTask.rigidAvgNormal);
+        }
+        else if (!geo->tangentsCalculated && !useSmoothRecompute)
+        {
+            R_DeriveTangents(const_cast<srfTriangles_t *>(geo), false);
+        }
 
-        static std::vector<D3EyeballOutVert> eyeballVerts;
-        static std::vector<uint32_t> eyeballRawIndices;
+        outTask.resolved = ResolveMaterialForDynamicSurface(
+            inst, runtime, assets, d3Def, mat, normName, entDef, directShaderRegs, fallbackMat);
+        if (outTask.resolved.hasEditorParams && !outTask.resolved.editorParams.enabled)
+        {
+            return false;
+        }
+    }
+
+    const QrGeometryPrimaryVisibilityType visType = isDynamicSky
+        ? QR_GEOMETRY_VISIBILITY_TYPE_SKY
+        : ClassifyD3EntityVisibility(
+              entDef ? entDef->parms.weaponDepthHack : false,
+              entDef ? entDef->parms.allowSurfaceInViewID : 0,
+              entDef ? entDef->parms.suppressSurfaceInViewID : 0,
+              outTask.viewId);
+    const bool suppressColoredEmis = ShouldSuppressColoredEmission(d3Def, entDef);
+    outTask.explicitDtal =
+        !isEyeball && !suppressColoredEmis && outTask.rigidSurfDtalEnabled &&
+        outTask.resolved.hasEditorParams &&
+        EditorSurfaceUsesDtalLighting(runtime.settings.truelight, outTask.resolved.editorParams) &&
+        outTask.resolved.editorParams.lightBrightness > 0.0f;
+    outTask.emitDynamicDtal =
+        outTask.explicitDtal && runtime.settings.modelLights && !isDynamicSky &&
+        (visType == QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0);
+
+    if (outTask.emitDynamicDtal && dynDtalFade <= 0.0f)
+    {
+        outTask.dtalCulled = true;
+    }
+    else if (outTask.rigidCached && outTask.emitDynamicDtal && dtalBudgetLimit > 0)
+    {
+        int32_t localBudget = dtalBudgetLimit;
+        const uint64_t surfaceUid = ComputeD3DynamicSurfaceUid(outTask.entIdx, batchIdx);
+        const uint64_t batchAreaLightUid = ComputeD3DynamicDtalUid(outTask.entIdx, batchIdx);
+        EmitRigidCachedDynamicDtal(surfaceUid, *outTask.rigidCached, outTask.rigidBatchCluster,
+                                   modelMatrix, runtime.settings, outTask.resolved,
+                                   batchAreaLightUid, localBudget, outRigidDtalChunk);
+        outTask.rigidDtalPrepared = true;
+    }
+
+    return true;
+}
+
+bool ExecutePreparedDynamicSurfaceTask(
+    QrInstance inst, const EditorSceneRuntime &runtime,
+    const PreparedDynSurfaceTask &task, const std::vector<float> &evalRegsPool,
+    int32_t dtalBudgetLimit, DynWorkerScratch &scratch,
+    std::vector<EditorEmissiveLight> &outDtalChunk)
+{
+    const float *shaderRegisters =
+        (task.evalRegsOffset != SIZE_MAX)
+            ? (evalRegsPool.data() + task.evalRegsOffset)
+            : task.directShaderRegs;
+    const srfTriangles_t *geo = task.geo;
+    const idRenderEntityLocal *entDef = task.entDef;
+    const float *modelMatrix = task.modelMatrix;
+    const RigidLocalMeshEntry *rigidCached = task.rigidCached;
+
+    float centroid[3] = { 0.0f, 0.0f, 0.0f };
+    float avgVertNormal[3] = { 0.0f, 0.0f, 0.0f };
+
+    if (task.isEyeball)
+    {
         if (!BuildD3EyeballDeformGeometry(geo->verts, static_cast<size_t>(geo->numVerts),
                                           geo->indexes, static_cast<size_t>(geo->numIndexes),
-                                          eyeballVerts, eyeballRawIndices))
+                                          scratch.eyeballVerts, scratch.eyeballRawIndices))
         {
             return false;
         }
 
         float texMat[16]{};
-        const bool hasTexMat = (eyeballStage->texture.hasMatrix && shaderRegisters != nullptr);
+        const bool hasTexMat =
+            (task.eyeballStage && task.eyeballStage->texture.hasMatrix && shaderRegisters != nullptr);
         if (hasTexMat)
         {
-            RB_GetShaderTextureMatrix(shaderRegisters, &eyeballStage->texture, texMat);
+            RB_GetShaderTextureMatrix(shaderRegisters, &task.eyeballStage->texture, texMat);
         }
 
-        const size_t nEyeVerts = eyeballVerts.size();
-        g_vertsScratch.resize(twoSided ? (nEyeVerts * 2u) : nEyeVerts);
+        const size_t nEyeVerts = scratch.eyeballVerts.size();
+        scratch.verts.resize(task.twoSided ? (nEyeVerts * 2u) : nEyeVerts);
         const float invVerts = 1.0f / static_cast<float>(nEyeVerts);
         constexpr float kEyeballOutwardBiasUnits = 0.06f;
 
         for (size_t i = 0; i < nEyeVerts; ++i)
         {
-            const D3EyeballOutVert &ev = eyeballVerts[i];
+            const D3EyeballOutVert &ev = scratch.eyeballVerts[i];
             QrVertex dv{};
             const float localN[3] = { ev.normal[0], ev.normal[1], ev.normal[2] };
             TransformD3NormalInverseTranspose(modelMatrix, localN, dv.normal);
-            if (backSided)
+            if (task.backSided)
             {
                 dv.normal[0] = -dv.normal[0];
                 dv.normal[1] = -dv.normal[1];
@@ -1512,45 +1687,39 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
             dv.packedColor = 0xFFFFFFFFu;
             dv.cluster = 0u;
 
-            g_vertsScratch[i] = dv;
-            if (twoSided)
+            scratch.verts[i] = dv;
+            if (task.twoSided)
             {
                 QrVertex back = dv;
                 back.normal[0] = -back.normal[0];
                 back.normal[1] = -back.normal[1];
                 back.normal[2] = -back.normal[2];
-                g_vertsScratch[nEyeVerts + i] = back;
+                scratch.verts[nEyeVerts + i] = back;
             }
         }
 
-        BuildD3DynamicCcwIndices(eyeballRawIndices.data(), eyeballRawIndices.size(), nEyeVerts, det,
-                                 backSided, twoSided, g_indicesScratch);
-        if (g_indicesScratch.size() < 3u)
+        BuildD3DynamicCcwIndices(scratch.eyeballRawIndices.data(),
+                                 scratch.eyeballRawIndices.size(), nEyeVerts, task.det,
+                                 task.backSided, task.twoSided, scratch.indices);
+        if (scratch.indices.size() < 3u)
         {
             return false;
         }
     }
-    else if (IsD3RigidInstancingEligible(isRigidStaticGeo, false, false, true, det, passThrough, 0u))
+    else if (rigidCached)
     {
-        rigidCached = GetOrBuildRigidLocalMesh(geo, backSided, twoSided, cutoutBias,
-                                               useSmoothRecompute);
-        if (!rigidCached)
-        {
-            return false;
-        }
-        TransformD3Point(modelMatrix, rigidCached->localCentroidQu, centroid);
-        TransformD3NormalInverseTranspose(modelMatrix, rigidCached->localAvgNormal, avgVertNormal);
+        centroid[0] = task.rigidCentroid[0];
+        centroid[1] = task.rigidCentroid[1];
+        centroid[2] = task.rigidCentroid[2];
+        avgVertNormal[0] = task.rigidAvgNormal[0];
+        avgVertNormal[1] = task.rigidAvgNormal[1];
+        avgVertNormal[2] = task.rigidAvgNormal[2];
     }
     else
     {
-        if (!geo->tangentsCalculated && !useSmoothRecompute)
-        {
-            R_DeriveTangents(const_cast<srfTriangles_t *>(geo), false);
-        }
-
         const size_t nVerts = static_cast<size_t>(geo->numVerts);
         const size_t nIndices = static_cast<size_t>(geo->numIndexes);
-        g_vertsScratch.resize(twoSided ? (nVerts * 2u) : nVerts);
+        scratch.verts.resize(task.twoSided ? (nVerts * 2u) : nVerts);
 
         const float invVerts = (nVerts > 0u) ? (1.0f / static_cast<float>(nVerts)) : 0.0f;
 
@@ -1565,11 +1734,11 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
             dv.position[2] = modelMatrix[2] * sv.xyz.x + modelMatrix[6] * sv.xyz.y +
                              modelMatrix[10] * sv.xyz.z + modelMatrix[14];
 
-            if (!useSmoothRecompute)
+            if (!task.useSmoothRecompute)
             {
                 const float localN[3] = { sv.normal.x, sv.normal.y, sv.normal.z };
                 TransformD3NormalInverseTranspose(modelMatrix, localN, dv.normal);
-                if (backSided)
+                if (task.backSided)
                 {
                     dv.normal[0] = -dv.normal[0];
                     dv.normal[1] = -dv.normal[1];
@@ -1589,41 +1758,41 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
             dv.packedColor = 0xFFFFFFFFu;
             dv.cluster = 0u;
 
-            g_vertsScratch[i] = dv;
-            if (twoSided)
+            scratch.verts[i] = dv;
+            if (task.twoSided)
             {
                 QrVertex back = dv;
                 back.normal[0] = -back.normal[0];
                 back.normal[1] = -back.normal[1];
                 back.normal[2] = -back.normal[2];
-                g_vertsScratch[nVerts + i] = back;
+                scratch.verts[nVerts + i] = back;
             }
         }
 
-        BuildD3DynamicCcwIndices(geo->indexes, nIndices, nVerts, det, backSided, twoSided,
-                                 g_indicesScratch);
-        if (g_indicesScratch.size() < 3u)
+        BuildD3DynamicCcwIndices(geo->indexes, nIndices, nVerts, task.det,
+                                 task.backSided, task.twoSided, scratch.indices);
+        if (scratch.indices.size() < 3u)
         {
             return false;
         }
 
-        if (useSmoothRecompute)
+        if (task.useSmoothRecompute)
         {
-            ComputeD3DynamicSmoothNormals(g_vertsScratch, nVerts, geo->indexes, nIndices,
+            ComputeD3DynamicSmoothNormals(scratch.verts, nVerts, geo->indexes, nIndices,
                                           geo->silIndexes, geo->silIndexes ? nIndices : 0u,
-                                          g_indicesScratch, twoSided, &g_silRemapScratch);
+                                          scratch.indices, task.twoSided, &scratch.silRemap);
             for (size_t i = 0; i < nVerts; ++i)
             {
-                avgVertNormal[0] += g_vertsScratch[i].normal[0];
-                avgVertNormal[1] += g_vertsScratch[i].normal[1];
-                avgVertNormal[2] += g_vertsScratch[i].normal[2];
+                avgVertNormal[0] += scratch.verts[i].normal[0];
+                avgVertNormal[1] += scratch.verts[i].normal[1];
+                avgVertNormal[2] += scratch.verts[i].normal[2];
             }
         }
 
-        if (cutoutBias)
+        if (task.cutoutBias)
         {
             constexpr float kDynCutoutDecalBiasUnits = 0.04f;
-            for (QrVertex &dv : g_vertsScratch)
+            for (QrVertex &dv : scratch.verts)
             {
                 dv.position[0] += dv.normal[0] * kDynCutoutDecalBiasUnits;
                 dv.position[1] += dv.normal[1] * kDynCutoutDecalBiasUnits;
@@ -1632,55 +1801,41 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
         }
     }
 
-    bool surfRenderEnabled = true;
-    bool surfDtalEnabled = true;
-    QrayScene_ResolveDynamicSurfaceOverride(normName, centroid, surfRenderEnabled, surfDtalEnabled);
-    if (!surfRenderEnabled)
+    bool surfDtalEnabled = task.rigidSurfDtalEnabled;
+    uint32_t batchCluster = task.rigidBatchCluster;
+    if (!rigidCached)
     {
-        return false;
-    }
-
-    const uint32_t batchCluster = ProbeDynamicBatchCluster(runtime, entDef, centroid, avgVertNormal);
-    if (!rigidCached && batchCluster != 0u)
-    {
-        for (QrVertex &dv : g_vertsScratch)
-        {
-            dv.cluster = batchCluster;
-        }
-    }
-
-    ResolvedDynamicMaterial resolved{};
-    if (isEyeball)
-    {
-        resolved.material = eyeballQrMat;
-    }
-    else
-    {
-        resolved = ResolveMaterialForDynamicSurface(inst, runtime, assets, d3Def, mat, normName,
-                                                    entDef, shaderRegisters, fallbackMat);
-        if (resolved.hasEditorParams && !resolved.editorParams.enabled)
+        bool surfRenderEnabled = true;
+        QrayScene_ResolveDynamicSurfaceOverride(task.normName, centroid,
+                                                surfRenderEnabled, surfDtalEnabled);
+        if (!surfRenderEnabled)
         {
             return false;
         }
+        batchCluster = ProbeDynamicBatchCluster(runtime, entDef, centroid, avgVertNormal);
+        if (batchCluster != 0u)
+        {
+            for (QrVertex &dv : scratch.verts)
+            {
+                dv.cluster = batchCluster;
+            }
+        }
     }
 
-    const uint32_t entIdx = entDef ? static_cast<uint32_t>(std::max(0, entDef->index)) : 0u;
-    const uint64_t uid = ComputeD3DynamicSurfaceUid(entIdx, batchIdx);
+    const uint64_t uid = ComputeD3DynamicSurfaceUid(task.entIdx, task.batchIdx);
 
     QrGeometryUploadInfo upload{};
     upload.uniqueID = uid;
-    upload.flags = 0u; // Smooth vertex normals provided; never pass EXACT_NORMALS_BIT or GENERATE_NORMALS_BIT on MD5
+    upload.flags = 0u;
     upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-    upload.passThroughType = passThrough;
-
-    const int viewId = vd ? vd->renderView.viewID : 0;
-    upload.visibilityType = isDynamicSky
+    upload.passThroughType = task.passThrough;
+    upload.visibilityType = task.isDynamicSky
         ? QR_GEOMETRY_VISIBILITY_TYPE_SKY
         : ClassifyD3EntityVisibility(
               entDef ? entDef->parms.weaponDepthHack : false,
               entDef ? entDef->parms.allowSurfaceInViewID : 0,
               entDef ? entDef->parms.suppressSurfaceInViewID : 0,
-              viewId);
+              task.viewId);
     const bool isTrueFpv =
         (upload.visibilityType == QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON_VIEWER);
 
@@ -1688,9 +1843,9 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.texCoordScale[0] = 1.0f;
     upload.texCoordScale[1] = 1.0f;
-    upload.defaultRoughness = isEyeball ? 0.08f : 0.7f;
+    upload.defaultRoughness = task.isEyeball ? 0.08f : 0.7f;
     upload.defaultMetallicity = 0.0f;
-    upload.geomMaterial.layerMaterials[0] = resolved.material;
+    upload.geomMaterial.layerMaterials[0] = task.resolved.material;
 
     if (rigidCached)
     {
@@ -1703,94 +1858,56 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     }
     else
     {
-        upload.vertexCount = static_cast<uint32_t>(g_vertsScratch.size());
-        upload.pVertices = g_vertsScratch.data();
-        upload.indexCount = static_cast<uint32_t>(g_indicesScratch.size());
-        upload.pIndices = g_indicesScratch.data();
+        upload.vertexCount = static_cast<uint32_t>(scratch.verts.size());
+        upload.pVertices = scratch.verts.data();
+        upload.indexCount = static_cast<uint32_t>(scratch.indices.size());
+        upload.pIndices = scratch.indices.data();
         upload.transform.matrix[0][0] = 1.0f;
         upload.transform.matrix[1][1] = 1.0f;
         upload.transform.matrix[2][2] = 1.0f;
     }
 
-    if (!isEyeball)
+    if (!task.isEyeball)
     {
-        ApplyDynamicUploadMaterialParams(resolved, passThrough, upload);
+        ApplyDynamicUploadMaterialParams(task.resolved, task.passThrough, upload);
     }
 
-    const bool suppressColoredEmis = ShouldSuppressColoredEmission(d3Def, entDef);
-    const bool explicitDtal =
-        !isEyeball && !suppressColoredEmis && surfDtalEnabled && resolved.hasEditorParams &&
-        EditorSurfaceUsesDtalLighting(runtime.settings.truelight, resolved.editorParams) &&
-        resolved.editorParams.lightBrightness > 0.0f;
     const bool emitDynamicDtal =
-        explicitDtal && runtime.settings.modelLights && !isDynamicSky &&
+        !task.isEyeball && task.explicitDtal && surfDtalEnabled &&
+        runtime.settings.modelLights && !task.isDynamicSky &&
         upload.visibilityType == QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
 
-    if (emitDynamicDtal)
+    if (!rigidCached && emitDynamicDtal && task.dynDtalFade > 0.0f && dtalBudgetLimit > 0)
     {
-        if (dynDtalFade <= 0.0f)
-        {
-            if (stats)
-            {
-                ++stats->totalDynDtal;
-            }
-        }
-        else if (g_dynDtalBudget > 0)
-        {
-            const size_t beforeCount = g_dynEmissiveLights.size();
-            uint64_t batchAreaLightUid = ComputeD3DynamicDtalUid(entIdx, batchIdx);
-            if (rigidCached)
-            {
-                EmitRigidCachedDynamicDtal(uid, *rigidCached, batchCluster, modelMatrix,
-                                           runtime.settings, resolved, batchAreaLightUid);
-            }
-            else
-            {
-                EditorDynamicMeshDtalRequest req{};
-                req.settings = &runtime.settings;
-                req.params = &resolved.editorParams;
-                req.lightMaterial = (resolved.lightMaterial != QR_NO_MATERIAL)
-                                        ? resolved.lightMaterial
-                                        : resolved.material;
-                req.emission = resolved.emission;
-                req.vertices = &g_vertsScratch;
-                req.indices = &g_indicesScratch;
-                req.cluster = batchCluster;
-                req.budgetRemaining = &g_dynDtalBudget;
-                req.nextUniqueId = &batchAreaLightUid;
-                BuildEditorDynamicMeshAreaLights(req, g_dynEmissiveLights);
-            }
-            const size_t emitted = g_dynEmissiveLights.size() - beforeCount;
-            if (stats)
-            {
-                stats->totalDynDtal += static_cast<uint32_t>(emitted);
-                stats->keptDynDtal += static_cast<uint32_t>(emitted);
-            }
-            if (dynDtalFade < 1.0f)
-            {
-                // Scale only appended output entries; never mutate rigid cacheEntry.lights.
-                for (size_t li = beforeCount; li < g_dynEmissiveLights.size(); ++li)
-                {
-                    g_dynEmissiveLights[li].info.color.data[0] *= dynDtalFade;
-                    g_dynEmissiveLights[li].info.color.data[1] *= dynDtalFade;
-                    g_dynEmissiveLights[li].info.color.data[2] *= dynDtalFade;
-                }
-            }
-        }
+        int32_t localBudget = dtalBudgetLimit;
+        uint64_t batchAreaLightUid = ComputeD3DynamicDtalUid(task.entIdx, task.batchIdx);
+        EditorDynamicMeshDtalRequest req{};
+        req.settings = &runtime.settings;
+        req.params = &task.resolved.editorParams;
+        req.lightMaterial = (task.resolved.lightMaterial != QR_NO_MATERIAL)
+                                ? task.resolved.lightMaterial
+                                : task.resolved.material;
+        req.emission = task.resolved.emission;
+        req.vertices = &scratch.verts;
+        req.indices = &scratch.indices;
+        req.cluster = batchCluster;
+        req.budgetRemaining = &localBudget;
+        req.nextUniqueId = &batchAreaLightUid;
+        BuildEditorDynamicMeshAreaLights(req, outDtalChunk);
     }
 
-    FinalizeDynamicSurfaceEmissionAndFlags(runtime, d3Def, entDef, entIdx, isEyeball,
-                                           surfDtalEnabled, emitOverlayDtalOnly, explicitDtal,
-                                           emitDynamicDtal, resolved, upload);
+    FinalizeDynamicSurfaceEmissionAndFlags(runtime, task.d3Def, entDef, task.entIdx,
+                                           task.isEyeball, surfDtalEnabled,
+                                           task.emitOverlayDtalOnly, task.explicitDtal,
+                                           emitDynamicDtal, task.resolved, upload);
 
     if (rigidCached)
     {
-        // Local vertices and transform translation are already in meters; avoid double scaling.
         if (upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT)
         {
             upload.layerColors[2].data[1] = EditorMetersLength(upload.layerColors[2].data[1]);
         }
-        const bool sdkEligible = IsD3RigidInstancingEligible(true, false, false, true, det,
+        const bool sdkEligible = IsD3RigidInstancingEligible(true, false, false, true, task.det,
                                                              upload.passThroughType, upload.flags);
         const uint32_t triCount = static_cast<uint32_t>(rigidCached->indices.size() / 3u);
         if (ShouldUseD3SdkInstancedBlas(triCount, sdkEligible))
@@ -1802,24 +1919,25 @@ bool UploadDynamicSurfaceBatch(QrInstance inst, EditorSceneRuntime &runtime, Edi
     }
     else
     {
-        EditorMetersGeometry(upload, g_meterScratch);
+        EditorMetersGeometry(upload, scratch.meterVerts);
     }
 
     if (qrUploadGeometry(inst, &upload) != QR_SUCCESS)
     {
         return false;
     }
+    ++scratch.uploadedSurfaces;
     if (rigidCached)
     {
-        ++g_lastRigidCachedSurfaces;
+        ++scratch.rigidCachedSurfaces;
     }
     if (upload.instancedMeshKey != 0ull)
     {
-        ++g_lastInstancedSurfaces;
+        ++scratch.instancedSurfaces;
     }
     if (isTrueFpv)
     {
-        ++g_lastUploadedFpvSurfaces;
+        ++scratch.uploadedFpvSurfaces;
     }
     return true;
 }
@@ -1951,7 +2069,21 @@ struct VisibleDrawSurfLookup
 void BuildVisibleDrawSurfLookups(const viewDef_t *vd,
                                  std::unordered_map<const idRenderEntityLocal *, VisibleDrawSurfLookup> &out)
 {
-    out.clear();
+    if (out.size() > 512u)
+    {
+        out.clear();
+    }
+    else
+    {
+        for (auto &kv : out)
+        {
+            kv.second.byGeo.clear();
+            for (auto &dv : kv.second.byDeformedMat)
+            {
+                dv.second.clear();
+            }
+        }
+    }
     if (!vd)
     {
         return;
@@ -1972,11 +2104,15 @@ void BuildVisibleDrawSurfLookups(const viewDef_t *vd,
     }
 }
 
-void UploadEntityDeterministicSurfaces(
+void PrepareEntityDeterministicSurfaces(
     QrInstance inst, EditorSceneRuntime &runtime, EditorAssetSource &assets,
     const D3MaterialLibrary *matLib, const idRenderEntityLocal *entDef, const viewDef_t *vd,
-    const VisibleDrawSurfLookup *visLookup, std::vector<float> &regsScratch,
-    QrMaterial fallbackMat, float dynDtalFade, D3CullingStats *stats)
+    const VisibleDrawSurfLookup *visLookup,
+    std::unordered_map<const idMaterial *, size_t> &deformedCursor,
+    std::vector<float> &regsScratch, std::vector<float> &evalRegsPool,
+    QrMaterial fallbackMat, float dynDtalFade, int32_t dtalBudgetLimit,
+    std::vector<PreparedDynSurfaceTask> &outTasks,
+    std::vector<std::vector<EditorEmissiveLight>> &outDtalChunks)
 {
     idRenderModel *model = entDef->parms.hModel;
     if (!model)
@@ -1996,9 +2132,12 @@ void UploadEntityDeterministicSurfaces(
     float modelMatrix[16]{};
     R_AxisToModelMatrix(entDef->parms.axis, entDef->parms.origin, modelMatrix);
 
-    std::unordered_map<const idMaterial *, size_t> deformedCursor;
+    if (visLookup && !visLookup->byDeformedMat.empty())
+    {
+        deformedCursor.clear();
+    }
     const int numSurfs = model->NumSurfaces();
-    for (int s = 0; s < numSurfs && g_lastUploadedSurfaces < kMaxDynamicGeometriesPerFrame; ++s)
+    for (int s = 0; s < numSurfs && outTasks.size() < kMaxDynamicGeometriesPerFrame; ++s)
     {
         const modelSurface_t *ms = model->Surface(s);
         if (!ms || !ms->geometry || !ms->shader)
@@ -2014,6 +2153,7 @@ void UploadEntityDeterministicSurfaces(
 
         const srfTriangles_t *geo = ms->geometry;
         const float *shaderRegisters = nullptr;
+        size_t evalRegsOffset = SIZE_MAX;
         if (visLookup)
         {
             if (remappedMat->Deform() != DFRM_NONE && remappedMat->Deform() != DFRM_EYEBALL)
@@ -2042,7 +2182,19 @@ void UploadEntityDeterministicSurfaces(
         if (!shaderRegisters)
         {
             shaderRegisters = EvaluateDynamicSurfaceRegisters(remappedMat, entDef, vd, regsScratch);
+            if (shaderRegisters == regsScratch.data() && !regsScratch.empty())
+            {
+                evalRegsOffset = evalRegsPool.size();
+                evalRegsPool.insert(evalRegsPool.end(), regsScratch.begin(), regsScratch.end());
+            }
         }
+
+        const size_t taskIdx = outTasks.size();
+        if (outDtalChunks.size() <= taskIdx)
+        {
+            outDtalChunks.resize(taskIdx + 1u);
+        }
+        outDtalChunks[taskIdx].clear();
 
         // Key geometry & DTAL uniqueIDs by deterministic surface index `s` so frustum
         // crossings never shift IDs, mutate ReSTIR history, or dirty LightVolume AABBs.
@@ -2051,12 +2203,15 @@ void UploadEntityDeterministicSurfaces(
             (entDef->parms.callback == nullptr) &&
             (remappedMat->Deform() == DFRM_NONE) &&
             (geo == ms->geometry);
-        if (UploadDynamicSurfaceBatch(inst, runtime, assets, matLib, remappedMat, geo,
-                                      modelMatrix, entDef, vd, shaderRegisters,
+
+        PreparedDynSurfaceTask task;
+        if (PrepareDynamicSurfaceTask(inst, runtime, assets, matLib, remappedMat, geo,
+                                      modelMatrix, entDef, vd, shaderRegisters, evalRegsOffset,
                                       static_cast<uint32_t>(s), isRigidStaticGeo, fallbackMat,
-                                      dynDtalFade, stats))
+                                      dynDtalFade, dtalBudgetLimit, task,
+                                      outDtalChunks[taskIdx]))
         {
-            ++g_lastUploadedSurfaces;
+            outTasks.push_back(std::move(task));
         }
     }
 }
@@ -2161,8 +2316,16 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
     const QrMaterial fallbackMat = QrayBackend_GetWhiteMaterial();
 
     static std::unordered_map<const idRenderEntityLocal *, VisibleDrawSurfLookup> visibleLookups;
+    static std::unordered_map<const idMaterial *, size_t> deformedCursor;
     static std::vector<float> regsScratch;
+    static std::vector<float> evalRegsPool;
+    static std::vector<PreparedDynSurfaceTask> preparedTasks;
+    static std::vector<std::vector<EditorEmissiveLight>> taskDtalChunks;
+    static std::vector<float> taskDtalFades;
+
     BuildVisibleDrawSurfLookups(vd, visibleLookups);
+    evalRegsPool.clear();
+    preparedTasks.clear();
 
     const idRenderWorldLocal *rw = vd->renderWorld;
     const int viewId = vd->renderView.viewID;
@@ -2172,10 +2335,10 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
     const float offscreenDist = std::max(0.0f, r_qrayOffscreenSkinDist.GetFloat());
     const float dtalCullDist = std::max(0.0f, r_qrayDtalCullDist.GetFloat());
 
-    // Pass A: First-person viewer body, attached head & world weapon (prioritized ahead of general entities).
+    // Phase 1 (main thread): collect surface tasks and pre-resolve materials/caches/tangents.
     if (viewId > 0)
     {
-        for (int idx = 0; idx < rw->entityDefs.Num() && g_lastUploadedSurfaces < kMaxDynamicGeometriesPerFrame; ++idx)
+        for (int idx = 0; idx < rw->entityDefs.Num() && preparedTasks.size() < kMaxDynamicGeometriesPerFrame; ++idx)
         {
             const idRenderEntityLocal *entDef = rw->entityDefs[idx];
             if (ShouldSkipDynamicEntity(entDef, viewId) ||
@@ -2187,15 +2350,15 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
                 continue;
             }
             const auto visIt = visibleLookups.find(entDef);
-            UploadEntityDeterministicSurfaces(
+            PrepareEntityDeterministicSurfaces(
                 inst, runtime, assets, matLib.get(), entDef, vd,
                 (visIt != visibleLookups.end()) ? &visIt->second : nullptr,
-                regsScratch, fallbackMat, 1.0f, stats);
+                deformedCursor, regsScratch, evalRegsPool, fallbackMat, 1.0f,
+                g_dynDtalBudget, preparedTasks, taskDtalChunks);
         }
     }
 
-    // Pass B: Active dynamic entities in 360-degree portal-connected areas (NO frustum culling).
-    for (int idx = 0; idx < rw->entityDefs.Num() && g_lastUploadedSurfaces < kMaxDynamicGeometriesPerFrame; ++idx)
+    for (int idx = 0; idx < rw->entityDefs.Num() && preparedTasks.size() < kMaxDynamicGeometriesPerFrame; ++idx)
     {
         const idRenderEntityLocal *entDef = rw->entityDefs[idx];
         if (ShouldSkipDynamicEntity(entDef, viewId))
@@ -2236,10 +2399,71 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
             ++stats->keptDynEntities;
         }
         const float dynDtalFade = ComputeD3RadialFade(dist, radius, dtalCullDist);
-        UploadEntityDeterministicSurfaces(
+        PrepareEntityDeterministicSurfaces(
             inst, runtime, assets, matLib.get(), entDef, vd,
             (visIt != visibleLookups.end()) ? &visIt->second : nullptr,
-            regsScratch, fallbackMat, dynDtalFade, stats);
+            deformedCursor, regsScratch, evalRegsPool, fallbackMat, dynDtalFade,
+            g_dynDtalBudget, preparedTasks, taskDtalChunks);
+    }
+
+    const size_t taskCount = preparedTasks.size();
+    if (taskCount == 0u)
+    {
+        return;
+    }
+
+    for (size_t w = 0; w < kMaxDynWorkers; ++w)
+    {
+        g_dynWorkerScratch[w].ResetCounters();
+    }
+
+    // Phase 2 (parallel workers via SDK upload lanes): transform, normals, cluster, qrUploadGeometry.
+    D3ParallelWorkerPool &pool = QrayBackend_GetUploadWorkerPool();
+    pool.ParallelFor(
+        taskCount,
+        [&](size_t workerIdx, size_t taskIdx) {
+            const size_t slot = workerIdx % kMaxDynWorkers;
+            const uint32_t lane = static_cast<uint32_t>(QR_UPLOAD_LANE_ENTITIES_0 + slot);
+            qrUploadLanePush(inst, lane);
+            ExecutePreparedDynamicSurfaceTask(inst, runtime, preparedTasks[taskIdx],
+                                              evalRegsPool, g_dynDtalBudget,
+                                              g_dynWorkerScratch[slot], taskDtalChunks[taskIdx]);
+            qrUploadLanePop(inst);
+        },
+        4u);
+
+    // Phase 3 (main thread): aggregate stats & merge dynamic DTAL in deterministic task order.
+    for (size_t w = 0; w < kMaxDynWorkers; ++w)
+    {
+        g_lastUploadedSurfaces += g_dynWorkerScratch[w].uploadedSurfaces;
+        g_lastUploadedFpvSurfaces += g_dynWorkerScratch[w].uploadedFpvSurfaces;
+        g_lastInstancedSurfaces += g_dynWorkerScratch[w].instancedSurfaces;
+        g_lastRigidCachedSurfaces += g_dynWorkerScratch[w].rigidCachedSurfaces;
+    }
+
+    taskDtalFades.resize(taskCount);
+    for (size_t i = 0; i < taskCount; ++i)
+    {
+        taskDtalFades[i] = preparedTasks[i].dynDtalFade;
+        if (stats && preparedTasks[i].dtalCulled)
+        {
+            ++stats->totalDynDtal;
+        }
+    }
+    const size_t prevCount = g_dynEmissiveLights.size();
+    taskDtalChunks.resize(taskCount);
+    const uint32_t emitted = MergeD3BudgetedChunks(
+        taskDtalChunks, taskDtalFades, g_dynDtalBudget, g_dynEmissiveLights,
+        [](EditorEmissiveLight &item, float fade) {
+            item.info.color.data[0] *= fade;
+            item.info.color.data[1] *= fade;
+            item.info.color.data[2] *= fade;
+        });
+    (void)prevCount;
+    if (stats && emitted > 0u)
+    {
+        stats->totalDynDtal += emitted;
+        stats->keptDynDtal += emitted;
     }
 }
 

@@ -10,6 +10,7 @@
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
 #include "renderer/qray/D3SpatialHelpers.h"
+#include "renderer/qray/D3WorkerPool.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayScene.h"
@@ -296,6 +297,139 @@ bool LightTouchesConnectedArea(const viewDef_t *vd, const idRenderLightLocal *ld
     return false;
 }
 
+struct PreparedD3LightTask
+{
+    const idRenderLightLocal *lightDef = nullptr;
+    uint64_t uniqueID = 0ull;
+    idVec3 origin{};
+    float rgb[3]{};
+    float texTransmittance = 1.0f;
+    float camDist = 0.0f;
+    bool isFirstPersonViewLight = false;
+    bool isProtected = false;
+};
+
+struct LightWorkerScratch
+{
+    uint32_t totalLights = 0u;
+    uint32_t keptLights = 0u;
+    std::vector<uint64_t> reachIds;
+    std::vector<float> reachMeters;
+    D3FpvShadowIgnoreCandidate fpvShadowIgnore{};
+
+    void Reset()
+    {
+        totalLights = 0u;
+        keptLights = 0u;
+        reachIds.clear();
+        reachMeters.clear();
+        fpvShadowIgnore = {};
+    }
+};
+
+constexpr size_t kMaxLightWorkers = 6u;
+LightWorkerScratch g_lightWorkerScratch[kMaxLightWorkers];
+std::vector<PreparedD3LightTask> g_preparedLightTasks;
+
+void ProcessPreparedD3LightTask(QrInstance inst, const PreparedD3LightTask &task,
+                                float lightScale, float lightCullDist,
+                                LightWorkerScratch &scratch)
+{
+    const renderLight_t &parms = task.lightDef->parms;
+    if (parms.pointLight)
+    {
+        const float rx = std::fabs(parms.lightRadius.x);
+        const float ry = std::fabs(parms.lightRadius.y);
+        const float rz = std::fabs(parms.lightRadius.z);
+        const float avgRUnits = std::max(16.0f, (rx + ry + rz) / 3.0f);
+        const float maxRUnits = std::max(32.0f, std::max(rx, std::max(ry, rz)));
+        ++scratch.totalLights;
+        const float fade =
+            task.isProtected ? 1.0f : ComputeD3RadialFade(task.camDist, maxRUnits, lightCullDist);
+        if (fade <= 0.0f)
+        {
+            return;
+        }
+        const float avgRMeters = avgRUnits / kEditorUnitsPerMeter;
+        const float maxRMeters = maxRUnits / kEditorUnitsPerMeter;
+
+        const float powerScale =
+            0.50f * avgRMeters * avgRMeters * task.texTransmittance * lightScale * fade;
+        const float c0 = task.rgb[0] * powerScale;
+        const float c1 = task.rgb[1] * powerScale;
+        const float c2 = task.rgb[2] * powerScale;
+        if ((c0 + c1 + c2) < 1e-4f)
+        {
+            return;
+        }
+
+        QrSphericalLightUploadInfo info{};
+        info.uniqueID = task.uniqueID;
+        info.color = { { c0, c1, c2 } };
+        info.position = { {
+            task.origin.x / kEditorUnitsPerMeter,
+            task.origin.y / kEditorUnitsPerMeter,
+            task.origin.z / kEditorUnitsPerMeter,
+        } };
+        info.radius = std::clamp(avgRMeters * 0.03f, 0.04f, 0.18f);
+        if (qrUploadSphericalLight(inst, &info) == QR_SUCCESS)
+        {
+            ++scratch.keptLights;
+            scratch.reachIds.push_back(task.uniqueID);
+            scratch.reachMeters.push_back(maxRMeters * 1.15f);
+            ConsiderD3FpvShadowIgnoreLight(scratch.fpvShadowIgnore, task.isFirstPersonViewLight,
+                                           false, c0 + c1 + c2, task.uniqueID);
+        }
+        return;
+    }
+
+    float worldDir[3]{};
+    float outerRad = 1.45f;
+    float innerRad = 0.94f;
+    float reachUnits = 64.0f;
+    ComputeD3ProjectedSpotParams(task.lightDef->modelMatrix, &parms.target.x, &parms.right.x,
+                                 &parms.up.x, &parms.start.x, &parms.end.x,
+                                 worldDir, innerRad, outerRad, reachUnits);
+    ++scratch.totalLights;
+    const float fade =
+        task.isProtected ? 1.0f : ComputeD3RadialFade(task.camDist, reachUnits, lightCullDist);
+    if (fade <= 0.0f)
+    {
+        return;
+    }
+    const float reachM = reachUnits / kEditorUnitsPerMeter;
+
+    const float powerScale = 0.60f * reachM * reachM * task.texTransmittance * lightScale * fade;
+    const float c0 = task.rgb[0] * powerScale;
+    const float c1 = task.rgb[1] * powerScale;
+    const float c2 = task.rgb[2] * powerScale;
+    if ((c0 + c1 + c2) < 1e-4f)
+    {
+        return;
+    }
+
+    QrSpotLightUploadInfo info{};
+    info.uniqueID = task.uniqueID;
+    info.color = { { c0, c1, c2 } };
+    info.position = { {
+        task.origin.x / kEditorUnitsPerMeter,
+        task.origin.y / kEditorUnitsPerMeter,
+        task.origin.z / kEditorUnitsPerMeter,
+    } };
+    info.direction = { { worldDir[0], worldDir[1], worldDir[2] } };
+    info.radius = std::clamp(reachM * 0.015f, 0.03f, 0.14f);
+    info.angleInner = innerRad;
+    info.angleOuter = outerRad;
+    if (qrUploadSpotLight(inst, &info) == QR_SUCCESS)
+    {
+        ++scratch.keptLights;
+        scratch.reachIds.push_back(task.uniqueID);
+        scratch.reachMeters.push_back(reachM * 1.15f);
+        ConsiderD3FpvShadowIgnoreLight(scratch.fpvShadowIgnore, task.isFirstPersonViewLight, true,
+                                       c0 + c1 + c2, task.uniqueID);
+    }
+}
+
 } // namespace
 
 void QrayLights_UploadView(const struct viewDef_s *vd,
@@ -381,6 +515,9 @@ void QrayLights_UploadView(const struct viewDef_s *vd,
     QrDirectionalLightUploadInfo bestParallelInfo{};
     float stackRegs[256];
     std::vector<float> heapRegs;
+
+    g_preparedLightTasks.clear();
+    const float lightCullDist = std::max(0.0f, r_qrayLightCullDist.GetFloat());
 
     for (const idRenderLightLocal *lightDef : collectedLights)
     {
@@ -534,114 +671,73 @@ void QrayLights_UploadView(const struct viewDef_s *vd,
         }
 
         const float texTransmittance = GetLightShaderTransmittance(lightShader);
-        const float lightCullDist = std::max(0.0f, r_qrayLightCullDist.GetFloat());
-        const bool isProtected = isFirstPersonViewLight || (parms.lightId != 0);
-        const float camDist = (origin - vd->renderView.vieworg).Length();
+        PreparedD3LightTask task{};
+        task.lightDef = lightDef;
+        task.uniqueID = uniqueID;
+        task.origin = origin;
+        task.rgb[0] = rgb[0];
+        task.rgb[1] = rgb[1];
+        task.rgb[2] = rgb[2];
+        task.texTransmittance = texTransmittance;
+        task.camDist = (origin - vd->renderView.vieworg).Length();
+        task.isFirstPersonViewLight = isFirstPersonViewLight;
+        task.isProtected = isFirstPersonViewLight || (parms.lightId != 0);
+        g_preparedLightTasks.push_back(task);
+    }
 
-        if (parms.pointLight)
+    if (!g_preparedLightTasks.empty())
+    {
+        const size_t lightTaskCount = g_preparedLightTasks.size();
+        for (size_t w = 0; w < kMaxLightWorkers; ++w)
         {
-            const float rx = std::fabs(parms.lightRadius.x);
-            const float ry = std::fabs(parms.lightRadius.y);
-            const float rz = std::fabs(parms.lightRadius.z);
-            const float avgRUnits = std::max(16.0f, (rx + ry + rz) / 3.0f);
-            const float maxRUnits = std::max(32.0f, std::max(rx, std::max(ry, rz)));
-            if (stats)
-            {
-                ++stats->totalD3Lights;
-            }
-            const float fade = isProtected ? 1.0f : ComputeD3RadialFade(camDist, maxRUnits, lightCullDist);
-            if (fade <= 0.0f)
-            {
-                continue;
-            }
-            const float avgRMeters = avgRUnits / kEditorUnitsPerMeter;
-            const float maxRMeters = maxRUnits / kEditorUnitsPerMeter;
-
-            const float powerScale = 0.50f * avgRMeters * avgRMeters * texTransmittance * lightScale * fade;
-            const float c0 = rgb[0] * powerScale;
-            const float c1 = rgb[1] * powerScale;
-            const float c2 = rgb[2] * powerScale;
-            if ((c0 + c1 + c2) < 1e-4f)
-            {
-                continue;
-            }
-
-            QrSphericalLightUploadInfo info{};
-            info.uniqueID = uniqueID;
-            info.color = { { c0, c1, c2 } };
-            info.position = { {
-                origin.x / kEditorUnitsPerMeter,
-                origin.y / kEditorUnitsPerMeter,
-                origin.z / kEditorUnitsPerMeter,
-            } };
-            info.radius = std::clamp(avgRMeters * 0.03f, 0.04f, 0.18f);
-            if (qrUploadSphericalLight(inst, &info) == QR_SUCCESS)
-            {
-                ++g_lastUploadedLights;
-                if (stats)
-                {
-                    ++stats->keptD3Lights;
-                }
-                reachIds.push_back(uniqueID);
-                reachMeters.push_back(maxRMeters * 1.15f);
-                ConsiderD3FpvShadowIgnoreLight(g_fpvShadowIgnore, isFirstPersonViewLight, false,
-                                               c0 + c1 + c2, uniqueID);
-            }
+            g_lightWorkerScratch[w].Reset();
+        }
+        D3ParallelWorkerPool &pool = QrayBackend_GetUploadWorkerPool();
+        const bool useParallelDeferred = (lightTaskCount >= 8u && pool.WorkerCount() > 1u);
+        if (useParallelDeferred)
+        {
+            pool.ParallelFor(
+                lightTaskCount,
+                [&](size_t workerIdx, size_t taskIdx) {
+                    const size_t slot = workerIdx % kMaxLightWorkers;
+                    qrBeginDeferredLightUploads(inst, static_cast<uint32_t>(slot));
+                    ProcessPreparedD3LightTask(inst, g_preparedLightTasks[taskIdx], lightScale,
+                                               lightCullDist, g_lightWorkerScratch[slot]);
+                    qrEndDeferredLightUploads(inst);
+                },
+                8u);
+            qrFlushDeferredLightUploads(inst);
         }
         else
         {
-            // Projected frustum spotlight: target/right/up/start/end are in local light coords,
-            // transformed by modelMatrix (matches R_SetLightProject in tr_lightrun.cpp).
-            float worldDir[3]{};
-            float outerRad = 1.45f;
-            float innerRad = 0.94f;
-            float reachUnits = 64.0f;
-            ComputeD3ProjectedSpotParams(lightDef->modelMatrix, &parms.target.x, &parms.right.x,
-                                         &parms.up.x, &parms.start.x, &parms.end.x,
-                                         worldDir, innerRad, outerRad, reachUnits);
+            for (size_t i = 0; i < lightTaskCount; ++i)
+            {
+                ProcessPreparedD3LightTask(inst, g_preparedLightTasks[i], lightScale,
+                                           lightCullDist, g_lightWorkerScratch[0]);
+            }
+        }
+
+        for (size_t w = 0; w < kMaxLightWorkers; ++w)
+        {
+            const LightWorkerScratch &ws = g_lightWorkerScratch[w];
+            g_lastUploadedLights += ws.keptLights;
             if (stats)
             {
-                ++stats->totalD3Lights;
+                stats->totalD3Lights += ws.totalLights;
+                stats->keptD3Lights += ws.keptLights;
             }
-            const float fade = isProtected ? 1.0f : ComputeD3RadialFade(camDist, reachUnits, lightCullDist);
-            if (fade <= 0.0f)
+            if (!ws.reachIds.empty())
             {
-                continue;
+                reachIds.insert(reachIds.end(), ws.reachIds.begin(), ws.reachIds.end());
+                reachMeters.insert(reachMeters.end(), ws.reachMeters.begin(),
+                                   ws.reachMeters.end());
             }
-            const float reachM = reachUnits / kEditorUnitsPerMeter;
-
-            const float powerScale = 0.60f * reachM * reachM * texTransmittance * lightScale * fade;
-            const float c0 = rgb[0] * powerScale;
-            const float c1 = rgb[1] * powerScale;
-            const float c2 = rgb[2] * powerScale;
-            if ((c0 + c1 + c2) < 1e-4f)
+            if (ws.fpvShadowIgnore.valid)
             {
-                continue;
-            }
-
-            QrSpotLightUploadInfo info{};
-            info.uniqueID = uniqueID;
-            info.color = { { c0, c1, c2 } };
-            info.position = { {
-                origin.x / kEditorUnitsPerMeter,
-                origin.y / kEditorUnitsPerMeter,
-                origin.z / kEditorUnitsPerMeter,
-            } };
-            info.direction = { { worldDir[0], worldDir[1], worldDir[2] } };
-            info.radius = std::clamp(reachM * 0.015f, 0.03f, 0.14f);
-            info.angleInner = innerRad;
-            info.angleOuter = outerRad;
-            if (qrUploadSpotLight(inst, &info) == QR_SUCCESS)
-            {
-                ++g_lastUploadedLights;
-                if (stats)
-                {
-                    ++stats->keptD3Lights;
-                }
-                reachIds.push_back(uniqueID);
-                reachMeters.push_back(reachM * 1.15f);
-                ConsiderD3FpvShadowIgnoreLight(g_fpvShadowIgnore, isFirstPersonViewLight, true,
-                                               c0 + c1 + c2, uniqueID);
+                ConsiderD3FpvShadowIgnoreLight(g_fpvShadowIgnore, true,
+                                               ws.fpvShadowIgnore.isSpotlight,
+                                               ws.fpvShadowIgnore.powerSum,
+                                               ws.fpvShadowIgnore.uniqueID);
             }
         }
     }
