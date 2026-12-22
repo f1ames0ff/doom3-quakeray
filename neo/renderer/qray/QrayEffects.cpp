@@ -86,6 +86,62 @@ struct CachedFxMaterialParams
     bool authored = false;
 };
 std::unordered_map<std::string, CachedFxMaterialParams> g_fxMaterialParamsCache;
+std::unordered_map<const idRenderModel *, bool> g_fxModelIsPrtCache;
+std::unordered_map<const idMaterial *, std::string> g_fxMatNormNameCache;
+
+struct FxMatMeta
+{
+    std::string normName;
+    const D3MaterialDef *d3Def = nullptr;
+    bool rejectedEarly = false;
+    bool hasGui = false;
+    bool isHelperNoDraw = false;
+    bool isFlareDeformOrFake = false;
+    bool isDistortion = false;
+    bool isShockwave = false;
+    bool fxAllowed = true;
+    float fxColorScale = 1.0f;
+    bool fxScreenEmission = false;
+    float fxEmissiveScale = 1.0f;
+    bool hasCinematicStage = false;
+    bool isTracedOpaqueGlassWaterMirror = false;
+    bool isDecalOrOverlay = false;
+    bool isSmoke = false;
+    bool isParticleOrSpriteMat = false;
+};
+
+std::unordered_map<const idMaterial *, FxMatMeta> g_fxMatMetaCache;
+
+const std::string &GetCachedNormalizedMatName(const idMaterial *mat)
+{
+    static const std::string kEmptyName;
+    if (!mat)
+    {
+        return kEmptyName;
+    }
+    auto it = g_fxMatNormNameCache.find(mat);
+    if (it != g_fxMatNormNameCache.end())
+    {
+        return it->second;
+    }
+    return g_fxMatNormNameCache.emplace(mat, NormalizeD3MaterialName(mat->GetName())).first->second;
+}
+
+bool IsFxParticleModel(const idRenderModel *model)
+{
+    if (!model)
+    {
+        return false;
+    }
+    const auto it = g_fxModelIsPrtCache.find(model);
+    if (it != g_fxModelIsPrtCache.end())
+    {
+        return it->second;
+    }
+    const bool isPrt = (dynamic_cast<const idRenderModelPrt *>(model) != nullptr);
+    g_fxModelIsPrtCache.emplace(model, isPrt);
+    return isPrt;
+}
 
 D3RasterBatcher g_fxBatcher;
 std::vector<std::array<float, 3>> g_fxWorldPts;
@@ -674,7 +730,7 @@ bool IsBillboardOrParticleSmokeSource(const drawSurf_t *ds)
     if (ds->space && ds->space->entityDef && ds->space->entityDef->parms.hModel)
     {
         const idRenderModel *model = ds->space->entityDef->parms.hModel;
-        if (dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
+        if (IsFxParticleModel(model))
         {
             return true;
         }
@@ -709,7 +765,7 @@ bool IsNonTracedFxDrawSurf(const drawSurf_t *ds, const idMaterial *mat, const id
     if (entDef && entDef->parms.hModel)
     {
         const idRenderModel *model = entDef->parms.hModel;
-        if (dynamic_cast<const idRenderModelPrt *>(model) != nullptr)
+        if (IsFxParticleModel(model))
         {
             return true;
         }
@@ -758,27 +814,6 @@ bool IsDecalOrOverlayMaterial(const idMaterial *mat, const D3MaterialDef *d3Def,
 bool IsSmokeMaterial(const std::string &normName)
 {
     return QrayEffects::MatchesSmokeKeywords(normName) || ContainsLower(normName, "poof");
-}
-
-bool IsParticleOrSpriteMaterial(const drawSurf_t *ds, const idMaterial *mat,
-                                const std::string &normName)
-{
-    if (ds->particle_radius >= 0.0f)
-    {
-        return true;
-    }
-    if (ds->space && ds->space->entityDef && ds->space->entityDef->parms.hModel &&
-        dynamic_cast<const idRenderModelPrt *>(ds->space->entityDef->parms.hModel) != nullptr)
-    {
-        return true;
-    }
-    const deform_t def = mat->Deform();
-    if (def == DFRM_SPRITE || def == DFRM_TUBE || def == DFRM_FLARE ||
-        def == DFRM_PARTICLE || def == DFRM_PARTICLE2)
-    {
-        return true;
-    }
-    return QrayEffects::MatchesParticleOrSpriteKeywords(normName);
 }
 
 bool IsEnvOrCubemapStage(const shaderStage_t *stage, const idImage *img)
@@ -1731,6 +1766,9 @@ void EnsureFxInstanceCaches(QrInstance inst)
         g_lumaAlphaMats.clear();
         g_imageHasAlphaCache.clear();
         g_fxMaterialParamsCache.clear();
+        g_fxMatMetaCache.clear();
+        g_fxModelIsPrtCache.clear();
+        g_fxMatNormNameCache.clear();
         g_fxInstance = inst;
         g_smokeSettingsValid = false;
     }
@@ -1782,6 +1820,64 @@ void SyncSmokeAndParticleSettings(QrInstance inst)
     g_smokeSettingsValid = true;
 }
 
+FxMatMeta BuildFxMatMeta(const idMaterial *mat, const D3MaterialLibrary *matLib)
+{
+    FxMatMeta meta{};
+    if (!mat)
+    {
+        meta.rejectedEarly = true;
+        return meta;
+    }
+    if (!mat->IsDrawn() || mat->IsPortalSky() ||
+        mat->GetSort() == static_cast<float>(SS_SUBVIEW) ||
+        mat->GetSort() == static_cast<float>(SS_PORTAL_SKY) || mat->IsFogLight() ||
+        mat->IsBlendLight() || mat->Deform() == DFRM_EYEBALL)
+    {
+        meta.rejectedEarly = true;
+        return meta;
+    }
+
+    meta.normName = NormalizeD3MaterialName(mat->GetName());
+    if (IsDoom3ToolNoDrawMaterialName(meta.normName) || IsFakeBlobShadow(meta.normName))
+    {
+        meta.rejectedEarly = true;
+        return meta;
+    }
+
+    meta.hasCinematicStage = HasCinematicStage(mat);
+    meta.hasGui = mat->HasGui();
+    meta.d3Def = matLib ? matLib->Find(meta.normName) : nullptr;
+    meta.isHelperNoDraw = (meta.d3Def && meta.d3Def->IsHelperNoDraw());
+    meta.isFlareDeformOrFake =
+        (mat->Deform() == DFRM_FLARE) || (meta.d3Def && meta.d3Def->IsFakeLightFlare());
+    meta.isDistortion =
+        !IsGlassExcludedFromDistortion(mat, meta.d3Def, meta.normName) &&
+        IsHeatHazeOrDistortion(mat, meta.d3Def, meta.normName);
+    meta.isShockwave = ContainsLower(meta.normName, "shockwave");
+
+    bool fxAuthored = false;
+    const EditorMaterialParams fxParams = ResolveAuthoredFxMaterialParams(meta.normName, &fxAuthored);
+    meta.fxAllowed =
+        fxParams.enabled &&
+        !((meta.d3Def && meta.d3Def->IsOverlayOnly()) && (fxParams.disabledStagesMask & 1u) != 0u);
+    meta.fxColorScale = std::max(0.0f, fxParams.baseFactor);
+    meta.fxScreenEmission =
+        fxAuthored && fxParams.emissiveEnabled &&
+        (!fxParams.emissiveTexture.empty() || fxParams.luma);
+    meta.fxEmissiveScale = std::max(0.0f, fxParams.emissiveFactor);
+
+    meta.isTracedOpaqueGlassWaterMirror =
+        IsTracedOpaqueGlassWaterMirror(mat, meta.d3Def, meta.normName);
+    meta.isDecalOrOverlay = IsDecalOrOverlayMaterial(mat, meta.d3Def, meta.normName);
+    meta.isSmoke = IsSmokeMaterial(meta.normName);
+    const deform_t deform = mat->Deform();
+    meta.isParticleOrSpriteMat =
+        (deform == DFRM_SPRITE || deform == DFRM_TUBE || deform == DFRM_FLARE ||
+         deform == DFRM_PARTICLE || deform == DFRM_PARTICLE2) ||
+        QrayEffects::MatchesParticleOrSpriteKeywords(meta.normName);
+    return meta;
+}
+
 void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats *stats)
 {
     g_frameState.vd = vd;
@@ -1801,6 +1897,7 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
     const idVec3 &camOrg = vd->renderView.vieworg;
     const float fxCullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
 
+    const bool cacheMatMeta = QrayScene_HasLoadedWorld();
     for (int i = 0; i < vd->numDrawSurfs; ++i)
     {
         const drawSurf_t *ds = vd->drawSurfs[i];
@@ -1809,19 +1906,28 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
             continue;
         }
         const idMaterial *mat = ds->material;
-        if (!mat->IsDrawn() || mat->IsPortalSky() ||
-            mat->GetSort() == static_cast<float>(SS_SUBVIEW) ||
-            mat->GetSort() == static_cast<float>(SS_PORTAL_SKY) || mat->IsFogLight() ||
-            mat->IsBlendLight() || mat->Deform() == DFRM_EYEBALL)
+        FxMatMeta localMeta;
+        const FxMatMeta *metaPtr = nullptr;
+        if (cacheMatMeta)
+        {
+            auto it = g_fxMatMetaCache.find(mat);
+            if (it == g_fxMatMetaCache.end())
+            {
+                it = g_fxMatMetaCache.emplace(mat, BuildFxMatMeta(mat, matLib.get())).first;
+            }
+            metaPtr = &it->second;
+        }
+        else
+        {
+            localMeta = BuildFxMatMeta(mat, matLib.get());
+            metaPtr = &localMeta;
+        }
+        const FxMatMeta &meta = *metaPtr;
+        if (meta.rejectedEarly)
         {
             continue;
         }
-
-        const std::string normName = NormalizeD3MaterialName(mat->GetName());
-        if (IsDoom3ToolNoDrawMaterialName(normName) || IsFakeBlobShadow(normName))
-        {
-            continue;
-        }
+        const std::string &normName = meta.normName;
 
         float dsDist = 0.0f;
         float dsRadius = 0.0f;
@@ -1837,7 +1943,7 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
 
         // World FX pass candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens.
         // Never radial-cull these: idGuiModel leaves tri->bounds zeroed and screens should stay visible.
-        if (ds->space->entityDef == nullptr || HasCinematicStage(mat))
+        if (ds->space->entityDef == nullptr || meta.hasCinematicStage)
         {
             if (stats)
             {
@@ -1859,18 +1965,16 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
         }
 
         // Skip base GUI host polygon (whose GUI content is already emitted into passGuisAndCinematics)
-        if (mat->HasGui())
+        if (meta.hasGui)
         {
             continue;
         }
 
-        const D3MaterialDef *d3Def = matLib ? matLib->Find(normName) : nullptr;
-        if (d3Def && d3Def->IsHelperNoDraw())
+        if (meta.isHelperNoDraw)
         {
             continue;
         }
-        if (!r_qrayLegacyFlares.GetBool() &&
-            (mat->Deform() == DFRM_FLARE || (d3Def && d3Def->IsFakeLightFlare())))
+        if (!r_qrayLegacyFlares.GetBool() && meta.isFlareDeformOrFake)
         {
             continue;
         }
@@ -1878,8 +1982,7 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
         // Distortions: heat-haze / plasma shockwave (never Doom 3 glass). Checked before
         // authored stage masks so _currentRender-only distortion materials (vpstatic) still
         // produce distortion primitives even when overlay stages are disabled.
-        if (!IsGlassExcludedFromDistortion(mat, d3Def, normName) &&
-            IsHeatHazeOrDistortion(mat, d3Def, normName))
+        if (meta.isDistortion)
         {
             if (g_frameState.distortions.size() < QR_MAX_DISTORTION_PRIMITIVES)
             {
@@ -1894,7 +1997,7 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
                 }
 
                 QrDistortionPrimitive prim{};
-                prim.type = ContainsLower(normName, "shockwave")
+                prim.type = meta.isShockwave
                                 ? QR_DISTORTION_TYPE_SHOCKWAVE
                                 : QR_DISTORTION_TYPE_HEAT_HAZE;
                 prim.position = { {
@@ -1921,18 +2024,13 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
             continue;
         }
 
-        bool fxAuthored = false;
-        const EditorMaterialParams fxParams = ResolveAuthoredFxMaterialParams(normName, &fxAuthored);
-        if (!fxParams.enabled ||
-            ((d3Def && d3Def->IsOverlayOnly()) && (fxParams.disabledStagesMask & 1u) != 0u))
+        if (!meta.fxAllowed)
         {
             continue;
         }
-        const float fxColorScale = std::max(0.0f, fxParams.baseFactor);
-        const bool fxScreenEmission =
-            fxAuthored && fxParams.emissiveEnabled &&
-            (!fxParams.emissiveTexture.empty() || fxParams.luma);
-        const float fxEmissiveScale = std::max(0.0f, fxParams.emissiveFactor);
+        const float fxColorScale = meta.fxColorScale;
+        const bool fxScreenEmission = meta.fxScreenEmission;
+        const float fxEmissiveScale = meta.fxEmissiveScale;
 
         // Spectrum-gated decals/surfaces ("invisible ink" pentagrams revealed only during spawn FX)
         const int surfSpectrum = mat->Spectrum();
@@ -1978,7 +2076,7 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
             continue;
         }
 
-        if (IsTracedOpaqueGlassWaterMirror(mat, d3Def, normName) && !isLiveDecal &&
+        if (meta.isTracedOpaqueGlassWaterMirror && !isLiveDecal &&
             !IsNonTracedFxDrawSurf(ds, mat, entDef))
         {
             // Traced opaque / cutout / mirror / glass / water handled by QrayDynamics.
@@ -2008,7 +2106,7 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
         cand.useScreenEmission = fxScreenEmission;
         cand.emissiveScale = fxEmissiveScale;
         cand.normName = normName;
-        if (isLiveDecal || IsDecalOrOverlayMaterial(mat, d3Def, normName))
+        if (isLiveDecal || meta.isDecalOrOverlay)
         {
             g_frameState.passDecals.push_back(cand);
         }
@@ -2027,8 +2125,11 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
             cand.originMeters[2] = EditorMetersLength(cand.originUnits[2]);
             cand.cluster = ResolveEditorLightCluster(QrayScene_GetRuntime().scene, cand.originUnits);
 
-            const bool particleOrSprite = IsParticleOrSpriteMaterial(ds, mat, normName);
-            if (IsSmokeMaterial(normName) &&
+            const bool particleOrSprite =
+                ds->particle_radius >= 0.0f ||
+                IsFxParticleModel(entDef->parms.hModel) ||
+                meta.isParticleOrSpriteMat;
+            if (meta.isSmoke &&
                 (IsBillboardOrParticleSmokeSource(ds) || particleOrSprite) &&
                 !IsAdditiveOnlyFxMaterial(mat, ds->shaderRegisters))
             {
@@ -2513,7 +2614,8 @@ void QrayEffects_UploadWorldFxPass(const struct viewDef_s *vd)
             break;
         }
         const drawSurf_t *ds = vd->drawSurfs[g_frameState.passGuisAndCinematics[gi]];
-        if (UploadEffectDrawSurf(inst, vd, ds, NormalizeD3MaterialName(ds->material->GetName()),
+        if (UploadEffectDrawSurf(inst, vd, ds,
+                                 GetCachedNormalizedMatName(ds ? ds->material : nullptr),
                                  false, true, false, kGuiSurfaceBias, 1.0f))
         {
             ++rawSubmitted;
@@ -2624,6 +2726,13 @@ bool QrayEffects_GetGlassParticlesEnabled(void)
     return r_qrayGlassParticles.GetBool();
 }
 
+void QrayEffects_InvalidateMaterialCache(void)
+{
+    g_fxMaterialParamsCache.clear();
+    g_fxMatMetaCache.clear();
+    g_fxMatNormNameCache.clear();
+}
+
 void QrayEffects_DestroyGpuResources(void)
 {
     QrayGameplayFx_Reset();
@@ -2654,6 +2763,9 @@ void QrayEffects_DestroyGpuResources(void)
     g_lumaAlphaMats.clear();
     g_imageHasAlphaCache.clear();
     g_fxMaterialParamsCache.clear();
+    g_fxMatMetaCache.clear();
+    g_fxModelIsPrtCache.clear();
+    g_fxMatNormNameCache.clear();
     g_fxBatcher.ReleaseMemory();
     g_fxWorldPts.clear();
     g_fxVerts.clear();

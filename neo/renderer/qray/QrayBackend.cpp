@@ -521,13 +521,16 @@ bool BeginQrayFrame()
     }
 
     // Ensure no prior frame's async acquire is still running before qrStartFrame resets the gate.
-    g_acquireWorker.WaitIdle();
+    {
+        const double waitStart = QrayProfiler_BeginWait();
+        g_acquireWorker.WaitIdle();
+        QrayProfiler_EndWait(waitStart);
+    }
 
     QrStartFrameInfo startInfo{};
-    startInfo.presentMode = (r_swapInterval.GetInteger() == 0)
-                                ? QR_PRESENT_MODE_IMMEDIATE
-                                : QR_PRESENT_MODE_VSYNC;
-    startInfo.maxFrameLatency = 1;
+    const bool wantVsync = (r_swapInterval.GetInteger() != 0);
+    startInfo.presentMode = wantVsync ? QR_PRESENT_MODE_VSYNC : QR_PRESENT_MODE_IMMEDIATE;
+    startInfo.maxFrameLatency = wantVsync ? 1u : 0u;
     startInfo.requestShaderReload = QR_FALSE;
     startInfo.wantFullscreenExclusive = QR_FALSE;
     startInfo.hasFocus = QR_TRUE;
@@ -542,6 +545,7 @@ bool BeginQrayFrame()
             g_presentFallbackLogged = true;
         }
         startInfo.presentMode = QR_PRESENT_MODE_VSYNC;
+        startInfo.maxFrameLatency = 1u;
         res = qrStartFrame(g_instance, &startInfo);
     }
 
@@ -694,7 +698,11 @@ void EndQrayFrameUiOnly()
     const QrResult res = EditorDrawFrame(g_instance, &drawInfo);
     QrayProfiler_EndDrawFrame(drawStart);
     QrayProfiler_RecordFrameStats();
-    g_acquireWorker.WaitIdle();
+    {
+        const double waitStart = QrayProfiler_BeginWait();
+        g_acquireWorker.WaitIdle();
+        QrayProfiler_EndWait(waitStart);
+    }
     if (res != QR_SUCCESS)
     {
         common->Warning("QuakeRay: EditorDrawFrame(renderUiOnly) returned %d\n", static_cast<int>(res));
@@ -920,7 +928,11 @@ void EndQrayFrameWorld3D()
     const QrResult res = EditorDrawFrame(g_instance, &drawInfo);
     QrayProfiler_EndDrawFrame(drawStart);
     QrayProfiler_RecordFrameStats();
-    g_acquireWorker.WaitIdle();
+    {
+        const double waitStart = QrayProfiler_BeginWait();
+        g_acquireWorker.WaitIdle();
+        QrayProfiler_EndWait(waitStart);
+    }
     g_frameParams.illumination.lightUniqueIdIgnoreFirstPersonViewerShadows = nullptr;
     if (res != QR_SUCCESS)
     {
@@ -1778,13 +1790,13 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const auto t2 = std::chrono::steady_clock::now();
 
                     QrayDynamics_UploadView(vd, &g_lastCullingStats);
+                    const auto tDynEnd = std::chrono::steady_clock::now();
                     const std::vector<EditorEmissiveLight> &dynEmissiveLights =
                         QrayDynamics_GetEmissiveLights();
                     QrayScene_UploadEmissiveLights(
                         g_instance, vd, vd->floatTime,
                         dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights,
                         s_reachIds, s_reachMeters, &g_lastCullingStats);
-                    const auto t3 = std::chrono::steady_clock::now();
 
                     QrayLights_UploadView(vd, &s_reachIds, &s_reachMeters, &g_lastCullingStats);
                     const auto t4 = std::chrono::steady_clock::now();
@@ -1814,8 +1826,8 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
 
                     g_cpuStageTimings.sceneMs = ElapsedMs(t0, t1);
                     g_cpuStageTimings.physMs = ElapsedMs(t1, t2);
-                    g_cpuStageTimings.dynMs = ElapsedMs(t2, t3);
-                    g_cpuStageTimings.lightsMs = ElapsedMs(t3, t4);
+                    g_cpuStageTimings.dynMs = ElapsedMs(t2, tDynEnd);
+                    g_cpuStageTimings.lightsMs = ElapsedMs(tDynEnd, t4);
                     g_cpuStageTimings.fxMs = ElapsedMs(t4, t5);
                     g_cpuStageTimings.audioMs = ElapsedMs(t5, t6);
                     QrayProfiler_SampleHostStage(QrayHostProfileStage::Scene,

@@ -40,6 +40,13 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
                            EditorScene &scene, std::string &error,
                            const EditorSceneLoadOptions &options);
 
+struct D3ProcMapEntityHint
+{
+    std::string classname;
+    std::string model;
+};
+const std::vector<D3ProcMapEntityHint> &GetLastD3ProcMapEntityHints(void);
+
 struct D3SceneProbeHit
 {
     bool hit = false;

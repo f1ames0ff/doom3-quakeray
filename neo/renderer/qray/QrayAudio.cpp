@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 
 #ifndef AL_SOURCE_SPATIALIZE_SOFT
 #define AL_SOURCE_SPATIALIZE_SOFT 0x1214
@@ -71,7 +72,7 @@ bool g_cmdRegistered = false;
 ALCdevice *g_activeDevice = nullptr;
 
 std::mutex g_probeMutex;
-std::mutex g_traceMutex;
+std::shared_mutex g_traceMutex;
 QrAudioRoomProbe g_latestProbe{};
 bool g_hasLastProbe = false;
 float g_lastProbePos[3] = {};
@@ -82,11 +83,36 @@ float g_pendingProbeOrigin[3] = {};
 D3LatestJobWorker g_audioProbeWorker;
 std::atomic<bool> g_pendingEfxReset{false};
 
-// Cached BVH acceleration over static EditorScene::surfaces (guarded by g_traceMutex
-// because both RunRoomProbeJob on the probe worker and QrayAudio_ComputeOcclusion use it).
+// Cached BVH acceleration over static EditorScene::surfaces. Built once under exclusive lock;
+// read-only probes from the background room worker and occlusion queries share a read lock.
 D3SceneRayAccelerator g_audioAccel;
 int g_occlusionBudget = 0;
 bool g_listenerUnderwaterFrame = false;
+
+bool EnsureAudioRayAccelerator(const EditorSceneRuntime &rt)
+{
+    {
+        std::shared_lock<std::shared_mutex> readLock(g_traceMutex);
+        if (g_audioAccel.built &&
+            g_audioAccel.surfacesPtr == rt.scene.surfaces.data() &&
+            g_audioAccel.surfaceCount == rt.scene.surfaces.size())
+        {
+            return true;
+        }
+    }
+    {
+        std::unique_lock<std::shared_mutex> writeLock(g_traceMutex);
+        if (!g_audioAccel.built ||
+            g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
+            g_audioAccel.surfaceCount != rt.scene.surfaces.size())
+        {
+            BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
+        }
+    }
+    return g_audioAccel.built &&
+           g_audioAccel.surfacesPtr == rt.scene.surfaces.data() &&
+           g_audioAccel.surfaceCount == rt.scene.surfaces.size();
+}
 
 // Audio-thread only: steady clock for real EFX smoothing dt.
 std::chrono::steady_clock::time_point g_lastEfxTick;
@@ -185,14 +211,19 @@ void RunRoomProbeJob(uint64_t generation)
         std::memcpy(originQu, g_pendingProbeOrigin, sizeof(originQu));
     }
 
+    if (!EnsureAudioRayAccelerator(rt))
+    {
+        return;
+    }
+
     QrAudioRoomProbe probe{};
     {
-        std::lock_guard<std::mutex> traceLock(g_traceMutex);
+        std::shared_lock<std::shared_mutex> traceLock(g_traceMutex);
         if (!g_audioAccel.built ||
             g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
             g_audioAccel.surfaceCount != rt.scene.surfaces.size())
         {
-            BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
+            return;
         }
         const int underwater = IsPointInLiquidInternal(originQu) ? 1 : 0;
         probe = QrayAudioCore::ProbeRoom(rt.scene, g_audioAccel, originQu, underwater);
@@ -476,7 +507,7 @@ void QrayAudio_Shutdown(void)
         std::memset(g_lastProbePos, 0, sizeof(g_lastProbePos));
     }
     {
-        std::lock_guard<std::mutex> traceLock(g_traceMutex);
+        std::unique_lock<std::shared_mutex> traceLock(g_traceMutex);
         g_audioAccel = D3SceneRayAccelerator{};
     }
     g_occlusionBudget = 0;
@@ -512,7 +543,7 @@ void QrayAudio_OnMapUnload(void)
         std::memset(g_lastProbePos, 0, sizeof(g_lastProbePos));
     }
     {
-        std::lock_guard<std::mutex> traceLock(g_traceMutex);
+        std::unique_lock<std::shared_mutex> traceLock(g_traceMutex);
         g_audioAccel = D3SceneRayAccelerator{};
     }
     g_occlusionBudget = 0;
@@ -625,12 +656,16 @@ float QrayAudio_ComputeOcclusion(const float listenerOriginQu[3], const float so
     {
         return 0.0f;
     }
-    std::lock_guard<std::mutex> traceLock(g_traceMutex);
+    if (!EnsureAudioRayAccelerator(rt))
+    {
+        return 0.0f;
+    }
+    std::shared_lock<std::shared_mutex> traceLock(g_traceMutex);
     if (!g_audioAccel.built ||
         g_audioAccel.surfacesPtr != rt.scene.surfaces.data() ||
         g_audioAccel.surfaceCount != rt.scene.surfaces.size())
     {
-        BuildD3SceneRayAccelerator(rt.scene, g_audioAccel);
+        return 0.0f;
     }
     return QrayAudioCore::TraceWallOcclusion(rt.scene, g_audioAccel, listenerOriginQu,
                                              sourceOriginQu, portalBlockers);

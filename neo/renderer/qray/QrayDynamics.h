@@ -14,6 +14,7 @@ struct viewDef_s;
 
 extern idCVar r_qrayDynMatBudgetMs;
 extern idCVar r_qrayPrewarmDynamics;
+extern idCVar r_qrayPrewarmBudgetMs;
 
 // Pure FX-01 helpers (engine-free; shared with D3ParityTests.cpp).
 // Rejects non-traced FX models: _beam, _sprite, _trail, _SmokeParticle_Snapshot_*, *.prt.
@@ -112,5 +113,7 @@ uint32_t QrayDynamics_GetLastUploadedFpvSurfaces(void);
 uint32_t QrayDynamics_GetLastInstancedSurfaces(void);
 uint32_t QrayDynamics_GetLastRigidCachedSurfaces(void);
 uint32_t QrayDynamics_GetCachedRigidMeshCount(void);
+bool QrayDynamics_CanBuildDynamicMaterial(void);
+void QrayDynamics_RecordDynamicMaterialBuild(double durationMs);
 
 #endif // __QRAY_DYNAMICS_H__

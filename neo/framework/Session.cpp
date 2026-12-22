@@ -37,6 +37,10 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "framework/Session_local.h"
 #include "sound/snd_local.h"
+#include "renderer/qray/QrayBackend.h"
+#ifdef D3_QUAKERAY
+#include "renderer/qray/QrayScene.h"
+#endif
 
 #if defined(__AROS__)
 #define CDKEY_FILEPATH CDKEY_FILE
@@ -58,6 +62,8 @@ idCVar	idSessionLocal::com_aviDemoHeight( "com_aviDemoHeight", "256", CVAR_SYSTE
 idCVar	idSessionLocal::com_aviDemoTics( "com_aviDemoTics", "2", CVAR_SYSTEM | CVAR_INTEGER, "", 1, 60 );
 idCVar	idSessionLocal::com_wipeSeconds( "com_wipeSeconds", "1", CVAR_SYSTEM, "" );
 idCVar	idSessionLocal::com_guid( "com_guid", "", CVAR_SYSTEM | CVAR_ARCHIVE | CVAR_ROM, "" );
+static idCVar com_qrayFastLevelLoad( "com_qrayFastLevelLoad", "1", CVAR_SYSTEM | CVAR_ARCHIVE | CVAR_BOOL,
+	"Skip legacy loading-screen delay and progress-bar loops under QuakeRay" );
 
 idCVar	idSessionLocal::com_numQuicksaves( "com_numQuicksaves", "4", CVAR_SYSTEM|CVAR_ARCHIVE|CVAR_INTEGER,
                                            "number of quicksaves to keep before overwriting the oldest", 1, 99 );
@@ -545,6 +551,27 @@ void idSessionLocal::ShowLoadingGui() {
 		return;
 	}
 	console->Close();
+
+	if ( com_qrayFastLevelLoad.GetBool() && R_UseQuakeRay() ) {
+		// Advance the loading GUI timeline to its settled state (past BlackFade & text
+		// intro transitions) on CPU without sleeping a full second, then present it once.
+		if ( guiLoading ) {
+			Com_UpdateFrameTime();
+			const int baseTime = com_frameTime;
+			for ( int step = 0; step <= 1000; step += 50 ) {
+				guiLoading->Redraw( baseTime + step );
+			}
+			// Keep com_frameTime ahead of guiLoading's lastTimeRun so PacifierUpdate()
+			// updates don't get skipped or rewind transitions.
+			com_frameTime = baseTime + 1000;
+			UpdateScreen( false );
+		} else {
+			Com_UpdateFrameTime();
+			session->Frame();
+			session->UpdateScreen( false );
+		}
+		return;
+	}
 
 	// introduced in D3XP code. don't think it actually fixes anything, but doesn't hurt either
 #if 1
@@ -1702,6 +1729,12 @@ void idSessionLocal::ExecuteMapChange( bool noFadeWipe ) {
 		}
 	}
 
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() ) {
+		QrayScene_OnPostSpawnPrewarm( NULL );
+	}
+#endif
+
 	int	msec = Sys_Milliseconds() - start;
 	common->Printf( "%6d msec to load %s\n", msec, mapString.c_str() );
 
@@ -1711,16 +1744,23 @@ void idSessionLocal::ExecuteMapChange( bool noFadeWipe ) {
 	common->PrintWarnings();
 
 	if ( guiLoading && bytesNeededForMapLoad ) {
-		float pct = guiLoading->State().GetFloat( "map_loading" );
-		if ( pct < 0.0f ) {
-			pct = 0.0f;
-		}
-		while ( pct < 1.0f ) {
-			guiLoading->SetStateFloat( "map_loading", pct );
+		if ( com_qrayFastLevelLoad.GetBool() && R_UseQuakeRay() ) {
+			guiLoading->SetStateFloat( "map_loading", 1.0f );
 			guiLoading->StateChanged( com_frameTime );
 			Sys_GenerateEvents();
 			UpdateScreen();
-			pct += 0.05f;
+		} else {
+			float pct = guiLoading->State().GetFloat( "map_loading" );
+			if ( pct < 0.0f ) {
+				pct = 0.0f;
+			}
+			while ( pct < 1.0f ) {
+				guiLoading->SetStateFloat( "map_loading", pct );
+				guiLoading->StateChanged( com_frameTime );
+				Sys_GenerateEvents();
+				UpdateScreen();
+				pct += 0.05f;
+			}
 		}
 	}
 

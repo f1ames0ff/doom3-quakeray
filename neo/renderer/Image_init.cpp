@@ -31,12 +31,59 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/Session.h"
 #include "renderer/tr_local.h"
 #ifdef D3_QUAKERAY
+#include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/QrayBackend.h"
 #endif
 
 #include "renderer/Image.h"
 
 #include "framework/GameCallbacks_local.h"
+
+#ifdef D3_QUAKERAY
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <vector>
+
+template <typename Fn>
+static void QrayParallelForImages( size_t count, Fn fn )
+{
+	if ( count == 0 ) {
+		return;
+	}
+	unsigned hw = std::thread::hardware_concurrency();
+	size_t workerCount = ( hw >= 4u ) ? std::min<size_t>( 4u, static_cast<size_t>( hw ) - 1u ) : 1u;
+	workerCount = std::max<size_t>( 1u, std::min<size_t>( workerCount, count ) );
+	if ( workerCount <= 1u ) {
+		for ( size_t i = 0; i < count; ++i ) {
+			fn( i );
+		}
+		return;
+	}
+	std::atomic<size_t> nextIndex( 0 );
+	auto worker = [&]( size_t ) {
+		for ( ;; ) {
+			size_t idx = nextIndex.fetch_add( 1, std::memory_order_relaxed );
+			if ( idx >= count ) {
+				break;
+			}
+			fn( idx );
+		}
+	};
+	std::vector<std::thread> threads;
+	threads.reserve( workerCount - 1u );
+	for ( size_t w = 1; w < workerCount; ++w ) {
+		threads.emplace_back( worker, w );
+	}
+	worker( 0 );
+	for ( size_t w = 0; w < threads.size(); ++w ) {
+		threads[w].join();
+	}
+}
+
+static idCVar r_qrayFastImagePreload( "r_qrayFastImagePreload", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+	"QuakeRay fast preload: skip unused TD_BUMP/TD_SPECULAR idImages and decode remaining 2D images in parallel" );
+#endif
 
 const char *imageFilter[] = {
 	"GL_LINEAR_MIPMAP_NEAREST",
@@ -2079,6 +2126,90 @@ void idImageManager::BeginLevelLoad() {
 	}
 }
 
+#ifdef D3_QUAKERAY
+struct QrayFastImageJob
+{
+	idImage *image = NULL;
+	bool precompressed = false;
+	ID_TIME_T timestamp = 0;
+	std::vector<uint8_t> rawBytes;
+};
+
+static bool QrayReadFileToVector( const char *path, std::vector<uint8_t> &out, ID_TIME_T *outTimestamp )
+{
+	out.clear();
+	if ( outTimestamp ) {
+		*outTimestamp = FILE_NOT_FOUND_TIMESTAMP;
+	}
+	if ( !fileSystem || !path || !path[0] ) {
+		return false;
+	}
+	idFile *f = fileSystem->OpenFileRead( path, true );
+	if ( !f ) {
+		return false;
+	}
+	if ( outTimestamp ) {
+		*outTimestamp = f->Timestamp();
+	}
+	const int len = f->Length();
+	if ( len <= 0 ) {
+		fileSystem->CloseFile( f );
+		return false;
+	}
+	out.resize( static_cast<size_t>( len ) );
+	const int n = f->Read( out.data(), len );
+	fileSystem->CloseFile( f );
+	if ( n != len ) {
+		out.clear();
+		return false;
+	}
+	return true;
+}
+
+static bool QrayValidateFastPreloadDds( const std::vector<uint8_t> &data )
+{
+	if ( data.size() < sizeof( ddsFileHeader_t ) + 4 ) {
+		return false;
+	}
+	const unsigned int magic = static_cast<unsigned int>( LittleInt( *reinterpret_cast<const int *>( data.data() ) ) );
+	if ( magic != DDS_MAKEFOURCC( 'D', 'D', 'S', ' ' ) ) {
+		return false;
+	}
+	const ddsFileHeader_t *_header = reinterpret_cast<const ddsFileHeader_t *>( data.data() + 4 );
+	const int ddspf_dwFlags = LittleInt( _header->ddspf.dwFlags );
+	const unsigned int ddspf_dwFourCC = static_cast<unsigned int>( LittleInt( static_cast<int>( _header->ddspf.dwFourCC ) ) );
+	if ( ( ddspf_dwFlags & DDSF_ID_INDEXCOLOR ) && !glConfig.sharedTexturePaletteAvailable ) {
+		return false;
+	}
+	bool isBC7 = false;
+	if ( ddspf_dwFourCC == DDS_MAKEFOURCC( 'D', 'X', '1', '0' ) ) {
+		if ( data.size() < 4 + sizeof( ddsFileHeader_t ) + sizeof( ddsDXT10addHeader_t ) ) {
+			return false;
+		}
+		const ddsDXT10addHeader_t *dx10Header = reinterpret_cast<const ddsDXT10addHeader_t *>( data.data() + 4 + sizeof( ddsFileHeader_t ) );
+		const unsigned int dxgiFormat = static_cast<unsigned int>( LittleInt( static_cast<int>( dx10Header->dxgiFormat ) ) );
+		if ( dxgiFormat == 98 ) {
+			isBC7 = true;
+		} else {
+			return false;
+		}
+	} else if ( ddspf_dwFourCC == DDS_MAKEFOURCC( 'B', 'C', '7', '0' ) ||
+	            ddspf_dwFourCC == DDS_MAKEFOURCC( 'B', 'C', '7', 'L' ) ) {
+		isBC7 = true;
+	}
+	if ( isBC7 && !glConfig.bptcTextureCompressionAvailable ) {
+		return false;
+	}
+	if ( glConfig.bptcTextureCompressionAvailable &&
+	     globalImages->image_usePrecompressedTextures.GetInteger() == 2 ) {
+		if ( !isBC7 && ( ddspf_dwFlags & DDSF_FOURCC ) != 0 ) {
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
 /*
 ====================
 EndLevelLoad
@@ -2125,19 +2256,203 @@ void idImageManager::EndLevelLoad() {
 	}
 
 	// load the ones we do need, if we are preloading
-	for ( int i = 0 ; i < images.Num() ; i++ ) {
-		idImage	*image = images[ i ];
-		if ( image->generatorFunction ) {
-			continue;
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() && r_qrayFastImagePreload.GetBool() ) {
+		int skippedPbr = 0;
+		std::vector<idImage *> sequentialImages;
+		std::vector<QrayFastImageJob> jobs;
+		const int precompMode = globalImages->image_usePrecompressedTextures.GetInteger();
+		const bool canUsePrecompressed = ( precompMode != 0 ) && glConfig.isInitialized &&
+		                                 glConfig.textureCompressionAvailable &&
+		                                 !fileSystem->PerformingCopyFiles();
+		for ( int i = 0; i < images.Num(); i++ ) {
+			idImage *image = images[i];
+			if ( image->generatorFunction ) {
+				continue;
+			}
+			if ( !( image->levelLoadReferenced && image->texnum == idImage::TEXTURE_NOT_LOADED && !image->partialImage ) ) {
+				continue;
+			}
+			if ( image->depth == TD_BUMP || image->depth == TD_SPECULAR ) {
+				++skippedPbr;
+				continue;
+			}
+			if ( image->cubeFiles != CF_2D || image->isPartialImage || image->imgName.Length() < 5 ||
+			     image->imgName.c_str()[0] == '_' || image->imgName.c_str()[0] == '*' ||
+			     image->imgName.Find( '(' ) >= 0 ) {
+				sequentialImages.push_back( image );
+				continue;
+			}
+
+			bool handled = false;
+			if ( canUsePrecompressed &&
+			     !( image->depth == TD_BUMP && globalImages->image_useNormalCompression.GetInteger() != 2 ) &&
+			     !( com_machineSpec.GetInteger() >= 1 && image->imgName.Icmpn( "lights/", 7 ) == 0 ) ) {
+				char filename[MAX_IMAGE_NAME];
+				image->ImageProgramStringToCompressedFileName( image->imgName, filename );
+				ID_TIME_T precompTimestamp = FILE_NOT_FOUND_TIMESTAMP;
+				std::vector<uint8_t> ddsBytes;
+				if ( QrayReadFileToVector( filename, ddsBytes, &precompTimestamp ) ) {
+					if ( !image->generatorFunction && image->timestamp != FILE_NOT_FOUND_TIMESTAMP &&
+					     precompTimestamp < image->timestamp ) {
+						// stale precompressed file -> fall through to direct file path
+					} else if ( !QrayValidateFastPreloadDds( ddsBytes ) ) {
+						sequentialImages.push_back( image );
+						handled = true;
+					} else {
+						QrayFastImageJob job;
+						job.image = image;
+						job.precompressed = true;
+						job.timestamp = precompTimestamp;
+						job.rawBytes = std::move( ddsBytes );
+						jobs.push_back( std::move( job ) );
+						handled = true;
+					}
+				}
+			}
+			if ( handled ) {
+				continue;
+			}
+
+			idStr name = image->imgName;
+			name.DefaultFileExtension( ".tga" );
+			name.ToLower();
+			idStr ext;
+			name.ExtractFileExtension( ext );
+			std::string fileTga = name.c_str();
+			std::string fileJpg;
+			bool canDirect = true;
+			if ( ext == "tga" ) {
+				idStr jpgName = name;
+				jpgName.StripFileExtension();
+				jpgName.DefaultFileExtension( ".jpg" );
+				fileJpg = jpgName.c_str();
+			} else if ( ext != "jpg" && ext != "bmp" ) {
+				canDirect = false;
+			}
+			if ( !canDirect ) {
+				sequentialImages.push_back( image );
+				continue;
+			}
+			QrayFastImageJob job;
+			job.image = image;
+			job.precompressed = false;
+			ID_TIME_T fileTime = FILE_NOT_FOUND_TIMESTAMP;
+			bool readOk = QrayReadFileToVector( fileTga.c_str(), job.rawBytes, &fileTime );
+			if ( !readOk && !fileJpg.empty() ) {
+				readOk = QrayReadFileToVector( fileJpg.c_str(), job.rawBytes, &fileTime );
+			}
+			if ( readOk ) {
+				job.timestamp = fileTime;
+				jobs.push_back( std::move( job ) );
+			} else {
+				sequentialImages.push_back( image );
+			}
 		}
 
-		if ( image->levelLoadReferenced && image->texnum == idImage::TEXTURE_NOT_LOADED && !image->partialImage ) {
-//			common->Printf( "Loading %s\n", image->imgName.c_str() );
+		if ( !jobs.empty() ) {
+			std::vector<uint8_t> jobOk( jobs.size(), 0u );
+			std::vector<uint32_t> outW( jobs.size(), 0u );
+			std::vector<uint32_t> outH( jobs.size(), 0u );
+			std::vector<std::vector<uint8_t>> outRgba( jobs.size() );
+			QrayParallelForImages( jobs.size(), [&]( size_t idx ) {
+				const QrayFastImageJob &job = jobs[idx];
+				int w = 0;
+				int h = 0;
+				bool ok = false;
+				if ( job.precompressed ) {
+					ok = DecodeD3DdsToRgba8( job.rawBytes.data(), job.rawBytes.size(), w, h,
+					                         outRgba[idx], nullptr ) && w > 0 && h > 0;
+				} else {
+					ok = DecodeD3ImageBytesToRgba8( job.rawBytes.data(), job.rawBytes.size(), w, h,
+					                                outRgba[idx], nullptr ) && w > 0 && h > 0;
+				}
+				if ( ok ) {
+					outW[idx] = static_cast<uint32_t>( w );
+					outH[idx] = static_cast<uint32_t>( h );
+					jobOk[idx] = 1u;
+				}
+			} );
+
+			for ( size_t i = 0; i < jobs.size(); i++ ) {
+				QrayFastImageJob &job = jobs[i];
+				idImage *image = job.image;
+				if ( !jobOk[i] ) {
+					sequentialImages.push_back( image );
+					continue;
+				}
+				const int w = static_cast<int>( outW[i] );
+				const int h = static_cast<int>( outH[i] );
+				if ( job.precompressed ) {
+					image->PurgeImage();
+					image->precompressedFile = true;
+					image->type = TT_2D;
+					image->timestamp = job.timestamp;
+					image->internalFormat = GL_RGBA8;
+					QrayBackend_CreateOrUpdateImage( image, outRgba[i].data(), w, h, false );
+				} else {
+					int scaledW = MakePowerOfTwo( w );
+					int scaledH = MakePowerOfTwo( h );
+					if ( scaledW != w || scaledH != h ) {
+						sequentialImages.push_back( image );
+						continue;
+					}
+					image->GetDownsize( scaledW, scaledH );
+					if ( scaledW != w || scaledH != h ) {
+						sequentialImages.push_back( image );
+						continue;
+					}
+					if ( image->repeat == TR_CLAMP_TO_ZERO ) {
+						const byte border[4] = { 0, 0, 0, 255 };
+						R_SetBorderTexels( outRgba[i].data(), w, h, border );
+					} else if ( image->repeat == TR_CLAMP_TO_ZERO_ALPHA ) {
+						const byte border[4] = { 255, 255, 255, 0 };
+						R_SetBorderTexels( outRgba[i].data(), w, h, border );
+					}
+					image->PurgeImage();
+					image->precompressedFile = false;
+					image->type = TT_2D;
+					image->timestamp = job.timestamp;
+					image->internalFormat = GL_RGBA8;
+					image->uploadWidth = w;
+					image->uploadHeight = h;
+					image->imageHash = 0;
+					QrayBackend_CreateOrUpdateImage( image, outRgba[i].data(), w, h, false );
+				}
+				loadCount++;
+				if ( ( loadCount & 15 ) == 0 ) {
+					session->PacifierUpdate();
+				}
+			}
+		}
+
+		for ( idImage *image : sequentialImages ) {
 			loadCount++;
 			image->ActuallyLoadImage( true, false );
-
 			if ( ( loadCount & 15 ) == 0 ) {
 				session->PacifierUpdate();
+			}
+		}
+		if ( skippedPbr > 0 ) {
+			common->Printf( "QuakeRay: deferred %d TD_BUMP/TD_SPECULAR idImages\n", skippedPbr );
+		}
+	} else
+#endif
+	{
+		for ( int i = 0 ; i < images.Num() ; i++ ) {
+			idImage	*image = images[ i ];
+			if ( image->generatorFunction ) {
+				continue;
+			}
+
+			if ( image->levelLoadReferenced && image->texnum == idImage::TEXTURE_NOT_LOADED && !image->partialImage ) {
+//				common->Printf( "Loading %s\n", image->imgName.c_str() );
+				loadCount++;
+				image->ActuallyLoadImage( true, false );
+
+				if ( ( loadCount & 15 ) == 0 ) {
+					session->PacifierUpdate();
+				}
 			}
 		}
 	}

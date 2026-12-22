@@ -27,6 +27,8 @@ void QrayProfiler_FrameEnd(void);
 bool QrayProfiler_IsFrameCaptured(void);
 double QrayProfiler_BeginDrawFrame(void);
 void QrayProfiler_EndDrawFrame(double token);
+double QrayProfiler_BeginWait(void);
+void QrayProfiler_EndWait(double token);
 void QrayProfiler_RecordFrameStats(void);
 void QrayProfiler_SampleHostStage(QrayHostProfileStage stage, double ms);
 

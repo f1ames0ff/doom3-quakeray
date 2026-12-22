@@ -44,6 +44,7 @@ int QrayScene_QueryPointLiquidKind(const float posQu[3], float *outSurfaceZ = nu
 void QrayScene_OnWorldLoaded(const idRenderWorldLocal *world, const char *procFilename);
 void QrayScene_OnWorldFreed(const idRenderWorldLocal *world);
 void QrayScene_OnEndLevelLoad(const idRenderWorldLocal *world);
+void QrayScene_OnPostSpawnPrewarm(const idRenderWorldLocal *world);
 void QrayScene_EnsureGpuUploaded(void);
 void QrayScene_DestroyGpuResources(void);
 void QrayScene_SyncSettings(void);

@@ -1659,6 +1659,17 @@ const D3MaterialDef *D3MaterialLibrary::Find(const std::string &name) const
     return nullptr;
 }
 
+std::vector<std::string> D3MaterialLibrary::MaterialNames() const
+{
+    std::vector<std::string> names;
+    names.reserve(m_materials.size());
+    for (const auto &kv : m_materials)
+    {
+        names.push_back(kv.first);
+    }
+    return names;
+}
+
 D3MaterialDef D3MaterialLibrary::ResolveOrImplicit(const std::string &name) const
 {
     if (const D3MaterialDef *found = Find(name))
