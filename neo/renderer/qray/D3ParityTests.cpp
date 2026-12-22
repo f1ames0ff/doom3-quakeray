@@ -10,6 +10,7 @@
 #include "D3QrayParamRegistry.h"
 #include "D3RasterBatcher.h"
 #include "D3SpatialHelpers.h"
+#include "D3WorkerPool.h"
 #include "QrayGpuContextCore.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
@@ -7777,6 +7778,11 @@ void RunSpatialContractTests()
                    ShouldCullD3EffectTriangle(a, b, cm, camFront, -1.0f, false, true) &&
                    !ShouldCullD3EffectTriangle(a, b, cm, camBack, -1.0f, false, true),
                "ShouldCullD3EffectTriangle keeps front/back culling consistent across det > 0 and det < 0");
+        Expect(!ShouldApplyD3EffectFaceCull(true, true, false, false, false, false, false) &&
+                   !ShouldApplyD3EffectFaceCull(true, true, false, false, false, true, false) &&
+                   ShouldApplyD3EffectFaceCull(true, false, false, false, false, true, false) &&
+                   !ShouldApplyD3EffectFaceCull(false, false, false, false, false, true, false),
+               "ShouldApplyD3EffectFaceCull skips 3D GUI surfaces so negative-det guiModelMatrix never culls front-facing screens");
     }
 
     // 9. qray_smoke_wind registry round-trip
@@ -9626,6 +9632,106 @@ void RunCullingHelperTests()
            "ComputeD3CappedLightReachMeters never inflates dim DTAL panel reach");
 }
 
+void RunCpuMtWorkerAndAudioSchedulerTests()
+{
+    std::cout << "\n=== CPU Multithreaded Worker Pool & Audio Probe Scheduler Tests ===\n";
+
+    // 1. D3ParallelWorkerPool: inline fallback, parallel execution, deterministic worker indices.
+    {
+        D3ParallelWorkerPool pool;
+        Expect(!pool.IsRunning(), "D3ParallelWorkerPool starts stopped");
+        std::vector<int> inlineOut(8, 0);
+        pool.ParallelFor(inlineOut.size(), [&](size_t w, size_t i) {
+            inlineOut[i] = static_cast<int>(w + i + 1);
+        });
+        Expect(inlineOut[0] == 1 && inlineOut[7] == 8,
+               "Unstarted D3ParallelWorkerPool executes ParallelFor inline on worker 0");
+
+        pool.Start(4);
+        Expect(pool.IsRunning() && pool.WorkerCount() == 4u,
+               "D3ParallelWorkerPool starts with 4 workers");
+
+        constexpr size_t kItems = 64u;
+        std::vector<int> parOut(kItems, 0);
+        std::atomic<uint32_t> workerMask{ 0u };
+        std::atomic<bool> workerIndicesValid{ true };
+        pool.ParallelFor(
+            kItems,
+            [&](size_t w, size_t i) {
+                if (w >= 4u)
+                {
+                    workerIndicesValid.store(false, std::memory_order_relaxed);
+                }
+                workerMask.fetch_or(1u << w, std::memory_order_relaxed);
+                parOut[i] = static_cast<int>(i * 3u + 1u);
+            },
+            2u);
+        Expect(workerIndicesValid.load(std::memory_order_acquire),
+               "All worker indices stay within [0, WorkerCount)");
+        bool allExact = true;
+        for (size_t i = 0; i < kItems; ++i)
+        {
+            if (parOut[i] != static_cast<int>(i * 3u + 1u))
+            {
+                allExact = false;
+                break;
+            }
+        }
+        Expect(allExact && workerMask.load() != 0u,
+               "D3ParallelWorkerPool completes all 64 items across workers");
+        pool.Stop();
+        Expect(!pool.IsRunning(), "D3ParallelWorkerPool stops cleanly");
+    }
+
+    // 2. MergeD3BudgetedChunks: deterministic task-order merge + budget clamp + fade scaling.
+    {
+        struct TestLight
+        {
+            uint64_t id = 0;
+            float intensity = 1.0f;
+        };
+        std::vector<std::vector<TestLight>> chunks = {
+            { { 10ull, 2.0f }, { 11ull, 4.0f } },
+            { { 20ull, 10.0f } },
+            { { 30ull, 6.0f }, { 31ull, 8.0f } },
+        };
+        std::vector<float> fades = { 0.5f, 0.0f, 1.0f };
+        int32_t budget = 3;
+        std::vector<TestLight> merged;
+        const uint32_t emitted = MergeD3BudgetedChunks(
+            chunks, fades, budget, merged, [](TestLight &item, float fade) {
+                item.intensity *= fade;
+            });
+        Expect(emitted == 3u && budget == 0 && merged.size() == 3u,
+               "MergeD3BudgetedChunks respects budget and skips zero-fade chunks");
+        Expect(merged[0].id == 10ull && std::fabs(merged[0].intensity - 1.0f) < 1e-5f &&
+                   merged[1].id == 11ull && std::fabs(merged[1].intensity - 2.0f) < 1e-5f &&
+                   merged[2].id == 30ull && std::fabs(merged[2].intensity - 6.0f) < 1e-5f,
+               "MergeD3BudgetedChunks preserves deterministic order and applies fade");
+    }
+
+    // 3. D3LatestJobWorker: coalescing & generation-guarded map-unload invalidation.
+    {
+        D3LatestJobWorker worker;
+        std::atomic<int> completed{ 0 };
+        std::atomic<uint64_t> lastGen{ 0u };
+        worker.Start([&](uint64_t gen) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            lastGen.store(gen, std::memory_order_release);
+            completed.fetch_add(1, std::memory_order_acq_rel);
+        });
+        Expect(worker.IsRunning(), "D3LatestJobWorker starts cleanly");
+        worker.Request();
+        worker.Request();
+        worker.Request();
+        const uint64_t nextGen = worker.InvalidateAndWait();
+        Expect(nextGen > lastGen.load(std::memory_order_acquire),
+               "InvalidateAndWait bumps generation after draining in-flight probe");
+        worker.Stop();
+        Expect(!worker.IsRunning(), "D3LatestJobWorker stops cleanly");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -9661,6 +9767,7 @@ int main(int argc, char **argv)
     RunRasterBatcherTests();
     RunFlatBvhRayTests();
     RunCullingHelperTests();
+    RunCpuMtWorkerAndAudioSchedulerTests();
 
     if (gFailures == 0)
     {

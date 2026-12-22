@@ -404,6 +404,21 @@ inline float ComputeD3ModelMatrixMaxAxisScale(const float modelMatrix[16])
     return (maxScale > 1e-4f) ? maxScale : 1.0f;
 }
 
+inline bool ShouldApplyD3EffectFaceCull(bool isSingleSided,
+                                         bool isGuiSurface,
+                                         bool isDecal,
+                                         bool isEffectSprite,
+                                         bool isSpectrumDecal,
+                                         bool hasEntityDef,
+                                         bool hasDeform)
+{
+    // 3D GUI surfaces are already frustum/backface culled by R_PreciseCullSurface
+    // before R_RenderGuiSurf emits quads, and guiModelMatrix normally has det < 0
+    // because GUI T runs top-to-bottom while quads wind outward.
+    return isSingleSided && !isGuiSurface && !isDecal && !isEffectSprite &&
+           !isSpectrumDecal && hasEntityDef && !hasDeform;
+}
+
 inline bool ShouldCullD3EffectTriangle(const float p0[3], const float p1[3], const float p2[3],
                                        const float vieworg[3], float modelMatrixDet,
                                        bool isFrontSided, bool isBackSided)

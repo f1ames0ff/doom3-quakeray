@@ -1180,11 +1180,9 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
     const int nVerts = tri->numVerts;
     const int nIndices = tri->numIndexes;
     const cullType_t cullType = mat->GetCullType();
-    const bool applyFaceCull =
-        (cullType != CT_TWO_SIDED) &&
-        (isGuiSurface ||
-         (!isDecal && !isEffectSprite && !isSpectrumDecal && ds->space->entityDef != nullptr &&
-          mat->Deform() == DFRM_NONE));
+    const bool applyFaceCull = ShouldApplyD3EffectFaceCull(
+        cullType != CT_TWO_SIDED, isGuiSurface, isDecal, isEffectSprite,
+        isSpectrumDecal, ds->space->entityDef != nullptr, mat->Deform() != DFRM_NONE);
 
     // Precompute Doom 3 world coordinates once (in Doom units) and apply one uniform
     // per-surface anti-Z-fight offset along normalize(vieworg - centroid).
@@ -1836,20 +1834,13 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
             }
         };
 
-        // World FX pass candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens
+        // World FX pass candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens.
+        // Never radial-cull these: idGuiModel leaves tri->bounds zeroed and screens should stay visible.
         if (ds->space->entityDef == nullptr || HasCinematicStage(mat))
         {
             if (stats)
             {
                 ++stats->totalFx;
-            }
-            if (fxCullDist > 0.0f)
-            {
-                ensureBounds();
-                if (dsRadius < 96.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist * 1.5f))
-                {
-                    continue;
-                }
             }
             g_frameState.passGuisAndCinematics.push_back(i);
             if (stats)
