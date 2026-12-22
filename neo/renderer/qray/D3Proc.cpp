@@ -1663,13 +1663,28 @@ void AppendLightFromEntity(const MapEntity &ent, const EditorScene &scene,
     outLights.push_back(light);
 }
 
+bool IsDoom3MapLightEntity(const MapEntity &ent)
+{
+    const std::string cls = ToLowerAscii(ent.Get("classname"));
+    if (cls == "light")
+    {
+        return true;
+    }
+    if (cls.rfind("light_", 0) != 0)
+    {
+        return false;
+    }
+    return ent.Has("light_radius") || ent.Has("light") || ent.Has("light_target") ||
+           ent.Has("light_center") || ent.Has("light_origin");
+}
+
 void AppendLightsFromEntities(const std::vector<MapEntity> &entities, const EditorScene &scene,
                               const std::shared_ptr<const D3MaterialLibrary> &matLib,
                               std::vector<EditorLight> &outLights)
 {
     for (const MapEntity &ent : entities)
     {
-        if (ToLowerAscii(ent.Get("classname")) == "light")
+        if (IsDoom3MapLightEntity(ent))
         {
             AppendLightFromEntity(ent, scene, matLib, outLights);
         }
@@ -2542,7 +2557,7 @@ bool ExtractD3ProcStaticMapLightOriginsMemory(const std::vector<uint8_t> &bytes,
     const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
     for (const MapEntity &ent : entities)
     {
-        if (ToLowerAscii(ent.Get("classname")) != "light" || ent.Get("parallel") == "1")
+        if (!IsDoom3MapLightEntity(ent) || ent.Get("parallel") == "1")
         {
             continue;
         }
