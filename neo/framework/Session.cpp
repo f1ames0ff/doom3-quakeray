@@ -36,6 +36,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/ModelManager.h"
 
 #include "framework/Session_local.h"
+#include "sound/snd_local.h"
 #include "renderer/qray/QrayBackend.h"
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayScene.h"
@@ -3062,6 +3063,9 @@ void idSessionLocal::Init() {
 	sw = soundSystem->AllocSoundWorld( rw );
 
 	menuSoundWorld = soundSystem->AllocSoundWorld( rw );
+	if ( menuSoundWorld ) {
+		static_cast<idSoundWorldLocal *>( menuSoundWorld )->isMenuWorld = true;
+	}
 
 	// we have a single instance of the main menu
 	guiMainMenu = uiManager->FindGui( "guis/mainmenu.gui", true, false, true );

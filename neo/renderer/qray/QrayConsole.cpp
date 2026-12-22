@@ -183,6 +183,22 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
     {
         host.audioAcousticsOverride = c->GetBool();
     }
+    if (const idCVar *c = FindCvar("s_qrayReverbGain"))
+    {
+        host.audioReverbGain = c->GetFloat();
+    }
+    if (const idCVar *c = FindCvar("s_qrayOcclusion"))
+    {
+        host.audioOcclusion = c->GetFloat();
+    }
+    if (const idCVar *c = FindCvar("s_qrayUnderwater"))
+    {
+        host.audioUnderwater = c->GetBool();
+    }
+    if (const idCVar *c = FindCvar("s_qrayLoudnessNorm"))
+    {
+        host.audioLoudnessNorm = c->GetBool();
+    }
     QrayBackend_GetSmokeWindDirection(host.smokeWindDir.data());
     host.debugDrawFlags = g_debugDrawFlags;
     host.secondBounceOverride = g_secondBounceOverride;
@@ -313,6 +329,10 @@ void PushStateToLegacyCvars(const QrayRuntimeBridgeState &state, bool syncUpscal
     SetLegacyCvarQuietString("s_qrayHrtfProfile", state.host.audioHrtf.c_str());
     SetLegacyCvarQuietInt("s_qrayAcousticsMode", state.host.audioAcoustics);
     SetLegacyCvarQuietBool("s_qrayAcousticsOverride", state.host.audioAcousticsOverride);
+    SetLegacyCvarQuietFloat("s_qrayReverbGain", state.host.audioReverbGain);
+    SetLegacyCvarQuietFloat("s_qrayOcclusion", state.host.audioOcclusion);
+    SetLegacyCvarQuietBool("s_qrayUnderwater", state.host.audioUnderwater);
+    SetLegacyCvarQuietBool("s_qrayLoudnessNorm", state.host.audioLoudnessNorm);
     QrayBackend_SetSmokeWindDirection(state.host.smokeWindDir.data());
 
     SetLegacyCvarQuietBool("r_qrayNoTextures", state.settings.noTextures > 0.0f);
@@ -418,6 +438,22 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
     {
         state.host.audioAcousticsOverride = c->GetBool();
     }
+    else if (std::strcmp(legacyName, "s_qrayReverbGain") == 0)
+    {
+        state.host.audioReverbGain = std::clamp(c->GetFloat(), 0.0f, 1.0f);
+    }
+    else if (std::strcmp(legacyName, "s_qrayOcclusion") == 0)
+    {
+        state.host.audioOcclusion = std::clamp(c->GetFloat(), 0.0f, 1.0f);
+    }
+    else if (std::strcmp(legacyName, "s_qrayUnderwater") == 0)
+    {
+        state.host.audioUnderwater = c->GetBool();
+    }
+    else if (std::strcmp(legacyName, "s_qrayLoudnessNorm") == 0)
+    {
+        state.host.audioLoudnessNorm = c->GetBool();
+    }
 
     c->ClearModified();
     return true;
@@ -428,6 +464,7 @@ const char *const kLegacyCvarNames[] = {
     "r_qrayTruelight", "r_qrayUpscaler", "r_qrayMinLuminance", "r_qrayLightScale",
     "r_qrayUseMapLights", "r_qrayLegacyFlares", "r_qrayPhysics", "s_qrayAudio",
     "s_qrayHrtfProfile", "s_qrayAcousticsMode", "s_qrayAcousticsOverride",
+    "s_qrayReverbGain", "s_qrayOcclusion", "s_qrayUnderwater", "s_qrayLoudnessNorm",
 };
 
 void PrintSingleParamRow(const QrayParamDesc &desc, const idCVar *cvar,

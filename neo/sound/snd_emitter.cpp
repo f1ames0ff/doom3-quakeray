@@ -31,6 +31,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderWorld.h"
 
 #include "sound/snd_local.h"
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+#include "renderer/qray/QrayAudio.h"
+#endif
 
 /*
 ===================
@@ -374,6 +377,19 @@ void idSoundEmitterLocal::Clear( void ) {
 	distance = 0.0f;
 
 	lastValidPortalArea = -1;
+	portalBlockers = 0;
+	qrayOcclusion = 0.0f;
+	qrayOcclusionTarget = 0.0f;
+	qrayAcrossWater = 0;
+	qrayOcclusionListener.Zero();
+	qrayOcclusionSource.Zero();
+	qrayOcclusionFrame = -1;
+	qrayOcclusionBlockers = -1;
+	qrayOcclusionSnap = true;
+	qraySourceInLiquid = -1;
+	qrayLiquidSourcePos.Zero();
+	origin.Zero();
+	listenerId = 0;
 
 	playing = false;
 	hasShakes = false;
@@ -525,8 +541,18 @@ void idSoundEmitterLocal::Spatialize( idVec3 listenerPos, int listenerArea, idRe
 		if ( !chan->triggerState ) {
 			continue;
 		}
-		if ( chan->parms.maxDistance > maxDistance ) {
-			maxDistance = chan->parms.maxDistance;
+		float chanMax = chan->parms.maxDistance;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+		if ( QrayAudio_IsEnabled() && chan->soundShader &&
+			 !( chan->parms.soundShaderFlags & SSF_GLOBAL ) &&
+			 !( soundWorld && soundWorld->listenerPrivateId > 0 &&
+			    listenerId == soundWorld->listenerPrivateId ) ) {
+			chanMax = QrayAudio_ComputeExtendedMaxDistance( chan->parms.minDistance, chanMax,
+															chan->soundShader->GetQrayClass() );
+		}
+#endif
+		if ( chanMax > maxDistance ) {
+			maxDistance = chanMax;
 		}
 	}
 
@@ -537,9 +563,16 @@ void idSoundEmitterLocal::Spatialize( idVec3 listenerPos, int listenerArea, idRe
 	idVec3 len = listenerPos - realOrigin;
 	realDistance = len.LengthFast();
 
+	portalBlockers = 0;
+
 	if ( realDistance >= maxDistance ) {
 		// no way to possibly hear it
 		distance = realDistance;
+		qrayOcclusion = 0.0f;
+		qrayOcclusionTarget = 0.0f;
+		qrayAcrossWater = 0;
+		qrayOcclusionFrame = -1;
+		qrayOcclusionBlockers = -1;
 		return;
 	}
 
@@ -548,33 +581,101 @@ void idSoundEmitterLocal::Spatialize( idVec3 listenerPos, int listenerArea, idRe
 	//
 	distance = maxDistance * METERS_TO_DOOM;
 	if ( listenerArea == -1 ) {		// listener is outside the world
+		qrayOcclusion = 0.0f;
+		qrayOcclusionTarget = 0.0f;
+		qrayAcrossWater = 0;
+		qrayOcclusionFrame = -1;
+		qrayOcclusionBlockers = -1;
 		return;
 	}
 	if ( rw ) {
 		// we have a valid renderWorld
 		int soundInArea = rw->PointInArea( origin );
+		bool resolved = false;
 		if ( soundInArea == -1 ) {
 			if ( lastValidPortalArea == -1 ) {		// sound is outside the world
 				distance = realDistance;
 				spatializedOrigin = origin;			// sound is in our area
-				return;
+				resolved = true;
+			} else {
+				soundInArea = lastValidPortalArea;
 			}
-			soundInArea = lastValidPortalArea;
 		}
-		lastValidPortalArea = soundInArea;
-		if ( soundInArea == listenerArea ) {
-			distance = realDistance;
-			spatializedOrigin = origin;			// sound is in our area
-			return;
+		if ( !resolved ) {
+			lastValidPortalArea = soundInArea;
+			if ( soundInArea == listenerArea ) {
+				distance = realDistance;
+				spatializedOrigin = origin;			// sound is in our area
+			} else {
+				soundWorld->ResolveOrigin( 0, NULL, soundInArea, 0.0f, origin, this, 0 );
+				distance /= METERS_TO_DOOM;
+			}
 		}
-
-		soundWorld->ResolveOrigin( 0, NULL, soundInArea, 0.0f, origin, this );
-		distance /= METERS_TO_DOOM;
 	} else {
 		// no portals available
 		distance = realDistance;
 		spatializedOrigin = origin;			// sound is in our area
 	}
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	if ( soundWorld && !soundWorld->isMenuWorld && this != soundWorld->localSound &&
+		 soundWorld->listenerPrivateId > 0 && listenerId != soundWorld->listenerPrivateId ) {
+		if ( qraySourceInLiquid < 0 || ( origin - qrayLiquidSourcePos ).LengthSqr() > 1.0f ) {
+			qraySourceInLiquid = QrayAudio_PointInLiquid( origin.ToFloatPtr() ) ? 1 : 0;
+			qrayLiquidSourcePos = origin;
+		}
+		const bool listenerUnder = QrayAudio_IsListenerUnderwaterFrame();
+		qrayAcrossWater = ( ( qraySourceInLiquid != 0 ) != listenerUnder ) ? 1 : 0;
+
+		const bool occlEnabled =
+			QrayAudio_ShouldComputeOcclusion( soundSystemLocal.efxloaded, soundWorld->enviroSuitActive );
+		if ( !occlEnabled ) {
+			qrayOcclusion = 0.0f;
+			qrayOcclusionTarget = 0.0f;
+			qrayOcclusionFrame = -1;
+			qrayOcclusionBlockers = -1;
+			qrayOcclusionSnap = false;
+		} else {
+			const int frame = soundWorld->qrayFrameCounter;
+			const idVec3 listenerQu = soundWorld->listenerQU;
+			const float moveSq = 4.0f * 4.0f;	// 4 Doom units (~0.125 m)
+			const bool forceEval = qrayOcclusionSnap;
+			const bool isRetrace =
+				forceEval || qrayOcclusionFrame < 0 || frame < qrayOcclusionFrame ||
+				portalBlockers != qrayOcclusionBlockers ||
+				( listenerQu - qrayOcclusionListener ).LengthSqr() > moveSq ||
+				( origin - qrayOcclusionSource ).LengthSqr() > moveSq ||
+				( frame - qrayOcclusionFrame ) >= 4;
+			if ( isRetrace ) {
+				const float occ = QrayAudio_ComputeOcclusion(
+					listenerQu.ToFloatPtr(), origin.ToFloatPtr(), portalBlockers, forceEval );
+				if ( occ >= 0.0f ) {
+					qrayOcclusionTarget = occ;
+					qrayOcclusionListener = listenerQu;
+					qrayOcclusionSource = origin;
+					qrayOcclusionFrame = frame;
+					qrayOcclusionBlockers = portalBlockers;
+				}
+			}
+			const float dtSec = ( soundWorld->qrayFrameDtSec > 0.0f ) ? soundWorld->qrayFrameDtSec : 0.0f;
+			if ( qrayOcclusionSnap ) {
+				qrayOcclusion = qrayOcclusionTarget;
+				qrayOcclusionSnap = false;
+			} else if ( dtSec > 0.0f ) {
+				const float alpha = 1.0f - expf( -dtSec / 0.08f );
+				qrayOcclusion += ( qrayOcclusionTarget - qrayOcclusion ) * alpha;
+				qrayOcclusion = idMath::ClampFloat( 0.0f, 1.0f, qrayOcclusion );
+			}
+		}
+	} else {
+		qrayOcclusion = 0.0f;
+		qrayOcclusionTarget = 0.0f;
+		qrayAcrossWater = 0;
+		qrayOcclusionFrame = -1;
+		qrayOcclusionBlockers = -1;
+		qrayOcclusionSnap = false;
+	}
+#endif
 }
 
 /*
@@ -840,6 +941,9 @@ int idSoundEmitterLocal::StartSound( const idSoundShader *shader, const s_channe
 
 	// we need to start updating the def and mixing it in
 	playing = true;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	qrayOcclusionSnap = true;
+#endif
 
 	// spatialize it immediately, so it will start the next mix block
 	// even if that happens before the next PlaceOrigin()

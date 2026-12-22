@@ -3,6 +3,7 @@
 #include "framework/Common.h"
 #include "framework/CVarSystem.h"
 #include "renderer/qray/QrayBackend.h"
+#include "renderer/qray/QrayAudio.h"
 #include "renderer/qray/QrayDynamics.h"
 #include "renderer/qray/QrayEffects.h"
 #include "renderer/qray/QrayLights.h"
@@ -11,11 +12,13 @@
 
 #include <EditorSceneRuntime.h>
 #include <imgui.h>
+#include <qray/audio_efx.h>
 #include <qray/profiler.h>
 #include <qray/profiler_overlay.h>
 #include <qray/qray.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -52,6 +55,11 @@ QrProfilerCounter g_counterFxDraws = QR_PROFILER_INVALID_INDEX;
 QrProfilerCounter g_counterLightGridSources = QR_PROFILER_INVALID_INDEX;
 QrProfilerCounter g_counterLightGridOccupied = QR_PROFILER_INVALID_INDEX;
 QrProfilerCounter g_counterLightGridTail = QR_PROFILER_INVALID_INDEX;
+QrProfilerCounter g_counterAudioRoomCm = QR_PROFILER_INVALID_INDEX;
+QrProfilerCounter g_counterAudioDecayMs = QR_PROFILER_INVALID_INDEX;
+QrProfilerCounter g_counterAudioSkyPct = QR_PROFILER_INVALID_INDEX;
+QrProfilerCounter g_counterAudioWetPct = QR_PROFILER_INVALID_INDEX;
+QrProfilerCounter g_counterAudioUnderwater = QR_PROFILER_INVALID_INDEX;
 
 QrProfilerScope RegisterHostScope(const char *name, const char *label, QrProfilerGroup group)
 {
@@ -107,6 +115,16 @@ void RegisterScopesAndCounters(void)
     g_counterLightGridTail =
         RegisterCounter("light_grid_tail", "LightGrid tail", QR_PROFILER_TAB_RAYS_WORLD,
                         QR_PROFILER_COUNTER_WARN_NONZERO_BIT);
+    g_counterAudioRoomCm =
+        RegisterCounter("audio_room_cm", "Audio room (cm)", QR_PROFILER_TAB_RAYS_WORLD, 0u);
+    g_counterAudioDecayMs =
+        RegisterCounter("audio_decay_ms", "Audio decay (ms)", QR_PROFILER_TAB_RAYS_WORLD, 0u);
+    g_counterAudioSkyPct =
+        RegisterCounter("audio_sky_pct", "Audio sky (%)", QR_PROFILER_TAB_RAYS_WORLD, 0u);
+    g_counterAudioWetPct =
+        RegisterCounter("audio_wet_pct", "Audio wet (%)", QR_PROFILER_TAB_RAYS_WORLD, 0u);
+    g_counterAudioUnderwater =
+        RegisterCounter("audio_underwater", "Audio underwater", QR_PROFILER_TAB_RAYS_WORLD, 0u);
 }
 
 void UpdateProfilerCounters(void)
@@ -137,6 +155,22 @@ void UpdateProfilerCounters(void)
             qrProfilerSetCounterValue(g_counterLightGridTail, lg.tailEntries);
         }
     }
+
+    QrAudioEfxStatus ast{};
+    QrayAudio_GetStatus(&ast);
+    qrProfilerSetCounterValue(
+        g_counterAudioRoomCm,
+        static_cast<uint64_t>(std::llround(std::max(0.0f, ast.room_size_m) * 100.0f)));
+    qrProfilerSetCounterValue(
+        g_counterAudioDecayMs,
+        static_cast<uint64_t>(std::llround(std::max(0.0f, ast.decay_time) * 1000.0f)));
+    qrProfilerSetCounterValue(
+        g_counterAudioSkyPct,
+        static_cast<uint64_t>(std::llround(std::clamp(ast.sky_fraction, 0.0f, 1.0f) * 100.0f)));
+    qrProfilerSetCounterValue(
+        g_counterAudioWetPct,
+        static_cast<uint64_t>(std::llround(std::clamp(ast.wet_gain, 0.0f, 1.0f) * 100.0f)));
+    qrProfilerSetCounterValue(g_counterAudioUnderwater, ast.underwater ? 1ull : 0ull);
 }
 
 void Cmd_QrayStatsDump_f(const idCmdArgs &args)

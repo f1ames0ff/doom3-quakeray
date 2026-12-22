@@ -1482,6 +1482,7 @@ endif()
 		add_executable(qray_d3_parity_tests
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ParityTests.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3QrayParamRegistry.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayAudioCore.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGpuContextCore.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/EditorDecorations.cpp"
@@ -1519,6 +1520,14 @@ endif()
 		)
 		if(D3_COMPILER_IS_GCC_OR_CLANG)
 			target_compile_options(qray_d3_parity_tests PRIVATE -fno-finite-math-only)
+		endif()
+		if(EXISTS "${QUAKERAY_SDK_DIR}/Assets/audio/quakeray-neutral.mhr")
+			add_custom_command(TARGET qray_d3_parity_tests POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E make_directory
+					"$<TARGET_FILE_DIR:qray_d3_parity_tests>/hrtf"
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different
+					"${QUAKERAY_SDK_DIR}/Assets/audio/quakeray-neutral.mhr"
+					"$<TARGET_FILE_DIR:qray_d3_parity_tests>/hrtf/quakeray-neutral.mhr")
 		endif()
 
 		add_executable(qray_d3_gpu_context_test
@@ -1593,6 +1602,7 @@ endif()
 			"${QUAKERAY_SDK_DIR}/editor/Scene.cpp"
 			"${QUAKERAY_SDK_DIR}/editor/Assets.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayAudio.cpp"
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayAudioCore.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayBackend.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGpuContextCore.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/QrayGpuContext.cpp"

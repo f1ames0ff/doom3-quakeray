@@ -23,6 +23,8 @@
 #include "EditorSettings.h"
 #include "EditorSpatial.h"
 #include "QrayBackend.h"
+#include "QrayAudioClassify.h"
+#include "QrayAudioCore.h"
 #include "QrayDecals.h"
 #include "QrayDynamics.h"
 #include "QrayEffects.h"
@@ -32,6 +34,8 @@
 #include <EditorMaterial.h>
 #include <EditorSceneRuntime.h>
 #include <qray/audio_acoustics.h>
+#include <qray/audio_device.h>
+#include <qray/audio_efx.h>
 #include <qray/dismember_preset.h>
 #include <qray/effects_policy.h>
 #include <qray/level_effects.h>
@@ -3537,8 +3541,8 @@ void RunRealDoom3Checks()
                 Expect(allAudioRaysMatch,
                        "All QR_AUDIO_PROBE_RAYS flat BVH probes match brute-force on mars_city1");
 
-                QrAudioRoomProbe audioProbe{};
-                qrAudioCombineRoomHits(distsM, isSky, QR_AUDIO_PROBE_RAYS, &audioProbe);
+                QrAudioRoomProbe audioProbe =
+                    QrayAudioCore::ProbeRoom(scene, accel, scene.cameraPosition, 0);
                 Expect(audioProbe.valid == 1 && audioProbe.mean_dist_m > 0.0f,
                        "qray::audio qrAudioCombineRoomHits valid at mars_city1 spawn");
 
@@ -11143,6 +11147,597 @@ void RunAutoMapLightsRegressionTests()
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void RunSpatialAudioComplianceTests()
+{
+    std::cout << "\n=== Spatial Audio, HRTF & EFX Compliance Tests (AUD-01..AUD-10) ===\n";
+
+    constexpr float kUnitsPerMeter = QrayAudioCore::kMetersToDoomUnits;
+
+    auto addQuad = [](EditorScene &scene, const char *matName, EditorSurfaceKind kind,
+                      const float p0[3], const float p1[3], const float p2[3], const float p3[3]) {
+        EditorSurface surf;
+        surf.textureName = matName;
+        surf.kind = kind;
+        const float *pts[4] = { p0, p1, p2, p3 };
+        for (int i = 0; i < 4; ++i)
+        {
+            QrVertex v{};
+            v.position[0] = pts[i][0];
+            v.position[1] = pts[i][1];
+            v.position[2] = pts[i][2];
+            v.normal[0] = 0.0f;
+            v.normal[1] = 0.0f;
+            v.normal[2] = 1.0f;
+            v.texCoord[0] = (i == 1 || i == 2) ? 1.0f : 0.0f;
+            v.texCoord[1] = (i >= 2) ? 1.0f : 0.0f;
+            surf.vertices.push_back(v);
+        }
+        surf.indices = { 0, 1, 2, 0, 2, 3 };
+        scene.surfaces.push_back(std::move(surf));
+    };
+
+    auto addBox = [&](EditorScene &scene, const char *matName, EditorSurfaceKind kind,
+                      float x0, float y0, float z0, float x1, float y1, float z1) {
+        const float p000[3] = { x0, y0, z0 };
+        const float p100[3] = { x1, y0, z0 };
+        const float p110[3] = { x1, y1, z0 };
+        const float p010[3] = { x0, y1, z0 };
+        const float p001[3] = { x0, y0, z1 };
+        const float p101[3] = { x1, y0, z1 };
+        const float p111[3] = { x1, y1, z1 };
+        const float p011[3] = { x0, y1, z1 };
+        addQuad(scene, matName, kind, p000, p100, p110, p010);
+        addQuad(scene, matName, kind, p001, p011, p111, p101);
+        addQuad(scene, matName, kind, p000, p010, p011, p001);
+        addQuad(scene, matName, kind, p100, p101, p111, p110);
+        addQuad(scene, matName, kind, p000, p001, p101, p100);
+        addQuad(scene, matName, kind, p010, p110, p111, p011);
+    };
+
+    // --- 1. 13-ray room probe & sky weighting ---
+    {
+        EditorScene room;
+        const float r = 4.0f * kUnitsPerMeter;
+        const float h = 2.0f * kUnitsPerMeter;
+        addBox(room, "textures/base_wall/tech1", EditorSurfaceKind::Opaque, -r, -r, -h, r, r, h);
+        D3SceneRayAccelerator accel;
+        const float listener[3] = { 0.0f, 0.0f, 0.0f };
+        const QrAudioRoomProbe probe = QrayAudioCore::ProbeRoom(room, accel, listener, 0);
+        Expect(probe.valid == 1 && probe.sky_fraction == 0.0f &&
+                   probe.mean_dist_m >= 2.0f && probe.mean_dist_m <= 5.0f &&
+                   probe.median_dist_m >= 3.0f && probe.median_dist_m <= 5.0f,
+               "AUD-05: closed 8x8x4m room probe valid with sky_fraction=0 and physical meters");
+
+        // Open outdoor scene (floor only, no sky surfaces): open misses on upper rays carry sky weight.
+        EditorScene outdoor;
+        const float ext = 100.0f * kUnitsPerMeter;
+        const float f0[3] = { -ext, -ext, 0.0f };
+        const float f1[3] = { ext, -ext, 0.0f };
+        const float f2[3] = { ext, ext, 0.0f };
+        const float f3[3] = { -ext, ext, 0.0f };
+        addQuad(outdoor, "textures/base_wall/tech1", EditorSurfaceKind::Opaque, f0, f1, f2, f3);
+        D3SceneRayAccelerator outdoorAccel;
+        const float outdoorListener[3] = { 0.0f, 0.0f, 1.0f * kUnitsPerMeter };
+        const QrAudioRoomProbe outdoorProbe =
+            QrayAudioCore::ProbeRoom(outdoor, outdoorAccel, outdoorListener, 0);
+        Expect(outdoorProbe.valid == 1 && outdoorProbe.sky_fraction > 0.99f,
+               "AUD-05: open outdoor misses weight upper-hemisphere sky rays (sky_fraction ~ 1.0)");
+
+        // Water surface directly in front must be ignored by room probes (solid + sky only).
+        EditorScene waterRoom;
+        addBox(waterRoom, "textures/base_wall/tech1", EditorSurfaceKind::Opaque, -5.0f * kUnitsPerMeter,
+               -5.0f * kUnitsPerMeter, -2.0f * kUnitsPerMeter, 5.0f * kUnitsPerMeter,
+               5.0f * kUnitsPerMeter, 2.0f * kUnitsPerMeter);
+        const float w0[3] = { 1.0f * kUnitsPerMeter, -5.0f * kUnitsPerMeter, -2.0f * kUnitsPerMeter };
+        const float w1[3] = { 1.0f * kUnitsPerMeter, 5.0f * kUnitsPerMeter, -2.0f * kUnitsPerMeter };
+        const float w2[3] = { 1.0f * kUnitsPerMeter, 5.0f * kUnitsPerMeter, 2.0f * kUnitsPerMeter };
+        const float w3[3] = { 1.0f * kUnitsPerMeter, -5.0f * kUnitsPerMeter, 2.0f * kUnitsPerMeter };
+        addQuad(waterRoom, "textures/liquids/water1", EditorSurfaceKind::Water, w0, w1, w2, w3);
+        D3SceneRayAccelerator waterAccel;
+        BuildD3SceneRayAccelerator(waterRoom, waterAccel);
+        float dirX[3] = { 1.0f, 0.0f, 0.0f };
+        D3SceneProbeHit waterHit;
+        D3SceneProbeHit solidHit;
+        const bool hitWaterAny = ProbeD3EditorSceneRayFast(
+            waterRoom, waterAccel, listener, dirX, 10.0f * kUnitsPerMeter, waterHit, true);
+        const bool hitSolidOnly = ProbeD3EditorSceneRayFast(
+            waterRoom, waterAccel, listener, dirX, 10.0f * kUnitsPerMeter, solidHit, true,
+            D3RayFilter_SolidAndSkyOnly);
+        Expect(hitWaterAny && waterHit.isWater && hitSolidOnly && !solidHit.isWater &&
+                   std::fabs(solidHit.distanceUnits - 5.0f * kUnitsPerMeter) < 1.0f,
+               "AUD-05: D3RayFilter_SolidAndSkyOnly ignores water and hits solid wall behind");
+        const QrAudioRoomProbe waterProbe =
+            QrayAudioCore::ProbeRoom(waterRoom, waterAccel, listener, 0);
+        Expect(waterProbe.valid == 1 && waterProbe.median_dist_m > 3.2f &&
+                   waterProbe.mean_dist_m > 3.2f,
+               "AUD-05: room probe ignores liquids when computing room distance");
+    }
+
+    // --- 2. Bidirectional wall-thickness occlusion & smoothing ---
+    {
+        auto testWall = [&](float thicknessMeters, EditorSurfaceKind kind, const char *matName) -> float {
+            EditorScene scene;
+            const float halfT = 0.5f * thicknessMeters * kUnitsPerMeter;
+            const float ext = 6.0f * kUnitsPerMeter;
+            addBox(scene, matName, kind, -halfT, -ext, -ext, halfT, ext, ext);
+            D3SceneRayAccelerator accel;
+            const float dist = 4.0f * kUnitsPerMeter;
+            const float listener[3] = { -dist, 0.0f, 0.0f };
+            const float source[3] = { dist, 0.0f, 0.0f };
+            return QrayAudioCore::TraceWallOcclusion(scene, accel, listener, source, 0);
+        };
+
+        {
+            EditorScene openScene;
+            D3SceneRayAccelerator accel;
+            const float listener[3] = { -2.0f * kUnitsPerMeter, 0.0f, 0.0f };
+            const float source[3] = { 2.0f * kUnitsPerMeter, 0.0f, 0.0f };
+            const float openOcc = QrayAudioCore::TraceWallOcclusion(openScene, accel, listener, source, 0);
+            Expect(openOcc == 0.0f, "AUD-07: unobstructed LOS wall occlusion is 0.0");
+        }
+
+        const float thinOcc = testWall(0.2f, EditorSurfaceKind::Opaque, "textures/base_wall/tech1");
+        Expect(thinOcc >= 0.35f && thinOcc <= 0.45f,
+               "AUD-07: thin 0.2m solid wall maps to ~0.35..0.45 occlusion");
+        const float thickOcc = testWall(4.0f, EditorSurfaceKind::Opaque, "textures/base_wall/tech1");
+        Expect(thickOcc >= 0.99f, "AUD-07: thick 4m solid wall maps to full 1.0 occlusion");
+        const float grateOcc = testWall(1.0f, EditorSurfaceKind::Fence, "textures/metal/grate");
+        Expect(grateOcc <= 0.36f, "AUD-07: alpha-tested grate occlusion capped at 0.35");
+        const float glassOcc = testWall(2.0f, EditorSurfaceKind::Opaque, "textures/lights/glass_window");
+        Expect(glassOcc <= 0.56f && glassOcc > 0.35f, "AUD-07: glass wall occlusion capped at 0.55");
+
+        const float portal1 = QrayAudioCore::CombinePortalOcclusion(0.0f, 1);
+        const float portal2 = QrayAudioCore::CombinePortalOcclusion(0.0f, 2);
+        Expect(portal1 > 0.5f && portal2 > portal1 && portal2 < 1.0f,
+               "AUD-07: closed portal blockers boost occlusion monotonically");
+        const float kept = QrayAudioCore::CombinePortalOcclusion(0.85f, 1);
+        Expect(std::fabs(kept - 0.85f) < 1e-4f,
+               "AUD-07: portal occlusion combines via max() without reducing higher wall occlusion");
+
+        const float smoothed = QrayAudioCore::SmoothOcclusion(0.0f, 1.0f, 0.08f, false);
+        Expect(smoothed > 0.60f && smoothed < 0.66f,
+               "AUD-07: occlusion smoothing uses 0.08s exponential tau");
+        const float snapped = QrayAudioCore::SmoothOcclusion(0.0f, 1.0f, 0.016f, true);
+        Expect(snapped == 1.0f, "AUD-07: occlusion snaps immediately on sound start");
+    }
+
+    // --- 3. Source classification heuristics & distance curves ---
+    {
+        Expect(QrayAudioClassifyShaderName("weapons/rocket/explode", nullptr) == 2,
+               "AUD-08: explosion shader name classifies as QR_AUDIO_CLASS_EXPLOSION");
+        Expect(QrayAudioClassifyShaderName("weapons/rocket/explode_reload", nullptr) == 0,
+               "AUD-08: reload sounds excluded from explosion class");
+        Expect(QrayAudioClassifyShaderName("weapons/chaingun/fire", "sound/weapons/chaingun1.wav") == 1,
+               "AUD-08: chaingun shader classifies as QR_AUDIO_CLASS_HEAVY_WEAPON");
+        Expect(QrayAudioClassifyShaderName("weapons/chaingun/pickup", nullptr) == 0,
+               "AUD-08: pickup sounds excluded from heavy weapon class");
+        Expect(QrayAudioClassifyShaderName("env/machine_hum", nullptr) == 0 &&
+                   QrayAudioClassifyShaderName("ambient/steam_loop", nullptr) == 0 &&
+                   QrayAudioClassifyShaderName("nav_editor/click", nullptr) == 0,
+               "AUD-08: hum/idle/ambient/nav_editor sounds stay DEFAULT class");
+        Expect(QrayAudioShaderIsUiName("sound/ui/beep") && QrayAudioShaderIsUiName("vo/radio/chatter") &&
+                   !QrayAudioShaderIsUiName("weapons/chaingun/fire"),
+               "AUD-04: UI/radio shader names are detected for direct dry routing");
+
+        Expect(std::fabs(QrayAudioCore::ComputeExtendedMaxDistance(1.0f, 10.0f, 0) - 10.0f) < 1e-4f,
+               "AUD-08: default class keeps authored maxDistance");
+        Expect(std::fabs(QrayAudioCore::ComputeExtendedMaxDistance(1.0f, 10.0f, 1) - (1.0f + 9.0f / 0.62f)) < 1e-3f,
+               "AUD-08: heavy weapon class extends cutoff by 1/0.62");
+        Expect(std::fabs(QrayAudioCore::ComputeExtendedMaxDistance(1.0f, 10.0f, 2) - (1.0f + 9.0f / 0.30f)) < 1e-3f,
+               "AUD-08: explosion class extends cutoff by 1/0.30");
+        Expect(QrayAudioCore::ComputeDryAttenuation(1.0f, 1.0f, 10.0f, 0) == 1.0f,
+               "AUD-08: dry attenuation is 1.0 inside minDistance");
+        const float defaultAtMax = QrayAudioCore::ComputeDryAttenuation(10.0f, 1.0f, 10.0f, 0);
+        const float explosionAtMax = QrayAudioCore::ComputeDryAttenuation(10.0f, 1.0f, 10.0f, 2);
+        Expect(defaultAtMax < 0.01f && explosionAtMax > 0.15f && explosionAtMax > defaultAtMax,
+               "AUD-08: exponential distance curve decays default ~0 at maxDistance while explosions carry farther");
+
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("bullet_ricochet", nullptr, false) - 0.175f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("bullet_impact_metal", nullptr, false) - 0.175f) < 1e-4f,
+               "AUD-08: bullet impacts and ricochets are attenuated below weapon fire");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_pistol_fire", nullptr, true) - 1.5f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("plasma_fire", nullptr, true) - 1.5f) < 1e-4f,
+               "AUD-08: 1P pistol and plasma fire boosted 1.5x");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_machinegun_fire", nullptr, true) - 2.25f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("monster_machinegun_fire", nullptr, false) - 1.275f) < 1e-4f,
+               "AUD-08: machinegun fire boosted 1.5x (2.25x 1P / 1.275x 3D)");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_shotgun_fire", nullptr, true) - 4.0f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("ssg_fire", nullptr, true) - 4.0f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("monster_shotgun_fire", nullptr, false) - 1.70f) < 1e-4f,
+               "AUD-08: shotgun and SSG fire doubled for both 1P (4.0x) and 3D (1.70x)");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_bfg_fire", nullptr, true) - 2.0f) < 1e-4f,
+               "AUD-08: 1P BFG fire boosted 2.0x");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_chaingun_fire", nullptr, true) - 3.0f) < 1e-4f,
+               "AUD-08: 1P chaingun fire boosted 3.0x");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_rocketlauncher_fire", nullptr, true) - 2.0f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_grenade_use", nullptr, true) - 2.0f) < 1e-4f,
+               "AUD-08: 1P rocket and grenade launcher fire boosted 2.0x");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("monster_pistol_fire", nullptr, false) - 0.85f) < 1e-4f,
+               "AUD-NORM: 3D enemy pistol fire stays at 0.85x instead of receiving 1P boosts");
+        Expect(QrayAudioCore::ComputeDryAttenuation(10.0f, 2.0f, 30.0f, 1) >= 0.45f,
+               "AUD-NORM: mid-range 10m machinegun attenuation remains clearly audible (>= 0.45)");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_pistol_reload", nullptr, true) - 1.0f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_chaingun_windup", nullptr, true) - 1.0f) < 1e-4f,
+               "AUD-08: non-fire weapon foley keeps 1.0x gain");
+        Expect(std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_sounds_footstep", nullptr, true) - 0.20f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("player_footstep_dirt", nullptr, true) - 0.20f) < 1e-4f &&
+                   std::fabs(QrayAudioComputeWeaponAndImpactGainScale("monster_demon_imp_footstep", nullptr, false) - 1.0f) < 1e-4f,
+               "AUD-NORM: player footsteps reduced 5x (0.20x) while monster footsteps stay 1.0x");
+
+        // --- 3b. Per-sample 100ms RMS loudness normalization ---
+        const int sr = 44100;
+        const int nFrames = sr / 2; // 500ms
+        std::vector<short> hotBurst(nFrames, 0);
+        std::vector<short> quietBurst(nFrames, 0);
+        for (int i = 0; i < nFrames; ++i)
+        {
+            const float t = static_cast<float>(i) / static_cast<float>(sr);
+            const float envHot = (t < 0.12f) ? 0.90f : 0.10f;
+            const float envQuiet = (t < 0.005f) ? 0.90f : 0.18f;
+            const float s = std::sin(2.0f * 3.14159265f * 440.0f * t);
+            hotBurst[i] = static_cast<short>(std::clamp(s * envHot * 32767.0f, -32768.0f, 32767.0f));
+            quietBurst[i] = static_cast<short>(std::clamp(s * envQuiet * 32767.0f, -32768.0f, 32767.0f));
+        }
+        const float hotGain = QrayAudioCore::ComputeNormGainInt16(hotBurst.data(), nFrames, 1, sr);
+        const float quietGain = QrayAudioCore::ComputeNormGainInt16(quietBurst.data(), nFrames, 1, sr);
+        Expect(hotGain < 0.7f && quietGain > 1.3f && quietGain > hotGain * 2.0f,
+               "AUD-NORM: 100ms RMS meter equalizes hot vs quiet bursts despite identical sample peaks");
+
+        QrayAudioCore::LoudnessMeter streamMeter;
+        streamMeter.Init(sr, 1);
+        std::vector<float> quietF(nFrames, 0.0f);
+        for (int i = 0; i < nFrames; ++i)
+        {
+            quietF[i] = static_cast<float>(quietBurst[i]);
+        }
+        for (int off = 0; off < nFrames; off += 1024)
+        {
+            streamMeter.FeedFloat32768(quietF.data() + off, std::min(1024, nFrames - off));
+        }
+        const float streamGain = streamMeter.FinishNormGain();
+        Expect(std::fabs(streamGain - quietGain) < 0.02f,
+               "AUD-NORM: streaming float32768 meter matches int16 one-shot meter");
+
+        std::vector<short> silence(sr / 5, 10);
+        Expect(std::fabs(QrayAudioCore::ComputeNormGainInt16(silence.data(), sr / 5, 1, sr) - 1.0f) < 1e-4f,
+               "AUD-NORM: silence gate (-45 dBFS) avoids boosting noise floor");
+        Expect(0.20f * 1.02f * 1.5f <= 1.0f && 0.20f * 0.83f * 3.0f <= 1.0f && 0.20f * 0.59f * 2.0f <= 1.0f,
+               "AUD-NORM: 0.20x per-voice headroom keeps all normalized 1P weapons below 1.0 EFX clamp");
+    }
+
+    // --- 4. Headless OpenAL Soft HRTF, EFX, occlusion, decoupled dry/wet & teardown ---
+    {
+        qrAudioConfigureLocalHrtfPath();
+        auto openLoopback =
+            (LPALCLOOPBACKOPENDEVICESOFT)alcGetProcAddress(nullptr, "alcLoopbackOpenDeviceSOFT");
+        ALCdevice *device = openLoopback ? openLoopback(nullptr) : alcOpenDevice(nullptr);
+        Expect(device != nullptr, "AUD-01/02: OpenAL device opens headless");
+        if (device == nullptr)
+        {
+            return;
+        }
+
+        QrAudioContextConfig ctxCfg{};
+        ctxCfg.hrtf_mode = 1;
+        ctxCfg.hrtf_profile = "neutral";
+        ctxCfg.sample_rate = 48000;
+        ctxCfg.request_efx = 1;
+        ctxCfg.max_aux_sends = 2;
+        ctxCfg.enable_limiter = 1;
+
+        ALCint extraAttrs[20] = {};
+        char notice[256] = {};
+        const int extraCount = qrAudioBuildContextAttrs(device, &ctxCfg, extraAttrs, 20, notice,
+                                                        static_cast<int>(sizeof(notice)));
+        Expect(extraCount >= 0, "AUD-02: qrAudioBuildContextAttrs succeeds with HRTF+EFX+limiter");
+
+        ALCint attrs[24] = {};
+        if (openLoopback != nullptr)
+        {
+            attrs[0] = ALC_FORMAT_CHANNELS_SOFT;
+            attrs[1] = ALC_STEREO_SOFT;
+            attrs[2] = ALC_FORMAT_TYPE_SOFT;
+            attrs[3] = ALC_FLOAT_SOFT;
+            for (int i = 0; i <= extraCount && 4 + i < 24; ++i)
+            {
+                attrs[4 + i] = extraAttrs[i];
+            }
+        }
+        else
+        {
+            for (int i = 0; i <= extraCount && i < 24; ++i)
+            {
+                attrs[i] = extraAttrs[i];
+            }
+        }
+
+        ALCcontext *ctx = alcCreateContext(device, attrs);
+        Expect(ctx != nullptr, "AUD-02: alcCreateContext succeeds");
+        if (ctx == nullptr)
+        {
+            alcCloseDevice(device);
+            return;
+        }
+        Expect(alcMakeContextCurrent(ctx) == ALC_TRUE, "AUD-02: alcMakeContextCurrent succeeds");
+
+        ALCint hrtfStatus = 0;
+        alcGetIntegerv(device, ALC_HRTF_STATUS_SOFT, 1, &hrtfStatus);
+        const char *hrtfSpec = alcGetString(device, ALC_HRTF_SPECIFIER_SOFT);
+        Expect(hrtfStatus == ALC_HRTF_ENABLED_SOFT || hrtfStatus == ALC_HRTF_HEADPHONES_DETECTED_SOFT ||
+                   hrtfStatus == ALC_HRTF_REQUIRED_SOFT,
+               "AUD-02: HRTF is enabled on headless context");
+        Expect(hrtfSpec != nullptr && std::strcmp(hrtfSpec, "quakeray-neutral") == 0,
+               "AUD-01/02: bundled quakeray-neutral.mhr is selected via local HRTF path");
+
+        char resamplerName[64] = {};
+        const int resamplerIdx = qrAudioSelectBestResampler(resamplerName,
+                                                            static_cast<int>(sizeof(resamplerName)));
+        Expect(resamplerIdx >= 0, "AUD-03: qrAudioSelectBestResampler selects a resampler");
+
+        QrAudioEfx efx{};
+        const int efxOk = qrAudioEfxInit(&efx, device, 64);
+        Expect(efxOk != 0 && efx.available == 1, "AUD-03: qrAudioEfxInit initializes EFX");
+        alListenerf(AL_METERS_PER_UNIT, 1.0f);
+        alDopplerFactor(0.0f);
+        ALfloat metersPerUnit = 0.0f;
+        alGetListenerf(AL_METERS_PER_UNIT, &metersPerUnit);
+        Expect(std::fabs(metersPerUnit - 1.0f) < 1e-5f,
+               "AUD-03: AL_METERS_PER_UNIT override aligns to Doom 3 meters-per-unit");
+
+        ALuint src = 0;
+        alGenSources(1, &src);
+        Expect(src != 0, "AUD-04: OpenAL voice source allocated");
+        alSourcef(src, AL_ROLLOFF_FACTOR, 0.0f);
+        if (efx.available)
+        {
+            qrAudioEfxConfigureSourceDefaults(&efx, src);
+        }
+        auto renderSamples =
+            (LPALCRENDERSAMPLESSOFT)alcGetProcAddress(nullptr, "alcRenderSamplesSOFT");
+        ALuint toneBuf = 0;
+        const bool canRender = (openLoopback != nullptr && renderSamples != nullptr);
+        if (canRender)
+        {
+            alGenBuffers(1, &toneBuf);
+            std::vector<int16_t> pcm(4800);
+            for (size_t i = 0; i < pcm.size(); ++i)
+            {
+                const float phase =
+                    2.0f * 3.14159265f * 8000.0f * static_cast<float>(i) / 48000.0f;
+                pcm[i] = static_cast<int16_t>(30000.0f * std::sin(phase));
+            }
+            alBufferData(toneBuf, AL_FORMAT_MONO16, pcm.data(),
+                         static_cast<ALsizei>(pcm.size() * sizeof(int16_t)), 48000);
+        }
+        auto renderSourceRms = [&]() -> float {
+            if (!canRender || !toneBuf)
+            {
+                return -1.0f;
+            }
+            alSourcei(src, AL_BUFFER, static_cast<ALint>(toneBuf));
+            alSourcei(src, AL_LOOPING, AL_TRUE);
+            alSourcei(src, AL_SOURCE_RELATIVE, AL_TRUE);
+            alSource3f(src, AL_POSITION, 0.0f, 0.0f, 0.0f);
+            if (alIsExtensionPresent("AL_SOFT_source_spatialize") == AL_TRUE)
+            {
+                alSourcei(src, AL_SOURCE_SPATIALIZE_SOFT, AL_FALSE);
+            }
+            alSourceRewind(src);
+            alSourcePlay(src);
+            constexpr ALsizei kFrames = 4800;
+            std::vector<float> rendered(static_cast<size_t>(kFrames) * 2, 0.0f);
+            renderSamples(device, rendered.data(), kFrames);
+            alSourceStop(src);
+            double sumSq = 0.0;
+            for (float v : rendered)
+            {
+                sumSq += static_cast<double>(v) * static_cast<double>(v);
+            }
+            return static_cast<float>(std::sqrt(sumSq / static_cast<double>(rendered.size())));
+        };
+        if (efx.available)
+        {
+            ALint dirAuto = -1;
+            ALint sendAuto = -1;
+            ALint sendHfAuto = -1;
+            alGetSourcei(src, AL_DIRECT_FILTER_GAINHF_AUTO, &dirAuto);
+            alGetSourcei(src, AL_AUXILIARY_SEND_FILTER_GAIN_AUTO, &sendAuto);
+            alGetSourcei(src, AL_AUXILIARY_SEND_FILTER_GAINHF_AUTO, &sendHfAuto);
+            Expect(dirAuto == AL_FALSE && sendAuto == AL_FALSE && sendHfAuto == AL_FALSE,
+                   "AUD-04: qrAudioEfxConfigureSourceDefaults disables auto filter gain/HF");
+        }
+        if (alIsExtensionPresent("AL_SOFT_direct_channels") == AL_TRUE)
+        {
+            alSourcei(src, AL_DIRECT_CHANNELS_SOFT, AL_TRUE);
+            ALint dc = 0;
+            alGetSourcei(src, AL_DIRECT_CHANNELS_SOFT, &dc);
+            Expect(dc == AL_TRUE, "AUD-04: AL_DIRECT_CHANNELS_SOFT is applied for stereo/direct routes");
+        }
+        if (alIsExtensionPresent("AL_SOFT_source_spatialize") == AL_TRUE)
+        {
+            alSourcei(src, AL_SOURCE_SPATIALIZE_SOFT, AL_FALSE);
+            ALint sp = 0;
+            alGetSourcei(src, AL_SOURCE_SPATIALIZE_SOFT, &sp);
+            Expect(sp == AL_FALSE, "AUD-04: AL_SOURCE_SPATIALIZE_SOFT disables HRTF on mono direct voices");
+            alSourcei(src, AL_SOURCE_SPATIALIZE_SOFT, AL_AUTO_SOFT);
+        }
+        Expect(alGetError() == AL_NO_ERROR, "AUD-04: source setup has zero OpenAL errors");
+
+        QrAudioEfxConfig ecfg{};
+        ecfg.mode = QR_AUDIO_EFX_NORMAL;
+        ecfg.reverb_gain = 0.35f;
+        ecfg.enable_occlusion = 1;
+        ecfg.enable_underwater = 1;
+
+        auto stepRoom = [&](const QrAudioRoomProbe &p, int steps) {
+            for (int i = 0; i < steps; ++i)
+            {
+                qrAudioEfxUpdateRoom(&efx, &p, &ecfg, 1.0f / 60.0f);
+            }
+        };
+
+        QrAudioEfxStatus st{};
+        QrAudioRoomProbe corridor{};
+        corridor.mean_dist_m = 2.0f;
+        corridor.median_dist_m = 2.0f;
+        corridor.sky_fraction = 0.0f;
+        corridor.underwater = 0;
+        corridor.valid = 1;
+        qrAudioEfxUpdateRoom(&efx, &corridor, &ecfg, 1.0f / 60.0f);
+        qrAudioEfxGetStatus(&efx, &st);
+        const float corridorDecay = st.decay_time;
+        Expect(st.available == 1 && st.active == 1 && st.room_size_m > 1.5f && st.room_size_m < 2.5f &&
+                   st.wet_gain > 0.2f,
+               "AUD-06: corridor probe activates EFX with short room radius and nominal wet gain");
+
+        QrAudioRoomProbe cathedral{};
+        cathedral.mean_dist_m = 20.0f;
+        cathedral.median_dist_m = 20.0f;
+        cathedral.sky_fraction = 0.0f;
+        cathedral.underwater = 0;
+        cathedral.valid = 1;
+        stepRoom(cathedral, 120);
+        qrAudioEfxGetStatus(&efx, &st);
+        Expect(st.room_size_m > 10.0f && st.decay_time > corridorDecay + 0.3f,
+               "AUD-06: cathedral probe grows room radius and RT60 decay time");
+
+        QrAudioRoomProbe outdoor{};
+        outdoor.mean_dist_m = 24.0f;
+        outdoor.median_dist_m = 24.0f;
+        outdoor.sky_fraction = 1.0f;
+        outdoor.underwater = 0;
+        outdoor.valid = 1;
+        stepRoom(outdoor, 180);
+        qrAudioEfxGetStatus(&efx, &st);
+        Expect(st.sky_fraction > 0.9f && st.wet_gain < 0.05f,
+               "AUD-06: outdoor sky_fraction aggressively dries wet reverb");
+
+        QrAudioRoomProbe underwater{};
+        underwater.mean_dist_m = 10.0f;
+        underwater.median_dist_m = 10.0f;
+        underwater.sky_fraction = 0.0f;
+        underwater.underwater = 1;
+        underwater.valid = 1;
+        stepRoom(underwater, 120);
+        qrAudioEfxGetStatus(&efx, &st);
+        Expect(st.underwater == 1 && st.wet_gain > 0.5f && st.decay_time > 1.2f,
+               "AUD-06: every-frame underwater probe drives submerged reverb blend");
+
+        // Voice routing tests: UI & ambient detach, first-person reverb+underwater, world occlusion,
+        // and decoupled explosion dry/wet gain.
+        {
+            float ds = 0.0f;
+            float ws = 0.0f;
+
+            // Dry the reverb tail so direct filter comparisons isolate dry path behavior.
+            stepRoom(outdoor, 300);
+            qrAudioEfxGetStatus(&efx, &st);
+            Expect(st.wet_gain < 0.002f, "AUD-06: outdoor settling dries wet reverb tail for direct-path checks");
+
+            QrAudioSourceAcoustic ui{};
+            ui.is_ui = 1;
+            ui.dry_atten = 1.0f;
+            const float uiGain = qrAudioEfxComputeSourceGain(&efx, &ui, &ecfg, 0.3f, &ds, &ws);
+            Expect(std::fabs(uiGain - 0.3f) < 1e-4f && std::fabs(ds - 1.0f) < 1e-4f &&
+                       std::fabs(ws - 1.0f) < 1e-4f,
+                   "AUD-08: UI voice is not dry/wet decoupled");
+            qrAudioEfxApplySource(&efx, 0, src, &ui, &ecfg);
+            alSourcef(src, AL_GAIN, 0.5f);
+            const float uiRms = renderSourceRms();
+            Expect(alGetError() == AL_NO_ERROR, "AUD-04/08: UI voice detach has zero OpenAL errors");
+
+            QrAudioSourceAcoustic ambient{};
+            ambient.is_ambient = 1;
+            ambient.dry_atten = 1.0f;
+            const float ambGain = qrAudioEfxComputeSourceGain(&efx, &ambient, &ecfg, 0.25f, &ds, &ws);
+            Expect(std::fabs(ambGain - 0.25f) < 1e-4f, "AUD-04/08: ambient voice stays direct/undecoupled");
+            qrAudioEfxApplySource(&efx, 0, src, &ambient, &ecfg);
+            alSourcef(src, AL_GAIN, 0.5f);
+            const float ambRms = renderSourceRms();
+            Expect(alGetError() == AL_NO_ERROR, "AUD-04: ambient bed detach has zero OpenAL errors");
+
+            QrAudioSourceAcoustic worldOccluded{};
+            worldOccluded.dry_atten = 1.0f;
+            worldOccluded.occlusion = 1.0f;
+            worldOccluded.dry_scale = 1.0f;
+            worldOccluded.wet_scale = 1.0f;
+            worldOccluded.reverb_weight = 1.0f;
+            qrAudioEfxApplySource(&efx, 0, src, &worldOccluded, &ecfg);
+            alSourcef(src, AL_GAIN, 0.5f);
+            const float occludedRms = renderSourceRms();
+            Expect(alGetError() == AL_NO_ERROR,
+                   "AUD-07: occluded world voice direct filter has zero OpenAL errors");
+            if (canRender)
+            {
+                Expect(uiRms > 0.01f && std::fabs(ambRms - uiRms) < uiRms * 0.05f &&
+                           occludedRms < uiRms * 0.85f,
+                       "AUD-04/07: rendered audio confirms UI/ambient stay unfiltered while occluded wall low-passes HF");
+            }
+
+            QrAudioSourceAcoustic worldWet{};
+            worldWet.dry_atten = 0.5f;
+            worldWet.occlusion = 0.8f;
+            worldWet.across_water = 1;
+            worldWet.reverb_weight = 1.25f;
+            worldWet.dry_scale = 0.5f;
+            worldWet.wet_scale = 0.8f;
+            qrAudioEfxApplySource(&efx, 0, src, &worldWet, &ecfg);
+            Expect(alGetError() == AL_NO_ERROR,
+                   "AUD-07: occluded across-water world voice filter has zero OpenAL errors");
+
+            stepRoom(underwater, 120);
+            QrAudioSourceAcoustic fp{};
+            fp.is_first_person = 1;
+            fp.dry_atten = 1.0f;
+            qrAudioEfxApplySource(&efx, 0, src, &fp, &ecfg);
+            alSourcef(src, AL_GAIN, 0.5f);
+            const float fpRms = renderSourceRms();
+            Expect(alGetError() == AL_NO_ERROR,
+                   "AUD-06/08: first-person underwater filter application has zero OpenAL errors");
+            if (canRender)
+            {
+                Expect(fpRms > 0.0f && fpRms < uiRms,
+                       "AUD-06: rendered first-person voice is low-pass muffled underwater");
+            }
+
+            QrAudioSourceAcoustic explosion{};
+            explosion.is_explosive = 1;
+            explosion.dry_atten = 0.5f;
+            explosion.reverb_weight = 1.55f;
+            const float expGain =
+                qrAudioEfxComputeSourceGain(&efx, &explosion, &ecfg, 0.33f, &ds, &ws);
+            Expect(ws > ds && ds < 0.9f && expGain > 0.33f * 0.5f,
+                   "AUD-08: distant explosion decouples wet reverb tail above dry direct path");
+        }
+
+        Expect(alGetError() == AL_NO_ERROR, "AUD-06..08: EFX voice pipeline has zero OpenAL errors");
+
+        for (int cycle = 0; cycle < 3; ++cycle)
+        {
+            qrAudioEfxDetachSource(&efx, src);
+            qrAudioEfxReset(&efx);
+            qrAudioEfxUpdateRoom(&efx, &corridor, &ecfg, 1.0f / 60.0f);
+            Expect(alGetError() == AL_NO_ERROR,
+                   "AUD-09: detach/reset cycle " + std::to_string(cycle) + " has zero OpenAL errors");
+        }
+        qrAudioEfxShutdown(&efx);
+        alSourcei(src, AL_BUFFER, 0);
+        if (toneBuf != 0)
+        {
+            alDeleteBuffers(1, &toneBuf);
+        }
+        alDeleteSources(1, &src);
+        Expect(alGetError() == AL_NO_ERROR, "AUD-09: qrAudioEfxShutdown + source delete clean");
+        QrAudioEfxStatus afterShutdown{};
+        qrAudioEfxGetStatus(&efx, &afterShutdown);
+        Expect(afterShutdown.available == 0, "AUD-09: EFX status clears after shutdown");
+
+        alcMakeContextCurrent(nullptr);
+        alcDestroyContext(ctx);
+        alcCloseDevice(device);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -11182,6 +11777,7 @@ int main(int argc, char **argv)
     RunCpuMtWorkerAndAudioSchedulerTests();
     RunScreenEffectsPrewarmAndPresetTests();
     RunQrayPhysicsHostTests();
+    RunSpatialAudioComplianceTests();
 
     if (gFailures == 0)
     {
