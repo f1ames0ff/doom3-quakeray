@@ -5,6 +5,7 @@
 #include "renderer/Material.h"
 #include "renderer/RenderWorld_local.h"
 #include "renderer/tr_local.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3Material.h"
 #include "renderer/qray/D3Proc.h"
@@ -297,7 +298,10 @@ bool LightTouchesConnectedArea(const viewDef_t *vd, const idRenderLightLocal *ld
 
 } // namespace
 
-void QrayLights_UploadView(const struct viewDef_s *vd)
+void QrayLights_UploadView(const struct viewDef_s *vd,
+                           std::vector<uint64_t> *sharedReachIds,
+                           std::vector<float> *sharedReachMeters,
+                           D3CullingStats *stats)
 {
     g_lastUploadedLights = 0;
     g_fpvShadowIgnore = {};
@@ -308,6 +312,17 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         return;
     }
 
+    static std::vector<uint64_t> fallbackReachIds;
+    static std::vector<float> fallbackReachMeters;
+    const bool useSharedReach = (sharedReachIds != nullptr && sharedReachMeters != nullptr);
+    std::vector<uint64_t> &reachIds = useSharedReach ? *sharedReachIds : fallbackReachIds;
+    std::vector<float> &reachMeters = useSharedReach ? *sharedReachMeters : fallbackReachMeters;
+    if (!useSharedReach)
+    {
+        reachIds.clear();
+        reachMeters.clear();
+    }
+
     const float rawLightScale = std::max(0.0f, r_qrayLightScale.GetFloat());
     const float globalLightScale =
         ComputeEditorGlobalLightScale(QrayScene_GetRuntime().settings);
@@ -316,15 +331,11 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
 
     static std::unordered_map<const idRenderLightLocal *, const viewLight_t *> visibleLightMap;
     static std::vector<const idRenderLightLocal *> collectedLights;
-    static std::vector<uint64_t> reachIds;
-    static std::vector<float> reachMeters;
     static std::vector<D3FogLightInput> fogInputs;
     static std::vector<QrFogVolume> fogVolumes;
 
     visibleLightMap.clear();
     collectedLights.clear();
-    reachIds.clear();
-    reachMeters.clear();
     fogInputs.clear();
     fogVolumes.clear();
 
@@ -523,6 +534,9 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
         }
 
         const float texTransmittance = GetLightShaderTransmittance(lightShader);
+        const float lightCullDist = std::max(0.0f, r_qrayLightCullDist.GetFloat());
+        const bool isProtected = isFirstPersonViewLight || (parms.lightId != 0);
+        const float camDist = (origin - vd->renderView.vieworg).Length();
 
         if (parms.pointLight)
         {
@@ -531,10 +545,19 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
             const float rz = std::fabs(parms.lightRadius.z);
             const float avgRUnits = std::max(16.0f, (rx + ry + rz) / 3.0f);
             const float maxRUnits = std::max(32.0f, std::max(rx, std::max(ry, rz)));
+            if (stats)
+            {
+                ++stats->totalD3Lights;
+            }
+            const float fade = isProtected ? 1.0f : ComputeD3RadialFade(camDist, maxRUnits, lightCullDist);
+            if (fade <= 0.0f)
+            {
+                continue;
+            }
             const float avgRMeters = avgRUnits / kEditorUnitsPerMeter;
             const float maxRMeters = maxRUnits / kEditorUnitsPerMeter;
 
-            const float powerScale = 0.50f * avgRMeters * avgRMeters * texTransmittance * lightScale;
+            const float powerScale = 0.50f * avgRMeters * avgRMeters * texTransmittance * lightScale * fade;
             const float c0 = rgb[0] * powerScale;
             const float c1 = rgb[1] * powerScale;
             const float c2 = rgb[2] * powerScale;
@@ -555,6 +578,10 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
             if (qrUploadSphericalLight(inst, &info) == QR_SUCCESS)
             {
                 ++g_lastUploadedLights;
+                if (stats)
+                {
+                    ++stats->keptD3Lights;
+                }
                 reachIds.push_back(uniqueID);
                 reachMeters.push_back(maxRMeters * 1.15f);
                 ConsiderD3FpvShadowIgnoreLight(g_fpvShadowIgnore, isFirstPersonViewLight, false,
@@ -572,9 +599,18 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
             ComputeD3ProjectedSpotParams(lightDef->modelMatrix, &parms.target.x, &parms.right.x,
                                          &parms.up.x, &parms.start.x, &parms.end.x,
                                          worldDir, innerRad, outerRad, reachUnits);
+            if (stats)
+            {
+                ++stats->totalD3Lights;
+            }
+            const float fade = isProtected ? 1.0f : ComputeD3RadialFade(camDist, reachUnits, lightCullDist);
+            if (fade <= 0.0f)
+            {
+                continue;
+            }
             const float reachM = reachUnits / kEditorUnitsPerMeter;
 
-            const float powerScale = 0.60f * reachM * reachM * texTransmittance * lightScale;
+            const float powerScale = 0.60f * reachM * reachM * texTransmittance * lightScale * fade;
             const float c0 = rgb[0] * powerScale;
             const float c1 = rgb[1] * powerScale;
             const float c2 = rgb[2] * powerScale;
@@ -598,6 +634,10 @@ void QrayLights_UploadView(const struct viewDef_s *vd)
             if (qrUploadSpotLight(inst, &info) == QR_SUCCESS)
             {
                 ++g_lastUploadedLights;
+                if (stats)
+                {
+                    ++stats->keptD3Lights;
+                }
                 reachIds.push_back(uniqueID);
                 reachMeters.push_back(reachM * 1.15f);
                 ConsiderD3FpvShadowIgnoreLight(g_fpvShadowIgnore, isFirstPersonViewLight, true,

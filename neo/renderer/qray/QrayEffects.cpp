@@ -8,6 +8,7 @@
 #include "renderer/Model_local.h"
 #include "renderer/RenderWorld_local.h"
 #include "renderer/VertexCache.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3ImageDecoder.h"
 #include "renderer/qray/D3Material.h"
@@ -57,6 +58,8 @@ idCVar r_qraySmokeMode("r_qraySmokeMode", "volumetric", CVAR_RENDERER | CVAR_ARC
                        "QuakeRay smoke rendering mode: volumetric or legacy");
 idCVar r_qraySmokeWind("r_qraySmokeWind", "0 0 0", CVAR_RENDERER | CVAR_ARCHIVE,
                        "QuakeRay smoke wind direction (x y z)");
+idCVar r_qrayEffectCullDist("r_qrayEffectCullDist", "1200", CVAR_RENDERER | CVAR_ARCHIVE,
+                            "360-degree radial cull distance in Doom 3 units for distant decals, particles, and distortions (0=disabled)");
 
 namespace
 {
@@ -109,8 +112,9 @@ FxViewBasis BuildFxViewBasis(const viewDef_t *vd)
 
 void FlushEffectBatcher(QrInstance inst, D3RasterBatcher &batcher)
 {
-    if (!inst || batcher.BatchCount() == 0u)
+    if (!inst || batcher.GetActiveBatchCount() == 0u)
     {
+        batcher.ResetPass();
         return;
     }
 
@@ -122,12 +126,11 @@ void FlushEffectBatcher(QrInstance inst, D3RasterBatcher &batcher)
     uploadInfo.texCoordScale[0] = 1.0f;
     uploadInfo.texCoordScale[1] = 1.0f;
 
-    for (size_t bi = 0; bi < batcher.BatchCount() && g_lastUploadedEffects < kMaxEffectDrawsPerFrame; ++bi)
-    {
-        const D3RasterBatch &batch = batcher.BatchAt(bi);
-        if (batch.vertices.empty() || batch.indices.size() < 3u)
+    batcher.Flush([&](const D3RasterBatch &batch) {
+        if (g_lastUploadedEffects >= kMaxEffectDrawsPerFrame ||
+            batch.vertices.empty() || batch.indices.size() < 3u)
         {
-            continue;
+            return;
         }
         uploadInfo.vertexCount = static_cast<uint32_t>(batch.vertices.size());
         uploadInfo.pVertices = batch.vertices.data();
@@ -140,13 +143,13 @@ void FlushEffectBatcher(QrInstance inst, D3RasterBatcher &batcher)
         uploadInfo.pipelineState = batch.key.pipelineState;
         uploadInfo.smokeLook = batch.key.hasLitSmokeLook
                                    ? QrayEffects::LitParticleSmokeLook()
-                                   : QrSmokeLookParams{};
+                                   : decltype(uploadInfo.smokeLook){};
 
         if (qrUploadRasterizedGeometry(inst, &uploadInfo, nullptr, nullptr) == QR_SUCCESS)
         {
             ++g_lastUploadedEffects;
         }
-    }
+    });
 }
 
 EditorMaterialParams ResolveAuthoredFxMaterialParams(const std::string &normName, bool *outAuthored)
@@ -1592,6 +1595,30 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
     return anyStageUploaded;
 }
 
+void ComputeDrawSurfDistAndRadius(const drawSurf_t *ds, const idVec3 &camOrg,
+                                  float &outDist, float &outRadius, float outCenter[3])
+{
+    const idVec3 centerLocal = ds->geo->bounds.GetCenter();
+    const float *mm = ds->space->modelMatrix;
+    const float cx = mm[0] * centerLocal.x + mm[4] * centerLocal.y + mm[8] * centerLocal.z + mm[12];
+    const float cy = mm[1] * centerLocal.x + mm[5] * centerLocal.y + mm[9] * centerLocal.z + mm[13];
+    const float cz = mm[2] * centerLocal.x + mm[6] * centerLocal.y + mm[10] * centerLocal.z + mm[14];
+    outCenter[0] = cx;
+    outCenter[1] = cy;
+    outCenter[2] = cz;
+
+    const float sx = std::sqrt(mm[0] * mm[0] + mm[1] * mm[1] + mm[2] * mm[2]);
+    const float sy = std::sqrt(mm[4] * mm[4] + mm[5] * mm[5] + mm[6] * mm[6]);
+    const float sz = std::sqrt(mm[8] * mm[8] + mm[9] * mm[9] + mm[10] * mm[10]);
+    const float maxScale = std::max(1.0f, std::max(sx, std::max(sy, sz)));
+    outRadius = std::max(8.0f, ds->geo->bounds.GetRadius()) * maxScale;
+
+    const float dx = cx - camOrg.x;
+    const float dy = cy - camOrg.y;
+    const float dz = cz - camOrg.z;
+    outDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
 } // namespace
 
 namespace
@@ -1756,7 +1783,7 @@ void SyncSmokeAndParticleSettings(QrInstance inst)
     g_smokeSettingsValid = true;
 }
 
-void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
+void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats *stats)
 {
     g_frameState.vd = vd;
     g_frameState.inst = inst;
@@ -1772,6 +1799,8 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
     CollectActiveSpectrumLights(vd, g_frameState.spectrumLights);
     std::unordered_map<uint64_t, uint32_t> entityMatOccurrences;
+    const idVec3 &camOrg = vd->renderView.vieworg;
+    const float fxCullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
 
     for (int i = 0; i < vd->numDrawSurfs; ++i)
     {
@@ -1795,10 +1824,38 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
             continue;
         }
 
+        float dsDist = 0.0f;
+        float dsRadius = 0.0f;
+        float dsCenter[3] = { 0.0f, 0.0f, 0.0f };
+        bool dsBoundsComputed = false;
+        auto ensureBounds = [&]() {
+            if (!dsBoundsComputed)
+            {
+                ComputeDrawSurfDistAndRadius(ds, camOrg, dsDist, dsRadius, dsCenter);
+                dsBoundsComputed = true;
+            }
+        };
+
         // World FX pass candidates: 3D GUI quads emitted by tr_guisurf (entityDef == nullptr) or RoQ screens
         if (ds->space->entityDef == nullptr || HasCinematicStage(mat))
         {
+            if (stats)
+            {
+                ++stats->totalFx;
+            }
+            if (fxCullDist > 0.0f)
+            {
+                ensureBounds();
+                if (dsRadius < 96.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist * 1.5f))
+                {
+                    continue;
+                }
+            }
             g_frameState.passGuisAndCinematics.push_back(i);
+            if (stats)
+            {
+                ++stats->keptFx;
+            }
             continue;
         }
 
@@ -1827,28 +1884,27 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
         {
             if (g_frameState.distortions.size() < QR_MAX_DISTORTION_PRIMITIVES)
             {
-                const idVec3 centerLocal = ds->geo->bounds.GetCenter();
-                const float *mm = ds->space->modelMatrix;
-                const float cx = mm[0] * centerLocal.x + mm[4] * centerLocal.y +
-                                 mm[8] * centerLocal.z + mm[12];
-                const float cy = mm[1] * centerLocal.x + mm[5] * centerLocal.y +
-                                 mm[9] * centerLocal.z + mm[13];
-                const float cz = mm[2] * centerLocal.x + mm[6] * centerLocal.y +
-                                 mm[10] * centerLocal.z + mm[14];
-                const float maxAxisScale = ComputeD3ModelMatrixMaxAxisScale(mm);
-                const float radiusU = std::max(8.0f, ds->geo->bounds.GetRadius() * maxAxisScale);
+                if (stats)
+                {
+                    ++stats->totalFx;
+                }
+                ensureBounds();
+                if (fxCullDist > 0.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist))
+                {
+                    continue;
+                }
 
                 QrDistortionPrimitive prim{};
                 prim.type = ContainsLower(normName, "shockwave")
                                 ? QR_DISTORTION_TYPE_SHOCKWAVE
                                 : QR_DISTORTION_TYPE_HEAT_HAZE;
                 prim.position = { {
-                    EditorMetersLength(cx),
-                    EditorMetersLength(cy),
-                    EditorMetersLength(cz),
+                    EditorMetersLength(dsCenter[0]),
+                    EditorMetersLength(dsCenter[1]),
+                    EditorMetersLength(dsCenter[2]),
                 } };
                 prim.axis = { { 0.0f, 0.0f, 1.0f } };
-                prim.radius = EditorMetersLength(radiusU);
+                prim.radius = EditorMetersLength(dsRadius);
                 prim.height = prim.radius * 1.5f;
                 prim.strength = 0.6f;
                 prim.frequency = 3.0f;
@@ -1858,6 +1914,10 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
                 prim.fade = 1.0f;
                 prim.seed = static_cast<float>(i);
                 g_frameState.distortions.push_back(prim);
+                if (stats)
+                {
+                    ++stats->keptFx;
+                }
             }
             continue;
         }
@@ -1881,6 +1941,18 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
         {
             if (SurfaceOverlapsSpectrumLight(ds, g_frameState.spectrumLights, surfSpectrum))
             {
+                if (stats)
+                {
+                    ++stats->totalFx;
+                }
+                if (fxCullDist > 0.0f)
+                {
+                    ensureBounds();
+                    if (dsRadius < 128.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist))
+                    {
+                        continue;
+                    }
+                }
                 FxDrawCandidate cand;
                 cand.dsIndex = i;
                 cand.colorScale = fxColorScale;
@@ -1888,6 +1960,10 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
                 cand.spectrum = surfSpectrum;
                 cand.normName = normName;
                 g_frameState.passDecals.push_back(cand);
+                if (stats)
+                {
+                    ++stats->keptFx;
+                }
             }
             continue;
         }
@@ -1908,6 +1984,23 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
         {
             // Traced opaque / cutout / mirror / glass / water handled by QrayDynamics.
             continue;
+        }
+
+        if (stats)
+        {
+            ++stats->totalFx;
+        }
+        if (fxCullDist > 0.0f)
+        {
+            ensureBounds();
+            if (dsRadius < 128.0f && ShouldCullD3Distance(dsDist, dsRadius, fxCullDist))
+            {
+                continue;
+            }
+        }
+        if (stats)
+        {
+            ++stats->keptFx;
         }
 
         FxDrawCandidate cand;
@@ -1950,6 +2043,10 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd)
             {
                 g_frameState.passWorldFx.push_back(cand);
             }
+        }
+        if (stats)
+        {
+            ++stats->keptFx;
         }
     }
 
@@ -2346,7 +2443,7 @@ void UploadSmokeCandidates(QrInstance inst, const viewDef_t *vd)
 
 } // namespace
 
-void QrayEffects_BeginViewAndUploadDecals(const struct viewDef_s *vd)
+void QrayEffects_BeginViewAndUploadDecals(const struct viewDef_s *vd, D3CullingStats *stats)
 {
     g_lastUploadedEffects = 0;
     g_frameState.vd = nullptr;
@@ -2366,7 +2463,7 @@ void QrayEffects_BeginViewAndUploadDecals(const struct viewDef_s *vd)
     }
     EnsureFxInstanceCaches(inst);
     SyncSmokeAndParticleSettings(inst);
-    ClassifyViewDrawSurfs(inst, vd);
+    ClassifyViewDrawSurfs(inst, vd, stats);
 
     // Pass 1: Decals & monster overlays BEFORE particles/explosions/smoke
     g_fxBatcher.ResetPass();
@@ -2514,9 +2611,9 @@ void QrayEffects_UploadDistortionsPass(void)
     QrayScene_GetRuntime().UploadDistortions(inst, &g_frameState.distortions);
 }
 
-void QrayEffects_UploadView(const struct viewDef_s *vd)
+void QrayEffects_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
 {
-    QrayEffects_BeginViewAndUploadDecals(vd);
+    QrayEffects_BeginViewAndUploadDecals(vd, stats);
     QrayEffects_UploadWorldFxPass(vd);
     QrayEffects_UploadParticlesPass(vd);
     QrayEffects_UploadSmokePass(vd);

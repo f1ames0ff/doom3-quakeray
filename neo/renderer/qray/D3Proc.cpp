@@ -1244,10 +1244,9 @@ public:
                         ? LeafToCluster(m_scene.worldClusters, knownAreaIndex + 1)
                         : ResolvePointClusterFromScene(m_scene, centroid, avgNormal);
 
-                if (matDef.isSky && knownAreaIndex < 0 &&
-                    cluster < m_scene.worldClusters.skyVis.size())
+                if (matDef.isSky && knownAreaIndex < 0)
                 {
-                    m_scene.worldClusters.skyVis[cluster] = 1u;
+                    SetD3ClusterSkyVisBit(m_scene.worldClusters.skyVis, cluster);
                 }
 
                 AppendCheckedFaceToSurface(surf, triVerts, avgNormal, cluster);

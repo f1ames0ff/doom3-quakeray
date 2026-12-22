@@ -19,6 +19,7 @@
 #include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayPhysics.h"
 #include "renderer/qray/QrayProfiler.h"
+#include "renderer/qray/D3Culling.h"
 #include "renderer/qray/D3DynamicWinding.h"
 #include "renderer/qray/D3EditorAdapter.h"
 #include "renderer/qray/D3ImageDecoder.h"
@@ -117,6 +118,7 @@ struct CpuBackEndStageTimings
 };
 
 CpuBackEndStageTimings g_cpuStageTimings;
+D3CullingStats g_lastCullingStats{};
 
 double ElapsedMs(std::chrono::steady_clock::time_point start,
                  std::chrono::steady_clock::time_point end)
@@ -258,6 +260,15 @@ void Cmd_QrayStats_f(const idCmdArgs &args)
                    g_cpuStageTimings.physMs, g_cpuStageTimings.lightsMs,
                    g_cpuStageTimings.fxMs, g_cpuStageTimings.audioMs,
                    g_cpuStageTimings.drawMs);
+    common->Printf("  Cull: stDtal=%u/%u dynDtal=%u/%u authL=%u/%u d3L=%u/%u ov=%u/%u dyn=%u/%u offSkinSkip=%u fx=%u/%u\n",
+                   g_lastCullingStats.keptStaticDtal, g_lastCullingStats.totalStaticDtal,
+                   g_lastCullingStats.keptDynDtal, g_lastCullingStats.totalDynDtal,
+                   g_lastCullingStats.keptAuthoredLights, g_lastCullingStats.totalAuthoredLights,
+                   g_lastCullingStats.keptD3Lights, g_lastCullingStats.totalD3Lights,
+                   g_lastCullingStats.keptStaticOverlays, g_lastCullingStats.totalStaticOverlays,
+                   g_lastCullingStats.keptDynEntities, g_lastCullingStats.totalDynEntities,
+                   g_lastCullingStats.skippedOffscreenSkin,
+                   g_lastCullingStats.keptFx, g_lastCullingStats.totalFx);
     common->Printf("  Profiler: overlay=%d tab=%d record=%d scopes=%u counters=%u\n",
                    QrayProfiler_IsOverlayEnabled() ? 1 : 0, QrayProfiler_GetTab(),
                    qrProfilerRecordActive() == QR_TRUE ? 1 : 0,
@@ -1639,6 +1650,12 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     g_prevFrameTime = vd->floatTime;
                     g_prevViewId = currentViewId;
 
+                    static std::vector<uint64_t> s_reachIds;
+                    static std::vector<float> s_reachMeters;
+                    s_reachIds.clear();
+                    s_reachMeters.clear();
+                    g_lastCullingStats = D3CullingStats{};
+
                     const auto t0 = std::chrono::steady_clock::now();
                     const bool nativeCubemapActive =
                         runtime.settings.skyType == QR_SKY_TYPE_CUBEMAP &&
@@ -1649,30 +1666,33 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                         runtime.UploadSky(g_instance, g_main3DView.origin, vd->floatTime, rayEnvelopeQu);
                     }
                     runtime.UploadSun(g_instance);
-                    runtime.UploadLights(g_instance, vd->floatTime, true);
+                    QrayScene_UploadAuthoredLights(g_instance, vd, vd->floatTime, true,
+                                                   s_reachIds, s_reachMeters, &g_lastCullingStats);
                     runtime.UploadDynamicDecorations(g_instance, assets, cam, vd->floatTime,
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
 
-                    QrayDynamics_UploadView(vd);
+                    QrayDynamics_UploadView(vd, &g_lastCullingStats);
                     const std::vector<EditorEmissiveLight> &dynEmissiveLights =
                         QrayDynamics_GetEmissiveLights();
-                    runtime.UploadEmissiveLights(
-                        g_instance, vd->floatTime,
-                        dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights);
+                    QrayScene_UploadEmissiveLights(
+                        g_instance, vd, vd->floatTime,
+                        dynEmissiveLights.empty() ? nullptr : &dynEmissiveLights,
+                        s_reachIds, s_reachMeters, &g_lastCullingStats);
                     const auto t2 = std::chrono::steady_clock::now();
 
                     QrayPhysics_StepAndUpload(frameDt);
                     const auto t3 = std::chrono::steady_clock::now();
 
-                    QrayLights_UploadView(vd);
+                    QrayLights_UploadView(vd, &s_reachIds, &s_reachMeters, &g_lastCullingStats);
                     const auto t4 = std::chrono::steady_clock::now();
 
                     // Strict Section 2 FX upload order (particles-fx-and-decals.md):
                     // 1. Surface decals FIRST (PBR decals, world overlays, clipped raster decals)
                     QrayDecals_UploadView(vd);
-                    runtime.UploadWorldOverlays(g_instance, assets, cam, vd->floatTime);
-                    QrayEffects_BeginViewAndUploadDecals(vd);
+                    QrayScene_UploadWorldOverlays(g_instance, vd, cam, vd->floatTime,
+                                                  &g_lastCullingStats);
+                    QrayEffects_BeginViewAndUploadDecals(vd, &g_lastCullingStats);
                     // 2. World translucent FX / beams / additive shells
                     QrayEffects_UploadWorldFxPass(vd);
                     // 3. Lit raster particles

@@ -10,17 +10,18 @@
 
 #include <qray/qray.h>
 
+struct D3CullingStats;
 struct viewDef_s;
 
 // Strict ordered raster FX upload passes (particles-fx-and-decals.md Section 2).
 // QrayBackend calls them in this order every frame:
-//   1. QrayEffects_BeginViewAndUploadDecals(vd)
+//   1. QrayEffects_BeginViewAndUploadDecals(vd, stats)
 //   2. QrayEffects_UploadWorldFxPass(vd)
 //   3. QrayEffects_UploadParticlesPass(vd)
 //   4. QrayEffects_UploadSmokePass(vd)  (+ runtime.levelEffectsRuntime.SubmitSmoke)
 //   5. QrayGameplayFx_UploadAndStep(...) (GPU particles / vector fields / bursts)
 //   6. QrayEffects_UploadDistortionsPass()
-void QrayEffects_BeginViewAndUploadDecals(const struct viewDef_s *vd);
+void QrayEffects_BeginViewAndUploadDecals(const struct viewDef_s *vd, D3CullingStats *stats = nullptr);
 void QrayEffects_UploadWorldFxPass(const struct viewDef_s *vd);
 void QrayEffects_UploadParticlesPass(const struct viewDef_s *vd);
 void QrayEffects_UploadSmokePass(const struct viewDef_s *vd);
@@ -31,8 +32,7 @@ void QrayEffects_UploadDistortionsPass(void);
 bool QrayEffects_GetGlassParticlesEnabled(void);
 
 // Compatibility wrapper: executes all ordered passes in sequence.
-void QrayEffects_UploadView(const struct viewDef_s *vd);
-
+void QrayEffects_UploadView(const struct viewDef_s *vd, D3CullingStats *stats = nullptr);
 void QrayEffects_DestroyGpuResources(void);
 uint32_t QrayEffects_GetLastUploadedEffects(void);
 

@@ -2,16 +2,22 @@
 #define __QRAY_LIGHTS_H__
 
 #include <stdint.h>
+#include <vector>
 
 class idCVar;
+struct D3CullingStats;
 struct viewDef_s;
 
 extern idCVar r_qrayLightScale;
 
 // Translates live Doom 3 viewLights (point, projected spotlight, parallel directional)
-// into QuakeRay LightGrid / ReSTIR uploads with stable uniqueIDs, and Doom 3 fogLight
-// volumes into metric QrFogVolume uploads via qrSetFogVolumes.
-void QrayLights_UploadView(const struct viewDef_s *vd);
+// Translates live Doom 3 viewLights (point, projected spotlight, parallel directional)
+// into QuakeRay LightGrid / ReSTIR uploads with stable uniqueIDs and unified reach overrides,
+// and Doom 3 fogLight volumes into metric QrFogVolume uploads via qrSetFogVolumes.
+void QrayLights_UploadView(const struct viewDef_s *vd,
+                           std::vector<uint64_t> *sharedReachIds = nullptr,
+                           std::vector<float> *sharedReachMeters = nullptr,
+                           D3CullingStats *stats = nullptr);
 void QrayLights_Reset(void);
 uint32_t QrayLights_GetLastUploadedLights(void);
 uint32_t QrayLights_GetLastUploadedFogVolumes(void);
