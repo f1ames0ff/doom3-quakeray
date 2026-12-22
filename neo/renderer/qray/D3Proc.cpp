@@ -1745,40 +1745,287 @@ void PopulateProcGeometryFromVerts(const ProcSurface &surf, std::vector<QrVertex
     }
 }
 
+bool IsScriptIdentStart(unsigned char ch)
+{
+    return std::isalpha(ch) != 0 || ch == '_';
+}
+
+bool IsScriptIdentChar(unsigned char ch)
+{
+    return std::isalnum(ch) != 0 || ch == '_';
+}
+
 void ScanScriptEntityTokens(const std::vector<uint8_t> &bytes,
-                            std::unordered_set<std::string> &outNames)
+                            std::unordered_set<std::string> &outNames,
+                            std::vector<std::string> *outIncludes = nullptr)
 {
     const size_t n = bytes.size();
-    for (size_t i = 0; i + 1 < n; ++i)
+    const char *raw = reinterpret_cast<const char *>(bytes.data());
+    for (size_t i = 0; i < n; ++i)
     {
-        if (bytes[i] != '$')
+        const unsigned char ch = bytes[i];
+        if (ch == '/' && i + 1 < n)
+        {
+            if (bytes[i + 1] == '/')
+            {
+                i += 2;
+                while (i < n && bytes[i] != '\n')
+                {
+                    ++i;
+                }
+                continue;
+            }
+            if (bytes[i + 1] == '*')
+            {
+                i += 2;
+                while (i + 1 < n && !(bytes[i] == '*' && bytes[i + 1] == '/'))
+                {
+                    ++i;
+                }
+                i = (i + 1 < n) ? (i + 1) : n;
+                continue;
+            }
+        }
+
+        if (outIncludes != nullptr && ch == '#' && i + 8 < n &&
+            (i == 0 || !IsScriptIdentChar(bytes[i - 1])) &&
+            StartsWithInsensitive(std::string_view(raw + i, n - i), "#include") &&
+            std::isspace(static_cast<unsigned char>(bytes[i + 8])))
+        {
+            size_t k = i + 8;
+            while (k < n && (bytes[k] == ' ' || bytes[k] == '\t' || bytes[k] == '\r'))
+            {
+                ++k;
+            }
+            if (k < n && bytes[k] == '"')
+            {
+                ++k;
+                const size_t start = k;
+                while (k < n && bytes[k] != '"' && bytes[k] != '\n' && bytes[k] != '\r')
+                {
+                    ++k;
+                }
+                if (k < n && bytes[k] == '"' && k > start)
+                {
+                    std::string inc = NormalizeEditorAssetPath(std::string(raw + start, k - start));
+                    if (!inc.empty())
+                    {
+                        outIncludes->push_back(std::move(inc));
+                    }
+                }
+                i = k;
+                continue;
+            }
+        }
+
+        if (ch == '"')
+        {
+            ++i;
+            while (i < n && bytes[i] != '"' && bytes[i] != '\n')
+            {
+                if (bytes[i] == '\\' && i + 1 < n)
+                {
+                    ++i;
+                }
+                ++i;
+            }
+            continue;
+        }
+
+        if (ch != '$' || i + 1 >= n)
         {
             continue;
         }
         size_t j = i + 1;
-        while (j < n)
+        while (j < n && IsScriptIdentChar(bytes[j]))
         {
-            const unsigned char ch = bytes[j];
-            if (std::isalnum(ch) || ch == '_')
-            {
-                ++j;
-            }
-            else
-            {
-                break;
-            }
+            ++j;
         }
         if (j > i + 1)
         {
-            std::string ident(reinterpret_cast<const char *>(bytes.data() + i + 1), j - (i + 1));
-            std::string lower = ToLowerAscii(std::move(ident));
-            if (lower != "null" && lower != "player1")
+            std::string lower = ToLowerAscii(std::string(raw + i + 1, j - (i + 1)));
+            if (lower != "null" && lower != "null_entity" &&
+                lower != "player1" && lower != "world")
             {
                 outNames.insert(std::move(lower));
             }
         }
-        i = j;
+        i = j - 1;
     }
+}
+
+std::string ExtractMapStem(const std::string &sourceName)
+{
+    std::string norm = ToLowerAscii(NormalizeEditorAssetPath(sourceName));
+    for (const char *ext : { ".proc", ".bsp" })
+    {
+        if (EndsWithInsensitive(norm, ext))
+        {
+            norm.resize(norm.size() - std::strlen(ext));
+            break;
+        }
+    }
+    const size_t slash = norm.find_last_of('/');
+    return (slash != std::string::npos) ? norm.substr(slash + 1u) : norm;
+}
+
+std::string StripUnderscores(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s)
+    {
+        if (c != '_')
+        {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+bool TryParseScriptNamespace(const std::string &val, std::string &outNs)
+{
+    const size_t sep = val.find("::");
+    if (sep == std::string::npos || sep == 0 || sep + 2 >= val.size())
+    {
+        return false;
+    }
+    if (val.find("::", sep + 2) != std::string::npos)
+    {
+        return false;
+    }
+    auto isValidIdent = [](std::string_view part) -> bool {
+        if (part.empty() || !IsScriptIdentStart(static_cast<unsigned char>(part[0])))
+        {
+            return false;
+        }
+        for (size_t i = 1; i < part.size(); ++i)
+        {
+            if (!IsScriptIdentChar(static_cast<unsigned char>(part[i])))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    const std::string_view nsView(val.data(), sep);
+    const std::string_view fnView(val.data() + sep + 2, val.size() - (sep + 2));
+    if (!isValidIdent(nsView) || !isValidIdent(fnView))
+    {
+        return false;
+    }
+    outNs = ToLowerAscii(std::string(nsView));
+    return true;
+}
+
+std::unordered_set<std::string> CollectMapReferencedScriptNamespaces(
+    const std::vector<MapEntity> &entities)
+{
+    std::unordered_set<std::string> out;
+    std::string ns;
+    for (const MapEntity &ent : entities)
+    {
+        for (const auto &kv : ent.kv)
+        {
+            if (TryParseScriptNamespace(kv.second, ns))
+            {
+                out.insert(ns);
+            }
+        }
+    }
+    return out;
+}
+
+bool HasUnderscoreDelimitedToken(const std::string &haystack, const std::string &token)
+{
+    if (token.empty() || haystack.size() < token.size())
+    {
+        return false;
+    }
+    size_t pos = 0;
+    while ((pos = haystack.find(token, pos)) != std::string::npos)
+    {
+        const bool leftOk = (pos == 0 || haystack[pos - 1] == '_');
+        const size_t endPos = pos + token.size();
+        const bool rightOk = (endPos == haystack.size() || haystack[endPos] == '_');
+        if (leftOk && rightOk)
+        {
+            return true;
+        }
+        pos += 1;
+    }
+    return false;
+}
+
+bool ShouldScanScriptForMap(const std::string &scriptPath,
+                            const std::string &mapStem,
+                            const std::string &compactMapStem,
+                            const std::unordered_set<std::string> &referencedNamespaces)
+{
+    std::string lower = ToLowerAscii(NormalizeEditorAssetPath(scriptPath));
+    if (!EndsWithInsensitive(lower, ".script"))
+    {
+        return false;
+    }
+    lower.resize(lower.size() - 7u);
+    const size_t slash = lower.find_last_of('/');
+    const std::string scriptStem =
+        (slash != std::string::npos) ? lower.substr(slash + 1u) : lower;
+    if (scriptStem.empty())
+    {
+        return false;
+    }
+
+    for (const std::string &ns : referencedNamespaces)
+    {
+        if (scriptStem == ns ||
+            (scriptStem.size() > ns.size() &&
+             scriptStem.compare(0, ns.size(), ns) == 0 &&
+             scriptStem[ns.size()] == '_'))
+        {
+            return true;
+        }
+    }
+
+    if (mapStem.empty())
+    {
+        return false;
+    }
+
+    const std::string prefixed = "map_" + mapStem;
+    if (scriptStem == prefixed ||
+        (scriptStem.size() > prefixed.size() &&
+         scriptStem.compare(0, prefixed.size(), prefixed) == 0 &&
+         scriptStem[prefixed.size()] == '_'))
+    {
+        return true;
+    }
+
+    if (scriptStem.rfind("map_", 0) == 0 && !compactMapStem.empty())
+    {
+        const std::string afterMap = scriptStem.substr(4u);
+        if (StripUnderscores(afterMap) == compactMapStem)
+        {
+            return true;
+        }
+        if (afterMap.size() > compactMapStem.size() &&
+            afterMap.compare(0, compactMapStem.size(), compactMapStem) == 0 &&
+            afterMap[compactMapStem.size()] == '_')
+        {
+            return true;
+        }
+    }
+
+    if (scriptStem.rfind("ai_", 0) == 0)
+    {
+        if (HasUnderscoreDelimitedToken(scriptStem, mapStem) ||
+            (!compactMapStem.empty() && HasUnderscoreDelimitedToken(scriptStem, compactMapStem)))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool IsTargetLinkKey(const std::string &key)
@@ -1835,16 +2082,64 @@ std::string ReplaceProcOrBspWithScript(const std::string &path)
 }
 
 std::unordered_set<std::string> CollectScriptReferencedEntityNames(
-    const std::string &sourceName, const EditorSceneLoadOptions &options)
+    const std::string &sourceName, const std::vector<MapEntity> &entities,
+    const EditorSceneLoadOptions &options)
 {
     std::unordered_set<std::string> out;
+    std::unordered_set<std::string> visited;
+    std::vector<std::string> pendingVfsPaths;
+    std::vector<std::string> includesScratch;
     std::vector<uint8_t> bytes;
+
+    auto enqueueVfs = [&](const std::string &rawPath) {
+        const std::string norm = ToLowerAscii(NormalizeEditorAssetPath(rawPath));
+        if (!norm.empty() && visited.insert(norm).second)
+        {
+            pendingVfsPaths.push_back(norm);
+        }
+    };
+
+    auto scanBytes = [&](const std::vector<uint8_t> &buf) {
+        if (buf.empty())
+        {
+            return;
+        }
+        includesScratch.clear();
+        ScanScriptEntityTokens(buf, out, &includesScratch);
+        for (const std::string &inc : includesScratch)
+        {
+            enqueueVfs(inc);
+        }
+    };
+
+    // 1. Companion <map>.script (VFS path, maps/ suffix if absolute disk path, or disk file).
     const std::string companion = NormalizeEditorAssetPath(ReplaceProcOrBspWithScript(sourceName));
-    if (!companion.empty() && options.assets && options.assets->ReadFile(companion, bytes))
+    bool loadedCompanion = false;
+    if (!companion.empty() && options.assets)
     {
-        ScanScriptEntityTokens(bytes, out);
+        if (options.assets->ReadFile(companion, bytes))
+        {
+            visited.insert(ToLowerAscii(companion));
+            scanBytes(bytes);
+            loadedCompanion = true;
+        }
+        else
+        {
+            const std::string lowerComp = ToLowerAscii(companion);
+            const size_t mapsPos = lowerComp.rfind("maps/");
+            if (mapsPos != std::string::npos)
+            {
+                const std::string relComp = companion.substr(mapsPos);
+                if (options.assets->ReadFile(relComp, bytes))
+                {
+                    visited.insert(ToLowerAscii(relComp));
+                    scanBytes(bytes);
+                    loadedCompanion = true;
+                }
+            }
+        }
     }
-    else
+    if (!loadedCompanion)
     {
         const std::string diskScript = ReplaceProcOrBspWithScript(sourceName);
         std::error_code ec;
@@ -1860,22 +2155,38 @@ std::unordered_set<std::string> CollectScriptReferencedEntityNames(
                     f.seekg(0, std::ios::beg);
                     if (f.read(reinterpret_cast<char *>(bytes.data()), sz))
                     {
-                        ScanScriptEntityTokens(bytes, out);
+                        scanBytes(bytes);
                     }
                 }
             }
         }
     }
 
+    // 2. Narrowed map-relevant script/*.script files plus their transitive #includes.
     if (options.assets)
     {
+        const std::string mapStem = ExtractMapStem(sourceName);
+        const std::string compactMapStem = StripUnderscores(mapStem);
+        const std::unordered_set<std::string> referencedNamespaces =
+            CollectMapReferencedScriptNamespaces(entities);
+
         std::vector<EditorAssetCatalogEntry> scriptFiles;
         options.assets->ListFilesWithPrefixAndExtension("script/", ".script", scriptFiles);
         for (const EditorAssetCatalogEntry &entry : scriptFiles)
         {
-            if (options.assets->ReadFile(entry.path, bytes) && !bytes.empty())
+            if (ShouldScanScriptForMap(entry.path, mapStem, compactMapStem, referencedNamespaces))
             {
-                ScanScriptEntityTokens(bytes, out);
+                enqueueVfs(entry.path);
+            }
+        }
+
+        while (!pendingVfsPaths.empty())
+        {
+            const std::string path = std::move(pendingVfsPaths.back());
+            pendingVfsPaths.pop_back();
+            if (options.assets->ReadFile(path, bytes) && !bytes.empty())
+            {
+                scanBytes(bytes);
             }
         }
     }
@@ -1982,7 +2293,7 @@ void BakeStaticMapEntities(
     if (!includeAllInline)
     {
         targetedNames = CollectTargetedEntityNames(entities);
-        scriptNames = CollectScriptReferencedEntityNames(sourceName, options);
+        scriptNames = CollectScriptReferencedEntityNames(sourceName, entities, options);
     }
 
     std::unordered_map<std::string, D3ParsedModel> cachedModels;
@@ -2330,19 +2641,206 @@ bool IsBakedD3EntityMatch(const std::vector<D3BakedStaticEntity> &candidates,
 namespace
 {
 
-bool RayIntersectsSurfaceAabb(const float origin[3], const float invDir[3],
-                              const D3SurfaceAabb &box, float maxT)
+static_assert(sizeof(D3BvhNode) == 32u);
+
+constexpr uint32_t kBvhLeafMaxTris = 4u;
+constexpr uint32_t kBvhMaxDepth = 60u;
+constexpr size_t kBvhNumBins = 8u;
+constexpr float kBvhTriPad = 1e-3f;
+
+struct BvhTriBuildInfo
 {
-    if (!box.valid)
+    float bmin[3] = { 0.0f, 0.0f, 0.0f };
+    float bmax[3] = { 0.0f, 0.0f, 0.0f };
+    float centroid[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+struct BvhSahBin
+{
+    float bmin[3] = { 1e30f, 1e30f, 1e30f };
+    float bmax[3] = { -1e30f, -1e30f, -1e30f };
+    uint32_t count = 0u;
+};
+
+float HalfSurfaceArea(const float bmin[3], const float bmax[3])
+{
+    const float dx = std::max(0.0f, bmax[0] - bmin[0]);
+    const float dy = std::max(0.0f, bmax[1] - bmin[1]);
+    const float dz = std::max(0.0f, bmax[2] - bmin[2]);
+    return dx * dy + dy * dz + dz * dx;
+}
+
+void ExpandBounds(float bmin[3], float bmax[3], const float addMin[3], const float addMax[3])
+{
+    for (int a = 0; a < 3; ++a)
     {
-        return false;
+        bmin[a] = std::min(bmin[a], addMin[a]);
+        bmax[a] = std::max(bmax[a], addMax[a]);
     }
+}
+
+void BuildBvhNode(std::vector<D3BvhNode> &nodes,
+                  const std::vector<BvhTriBuildInfo> &triInfos,
+                  std::vector<uint32_t> &primIndices,
+                  uint32_t nodeIdx,
+                  uint32_t first,
+                  uint32_t count,
+                  uint32_t depth)
+{
+    float nodeMin[3] = { 1e30f, 1e30f, 1e30f };
+    float nodeMax[3] = { -1e30f, -1e30f, -1e30f };
+    float centMin[3] = { 1e30f, 1e30f, 1e30f };
+    float centMax[3] = { -1e30f, -1e30f, -1e30f };
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        const BvhTriBuildInfo &tb = triInfos[primIndices[first + i]];
+        ExpandBounds(nodeMin, nodeMax, tb.bmin, tb.bmax);
+        for (int a = 0; a < 3; ++a)
+        {
+            centMin[a] = std::min(centMin[a], tb.centroid[a]);
+            centMax[a] = std::max(centMax[a], tb.centroid[a]);
+        }
+    }
+
+    std::memcpy(nodes[nodeIdx].bmin, nodeMin, sizeof(nodeMin));
+    std::memcpy(nodes[nodeIdx].bmax, nodeMax, sizeof(nodeMax));
+
+    if (count <= kBvhLeafMaxTris || depth >= kBvhMaxDepth)
+    {
+        nodes[nodeIdx].leftFirst = first;
+        nodes[nodeIdx].triCount = count;
+        return;
+    }
+
+    const float parentArea = HalfSurfaceArea(nodeMin, nodeMax);
+    const float leafCost = (parentArea > 1e-12f) ? (parentArea * static_cast<float>(count)) : 1e30f;
+
+    int bestAxis = -1;
+    float bestSplitPos = 0.0f;
+    float bestCost = 1e30f;
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const float extent = centMax[axis] - centMin[axis];
+        if (extent <= 1e-5f)
+        {
+            continue;
+        }
+
+        BvhSahBin bins[kBvhNumBins]{};
+        const float scale = static_cast<float>(kBvhNumBins) / extent;
+        for (uint32_t i = 0u; i < count; ++i)
+        {
+            const BvhTriBuildInfo &tb = triInfos[primIndices[first + i]];
+            size_t bIdx = static_cast<size_t>((tb.centroid[axis] - centMin[axis]) * scale);
+            if (bIdx >= kBvhNumBins)
+            {
+                bIdx = kBvhNumBins - 1u;
+            }
+            ++bins[bIdx].count;
+            ExpandBounds(bins[bIdx].bmin, bins[bIdx].bmax, tb.bmin, tb.bmax);
+        }
+
+        float rightMin[kBvhNumBins - 1][3];
+        float rightMax[kBvhNumBins - 1][3];
+        uint32_t rightCounts[kBvhNumBins - 1]{};
+        float rMin[3] = { 1e30f, 1e30f, 1e30f };
+        float rMax[3] = { -1e30f, -1e30f, -1e30f };
+        uint32_t rCount = 0u;
+        for (int b = static_cast<int>(kBvhNumBins) - 1; b >= 1; --b)
+        {
+            if (bins[b].count > 0u)
+            {
+                ExpandBounds(rMin, rMax, bins[b].bmin, bins[b].bmax);
+                rCount += bins[b].count;
+            }
+            std::memcpy(rightMin[b - 1], rMin, sizeof(rMin));
+            std::memcpy(rightMax[b - 1], rMax, sizeof(rMax));
+            rightCounts[b - 1] = rCount;
+        }
+
+        float lMin[3] = { 1e30f, 1e30f, 1e30f };
+        float lMax[3] = { -1e30f, -1e30f, -1e30f };
+        uint32_t lCount = 0u;
+        const float binWidth = extent / static_cast<float>(kBvhNumBins);
+        for (size_t b = 0u; b + 1u < kBvhNumBins; ++b)
+        {
+            if (bins[b].count > 0u)
+            {
+                ExpandBounds(lMin, lMax, bins[b].bmin, bins[b].bmax);
+                lCount += bins[b].count;
+            }
+            const uint32_t rc = rightCounts[b];
+            if (lCount == 0u || rc == 0u)
+            {
+                continue;
+            }
+            const float cost = 0.125f * parentArea +
+                               HalfSurfaceArea(lMin, lMax) * static_cast<float>(lCount) +
+                               HalfSurfaceArea(rightMin[b], rightMax[b]) * static_cast<float>(rc);
+            if (cost < bestCost)
+            {
+                bestCost = cost;
+                bestAxis = axis;
+                bestSplitPos = centMin[axis] + static_cast<float>(b + 1u) * binWidth;
+            }
+        }
+    }
+
+    uint32_t leftCount = 0u;
+    if (bestAxis >= 0 && (count > 16u || bestCost < leafCost))
+    {
+        auto midIt = std::partition(
+            primIndices.begin() + first,
+            primIndices.begin() + first + count,
+            [&](uint32_t pi) { return triInfos[pi].centroid[bestAxis] < bestSplitPos; });
+        leftCount = static_cast<uint32_t>(midIt - (primIndices.begin() + first));
+    }
+    else if (count <= 16u)
+    {
+        nodes[nodeIdx].leftFirst = first;
+        nodes[nodeIdx].triCount = count;
+        return;
+    }
+
+    if (leftCount == 0u || leftCount == count)
+    {
+        if (count <= 16u)
+        {
+            nodes[nodeIdx].leftFirst = first;
+            nodes[nodeIdx].triCount = count;
+            return;
+        }
+        leftCount = count / 2u;
+    }
+
+    const uint32_t leftIdx = static_cast<uint32_t>(nodes.size());
+    nodes.resize(static_cast<size_t>(leftIdx) + 2u);
+    nodes[nodeIdx].leftFirst = leftIdx;
+    nodes[nodeIdx].triCount = 0u;
+
+    BuildBvhNode(nodes, triInfos, primIndices, leftIdx, first, leftCount, depth + 1u);
+    BuildBvhNode(nodes, triInfos, primIndices, leftIdx + 1u, first + leftCount, count - leftCount,
+                 depth + 1u);
+}
+
+bool RayIntersectsBvhNode(const float origin[3], const float rd[3], const float invDir[3],
+                          const D3BvhNode &node, float maxT, float &outTNear)
+{
     float tmin = 0.0f;
     float tmax = maxT;
     for (int a = 0; a < 3; ++a)
     {
-        const float t1 = (box.bmin[a] - origin[a]) * invDir[a];
-        const float t2 = (box.bmax[a] - origin[a]) * invDir[a];
+        if (std::fabs(rd[a]) <= 1e-8f)
+        {
+            if (origin[a] < node.bmin[a] || origin[a] > node.bmax[a])
+            {
+                return false;
+            }
+            continue;
+        }
+        const float t1 = (node.bmin[a] - origin[a]) * invDir[a];
+        const float t2 = (node.bmax[a] - origin[a]) * invDir[a];
         const float tLo = std::min(t1, t2);
         const float tHi = std::max(t1, t2);
         tmin = std::max(tmin, tLo);
@@ -2352,7 +2850,111 @@ bool RayIntersectsSurfaceAabb(const float origin[3], const float invDir[3],
             return false;
         }
     }
-    return tmax >= 0.0f;
+    if (tmax < 0.0f)
+    {
+        return false;
+    }
+    outTNear = tmin;
+    return true;
+}
+
+bool IntersectRayTriangle(const float origin[3], const float rd[3], const float v0[3],
+                          const float e1[3], const float e2[3], float bestT, bool foundHit,
+                          float &outT)
+{
+    float h[3]{};
+    Cross3(rd, e2, h);
+    const float a = Dot3(e1, h);
+    if (std::fabs(a) < 1e-6f)
+    {
+        return false;
+    }
+    const float f = 1.0f / a;
+    const float s[3] = {
+        origin[0] - v0[0],
+        origin[1] - v0[1],
+        origin[2] - v0[2],
+    };
+    const float u = f * Dot3(s, h);
+    if (u < 0.0f || u > 1.0f)
+    {
+        return false;
+    }
+    float q[3]{};
+    Cross3(s, e1, q);
+    const float v = f * Dot3(rd, q);
+    if (v < 0.0f || (u + v) > 1.0f)
+    {
+        return false;
+    }
+    const float t = f * Dot3(e2, q);
+    if (t <= 0.01f || t > bestT || (t == bestT && !foundHit))
+    {
+        return false;
+    }
+    outT = t;
+    return true;
+}
+
+int32_t LeafClusterOrNeg(const EditorScene &scene, int32_t leaf)
+{
+    if (leaf < 0 || static_cast<size_t>(leaf) >= scene.worldClusters.leafCluster.size())
+    {
+        return -1;
+    }
+    return static_cast<int32_t>(scene.worldClusters.leafCluster[static_cast<size_t>(leaf)]);
+}
+
+void PopulateD3ProbeHit(const EditorScene &scene, const float originUnits[3], const float rd[3],
+                        float t, uint32_t surfaceIndex, const float e1[3], const float e2[3],
+                        bool skipLeafLookup, D3SceneProbeHit &outHit)
+{
+    outHit.hit = true;
+    outHit.distanceUnits = t;
+    outHit.hitPoint[0] = originUnits[0] + rd[0] * t;
+    outHit.hitPoint[1] = originUnits[1] + rd[1] * t;
+    outHit.hitPoint[2] = originUnits[2] + rd[2] * t;
+
+    float gn[3]{};
+    Cross3(e1, e2, gn);
+    Normalize3(gn);
+    if (Dot3(gn, rd) > 0.0f)
+    {
+        gn[0] = -gn[0];
+        gn[1] = -gn[1];
+        gn[2] = -gn[2];
+    }
+    outHit.hitNormal[0] = gn[0];
+    outHit.hitNormal[1] = gn[1];
+    outHit.hitNormal[2] = gn[2];
+    outHit.surfaceIndex = surfaceIndex;
+
+    const EditorSurface &surf = scene.surfaces[surfaceIndex];
+    outHit.textureName = surf.textureName;
+    outHit.isSky = (surf.kind == EditorSurfaceKind::Sky);
+    outHit.isWater = (surf.kind == EditorSurfaceKind::Water ||
+                      surf.kind == EditorSurfaceKind::Slime ||
+                      surf.kind == EditorSurfaceKind::Lava);
+    outHit.isAlphaTested = (surf.kind == EditorSurfaceKind::Fence);
+    const std::string lowerTex = ToLowerAscii(surf.textureName);
+    outHit.isGlass = (surf.kind == EditorSurfaceKind::Teleport ||
+                      lowerTex.find("glass") != std::string::npos ||
+                      lowerTex.find("window") != std::string::npos);
+    outHit.isEmissive =
+        (surf.texture >= 0 && static_cast<size_t>(surf.texture) < scene.textures.size())
+            ? scene.textures[static_cast<size_t>(surf.texture)].isEmissiveShader
+            : false;
+
+    if (!skipLeafLookup)
+    {
+        const float pushed[3] = {
+            outHit.hitPoint[0] + outHit.hitNormal[0] * 0.5f,
+            outHit.hitPoint[1] + outHit.hitNormal[1] * 0.5f,
+            outHit.hitPoint[2] + outHit.hitNormal[2] * 0.5f,
+        };
+        outHit.hitLeaf = FindEditorSceneLeafAtPoint(scene, pushed);
+        outHit.hitCluster = LeafClusterOrNeg(scene, outHit.hitLeaf);
+    }
 }
 
 bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAccelerator *accel,
@@ -2378,34 +2980,198 @@ bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAcceler
         (std::fabs(rd[2]) > 1e-8f) ? (1.0f / rd[2]) : ((rd[2] < 0.0f) ? -1e8f : 1e8f),
     };
 
-    auto leafClusterOrNeg = [&](int32_t leaf) -> int32_t {
-        if (leaf < 0 || static_cast<size_t>(leaf) >= scene.worldClusters.leafCluster.size())
-        {
-            return -1;
-        }
-        return static_cast<int32_t>(scene.worldClusters.leafCluster[static_cast<size_t>(leaf)]);
-    };
-
     if (!skipLeafLookup)
     {
         outHit.camLeaf = FindEditorSceneLeafAtPoint(scene, originUnits);
-        outHit.camCluster = leafClusterOrNeg(outHit.camLeaf);
+        outHit.camCluster = LeafClusterOrNeg(scene, outHit.camLeaf);
     }
 
-    const bool useAccel =
-        accel && accel->surfacesPtr == scene.surfaces.data() &&
-        accel->surfaceCount == scene.surfaces.size() &&
-        accel->surfaceAabbs.size() == scene.surfaces.size();
+    bool useAccel = false;
+    if (accel && accel->built && accel->surfacesPtr == scene.surfaces.data() &&
+        accel->surfaceCount == scene.surfaces.size())
+    {
+        size_t totalIndices = 0u;
+        for (const EditorSurface &surf : scene.surfaces)
+        {
+            totalIndices += surf.indices.size();
+        }
+        useAccel = (totalIndices == accel->totalIndexCount);
+    }
 
     float bestT = maxDistUnits;
+    uint32_t bestSurfIdx = 0u;
+    float bestE1[3] = { 0.0f, 0.0f, 0.0f };
+    float bestE2[3] = { 0.0f, 0.0f, 0.0f };
+    bool foundHit = false;
+
+    if (useAccel)
+    {
+        if (accel->nodes.empty())
+        {
+            return false;
+        }
+        float rootTNear = 0.0f;
+        if (!RayIntersectsBvhNode(originUnits, rd, invDir, accel->nodes[0], maxDistUnits, rootTNear))
+        {
+            return false;
+        }
+
+        struct BvhStackEntry
+        {
+            uint32_t nodeIdx;
+            float tNear;
+        };
+        BvhStackEntry stack[64];
+        int sp = 0;
+
+        uint32_t nodeIdx = 0u;
+        for (;;)
+        {
+            const D3BvhNode &node = accel->nodes[nodeIdx];
+            if (node.triCount > 0u)
+            {
+                const uint32_t end = node.leftFirst + node.triCount;
+                for (uint32_t ti = node.leftFirst; ti < end; ++ti)
+                {
+                    const D3BvhTriangle &tri = accel->triangles[ti];
+                    float t = 0.0f;
+                    if (IntersectRayTriangle(originUnits, rd, tri.v0, tri.e1, tri.e2,
+                                             bestT, foundHit, t))
+                    {
+                        if (t < bestT || !foundHit || tri.surfaceIndex < bestSurfIdx)
+                        {
+                            bestT = t;
+                            bestSurfIdx = tri.surfaceIndex;
+                            std::memcpy(bestE1, tri.e1, sizeof(bestE1));
+                            std::memcpy(bestE2, tri.e2, sizeof(bestE2));
+                            foundHit = true;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const uint32_t leftIdx = node.leftFirst;
+                const uint32_t rightIdx = node.leftFirst + 1u;
+                float leftTNear = 0.0f;
+                float rightTNear = 0.0f;
+                const bool hitLeft = RayIntersectsBvhNode(
+                    originUnits, rd, invDir, accel->nodes[leftIdx], bestT, leftTNear);
+                const bool hitRight = RayIntersectsBvhNode(
+                    originUnits, rd, invDir, accel->nodes[rightIdx], bestT, rightTNear);
+
+                if (hitLeft && hitRight)
+                {
+                    uint32_t nearChild = leftIdx;
+                    uint32_t farChild = rightIdx;
+                    float farTNear = rightTNear;
+                    if (rightTNear < leftTNear)
+                    {
+                        nearChild = rightIdx;
+                        farChild = leftIdx;
+                        farTNear = leftTNear;
+                    }
+                    if (sp < 64)
+                    {
+                        stack[sp++] = BvhStackEntry{ farChild, farTNear };
+                    }
+                    nodeIdx = nearChild;
+                    continue;
+                }
+                if (hitLeft || hitRight)
+                {
+                    nodeIdx = hitLeft ? leftIdx : rightIdx;
+                    continue;
+                }
+            }
+
+            bool popped = false;
+            while (sp > 0)
+            {
+                const BvhStackEntry entry = stack[--sp];
+                if (entry.tNear <= bestT)
+                {
+                    nodeIdx = entry.nodeIdx;
+                    popped = true;
+                    break;
+                }
+            }
+            if (!popped)
+            {
+                break;
+            }
+        }
+    }
+    else
+    {
+        for (size_t sIdx = 0; sIdx < scene.surfaces.size(); ++sIdx)
+        {
+            const EditorSurface &surf = scene.surfaces[sIdx];
+            if (surf.isOverlayOnly)
+            {
+                continue;
+            }
+            const size_t nVerts = surf.vertices.size();
+            const size_t nIdx = surf.indices.size();
+            for (size_t k = 0; k + 2 < nIdx; k += 3)
+            {
+                const uint32_t i0 = surf.indices[k + 0];
+                const uint32_t i1 = surf.indices[k + 1];
+                const uint32_t i2 = surf.indices[k + 2];
+                if (i0 >= nVerts || i1 >= nVerts || i2 >= nVerts)
+                {
+                    continue;
+                }
+                const float *v0 = surf.vertices[i0].position;
+                const float *v1 = surf.vertices[i1].position;
+                const float *v2 = surf.vertices[i2].position;
+                const float e1[3] = { v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2] };
+                const float e2[3] = { v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2] };
+
+                float t = 0.0f;
+                if (IntersectRayTriangle(originUnits, rd, v0, e1, e2, bestT, foundHit, t))
+                {
+                    if (t < bestT || !foundHit || static_cast<uint32_t>(sIdx) < bestSurfIdx)
+                    {
+                        bestT = t;
+                        bestSurfIdx = static_cast<uint32_t>(sIdx);
+                        std::memcpy(bestE1, e1, sizeof(bestE1));
+                        std::memcpy(bestE2, e2, sizeof(bestE2));
+                        foundHit = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!foundHit)
+    {
+        return false;
+    }
+
+    PopulateD3ProbeHit(scene, originUnits, rd, bestT, bestSurfIdx, bestE1, bestE2,
+                       skipLeafLookup, outHit);
+    return true;
+}
+
+} // namespace
+
+void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator &outAccel)
+{
+    outAccel.surfacesPtr = scene.surfaces.data();
+    outAccel.surfaceCount = scene.surfaces.size();
+    outAccel.totalIndexCount = 0u;
+    outAccel.nodes.clear();
+    outAccel.triangles.clear();
+    outAccel.built = true;
+
+    std::vector<D3BvhTriangle> rawTris;
+    std::vector<BvhTriBuildInfo> triInfos;
     for (size_t sIdx = 0; sIdx < scene.surfaces.size(); ++sIdx)
     {
         const EditorSurface &surf = scene.surfaces[sIdx];
+        outAccel.totalIndexCount += surf.indices.size();
         if (surf.isOverlayOnly)
-        {
-            continue;
-        }
-        if (useAccel && !RayIntersectsSurfaceAabb(originUnits, invDir, accel->surfaceAabbs[sIdx], bestT))
         {
             continue;
         }
@@ -2423,130 +3189,57 @@ bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAcceler
             const float *v0 = surf.vertices[i0].position;
             const float *v1 = surf.vertices[i1].position;
             const float *v2 = surf.vertices[i2].position;
-
-            const float e1[3] = { v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2] };
-            const float e2[3] = { v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2] };
-
-            float h[3]{};
-            Cross3(rd, e2, h);
-            const float a = Dot3(e1, h);
-            if (std::fabs(a) < 1e-6f)
-            {
-                continue;
-            }
-            const float f = 1.0f / a;
-            const float s[3] = {
-                originUnits[0] - v0[0],
-                originUnits[1] - v0[1],
-                originUnits[2] - v0[2],
-            };
-            const float u = f * Dot3(s, h);
-            if (u < 0.0f || u > 1.0f)
-            {
-                continue;
-            }
-            float q[3]{};
-            Cross3(s, e1, q);
-            const float v = f * Dot3(rd, q);
-            if (v < 0.0f || (u + v) > 1.0f)
-            {
-                continue;
-            }
-            const float t = f * Dot3(e2, q);
-            if (t <= 0.01f || t >= bestT)
+            if (!std::isfinite(v0[0]) || !std::isfinite(v0[1]) || !std::isfinite(v0[2]) ||
+                !std::isfinite(v1[0]) || !std::isfinite(v1[1]) || !std::isfinite(v1[2]) ||
+                !std::isfinite(v2[0]) || !std::isfinite(v2[1]) || !std::isfinite(v2[2]))
             {
                 continue;
             }
 
-            bestT = t;
-            outHit.hit = true;
-            outHit.distanceUnits = t;
-            outHit.hitPoint[0] = originUnits[0] + rd[0] * t;
-            outHit.hitPoint[1] = originUnits[1] + rd[1] * t;
-            outHit.hitPoint[2] = originUnits[2] + rd[2] * t;
+            D3BvhTriangle tri{};
+            std::memcpy(tri.v0, v0, sizeof(tri.v0));
+            tri.e1[0] = v1[0] - v0[0];
+            tri.e1[1] = v1[1] - v0[1];
+            tri.e1[2] = v1[2] - v0[2];
+            tri.e2[0] = v2[0] - v0[0];
+            tri.e2[1] = v2[1] - v0[1];
+            tri.e2[2] = v2[2] - v0[2];
+            tri.surfaceIndex = static_cast<uint32_t>(sIdx);
+            rawTris.push_back(tri);
 
-            float gn[3]{};
-            Cross3(e1, e2, gn);
-            Normalize3(gn);
-            if (Dot3(gn, rd) > 0.0f)
-            {
-                gn[0] = -gn[0];
-                gn[1] = -gn[1];
-                gn[2] = -gn[2];
-            }
-            outHit.hitNormal[0] = gn[0];
-            outHit.hitNormal[1] = gn[1];
-            outHit.hitNormal[2] = gn[2];
-            outHit.surfaceIndex = sIdx;
-            outHit.textureName = surf.textureName;
-            outHit.isSky = (surf.kind == EditorSurfaceKind::Sky);
-            outHit.isWater = (surf.kind == EditorSurfaceKind::Water ||
-                              surf.kind == EditorSurfaceKind::Slime ||
-                              surf.kind == EditorSurfaceKind::Lava);
-            outHit.isAlphaTested = (surf.kind == EditorSurfaceKind::Fence);
-            const std::string lowerTex = ToLowerAscii(surf.textureName);
-            outHit.isGlass = (surf.kind == EditorSurfaceKind::Teleport ||
-                              lowerTex.find("glass") != std::string::npos ||
-                              lowerTex.find("window") != std::string::npos);
-            outHit.isEmissive =
-                (surf.texture >= 0 && static_cast<size_t>(surf.texture) < scene.textures.size())
-                    ? scene.textures[static_cast<size_t>(surf.texture)].isEmissiveShader
-                    : false;
-        }
-    }
-
-    if (!outHit.hit)
-    {
-        return false;
-    }
-
-    if (!skipLeafLookup)
-    {
-        const float pushed[3] = {
-            outHit.hitPoint[0] + outHit.hitNormal[0] * 0.5f,
-            outHit.hitPoint[1] + outHit.hitNormal[1] * 0.5f,
-            outHit.hitPoint[2] + outHit.hitNormal[2] * 0.5f,
-        };
-        outHit.hitLeaf = FindEditorSceneLeafAtPoint(scene, pushed);
-        outHit.hitCluster = leafClusterOrNeg(outHit.hitLeaf);
-    }
-    return true;
-}
-
-} // namespace
-
-void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator &outAccel)
-{
-    outAccel.surfacesPtr = scene.surfaces.data();
-    outAccel.surfaceCount = scene.surfaces.size();
-    outAccel.surfaceAabbs.resize(scene.surfaces.size());
-
-    for (size_t i = 0; i < scene.surfaces.size(); ++i)
-    {
-        D3SurfaceAabb box;
-        box.bmin[0] = box.bmin[1] = box.bmin[2] = 1e30f;
-        box.bmax[0] = box.bmax[1] = box.bmax[2] = -1e30f;
-        const EditorSurface &surf = scene.surfaces[i];
-        if (surf.isOverlayOnly)
-        {
-            outAccel.surfaceAabbs[i] = box;
-            continue;
-        }
-        for (const QrVertex &v : surf.vertices)
-        {
-            if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) ||
-                !std::isfinite(v.position[2]))
-            {
-                continue;
-            }
-            box.valid = true;
+            BvhTriBuildInfo info{};
             for (int a = 0; a < 3; ++a)
             {
-                box.bmin[a] = std::min(box.bmin[a], v.position[a] - 0.1f);
-                box.bmax[a] = std::max(box.bmax[a], v.position[a] + 0.1f);
+                const float lo = std::min(v0[a], std::min(v1[a], v2[a]));
+                const float hi = std::max(v0[a], std::max(v1[a], v2[a]));
+                info.bmin[a] = lo - kBvhTriPad;
+                info.bmax[a] = hi + kBvhTriPad;
+                info.centroid[a] = 0.5f * (lo + hi);
             }
+            triInfos.push_back(info);
         }
-        outAccel.surfaceAabbs[i] = box;
+    }
+
+    if (rawTris.empty())
+    {
+        return;
+    }
+
+    std::vector<uint32_t> primIndices(rawTris.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(rawTris.size()); ++i)
+    {
+        primIndices[i] = i;
+    }
+
+    outAccel.nodes.reserve(rawTris.size() * 2u);
+    outAccel.nodes.emplace_back();
+    BuildBvhNode(outAccel.nodes, triInfos, primIndices, 0u, 0u,
+                 static_cast<uint32_t>(primIndices.size()), 0u);
+
+    outAccel.triangles.resize(primIndices.size());
+    for (size_t i = 0; i < primIndices.size(); ++i)
+    {
+        outAccel.triangles[i] = rawTris[primIndices[i]];
     }
 }
 
