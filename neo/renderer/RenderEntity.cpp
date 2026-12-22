@@ -28,7 +28,14 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "sys/platform.h"
 
+#include <atomic>
+#include <cstdint>
+
 #include "renderer/tr_local.h"
+
+namespace {
+std::atomic<uint64_t> s_nextQrayLightSerial{ 0 };
+}
 
 idRenderEntityLocal::idRenderEntityLocal() {
 	memset( &parms, 0, sizeof( parms ) );
@@ -87,6 +94,7 @@ idRenderLightLocal::idRenderLightLocal() {
 	lightHasMoved			= false;
 	world					= NULL;
 	index					= 0;
+	qrayUniqueId			= 0x5000000000000000ull | (++s_nextQrayLightSerial);
 	areaNum					= 0;
 	lastModifiedFrameNum	= 0;
 	archived				= false;

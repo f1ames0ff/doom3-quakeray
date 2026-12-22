@@ -127,6 +127,13 @@ static SDL_GLContext context = NULL;
 SDL_Window *Sys_GetQraySdlWindow(void) {
 	return window;
 }
+
+bool Sys_HasQrayFocus(void) {
+	if (!window) {
+		return true;
+	}
+	return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+}
 #endif
 #else
 static SDL_Surface *window = NULL;
@@ -1474,6 +1481,11 @@ void GLimp_UpdateWindowSize()
 
   #if SDL_VERSION_ATLEAST(3, 0, 0)
 	SDL_GetWindowSizeInPixels( window, &glConfig.vidWidth, &glConfig.vidHeight );
+#ifdef D3_QUAKERAY
+	if ( R_UseQuakeRay() && glConfig.vidWidth > 1 ) {
+		glConfig.vidWidth &= ~1;
+	}
+#endif
 
 	const SDL_DisplayMode* fullscreenMode = SDL_GetWindowFullscreenMode( window );
 	if ( (winFlags & SDL_WINDOW_FULLSCREEN) != 0 && fullscreenMode != NULL) {
@@ -1486,6 +1498,14 @@ void GLimp_UpdateWindowSize()
 		SDL_Vulkan_GetDrawableSize( window, &glConfig.vidWidth, &glConfig.vidHeight );
 		if ( glConfig.vidWidth <= 0 || glConfig.vidHeight <= 0 ) {
 			SDL_GetWindowSize( window, &glConfig.vidWidth, &glConfig.vidHeight );
+		}
+		if ( glConfig.vidWidth < 2 ) {
+			glConfig.vidWidth = 2;
+		} else {
+			glConfig.vidWidth &= ~1;
+		}
+		if ( glConfig.vidHeight < 1 ) {
+			glConfig.vidHeight = 1;
 		}
 	} else
 #endif

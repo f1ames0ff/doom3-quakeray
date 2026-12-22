@@ -70,6 +70,9 @@ idCVar r_qrayModelsPath("r_qrayModelsPath", "", CVAR_RENDERER,
                         "Optional override path to qray.models.yaml");
 idCVar r_qrayConfigPath("r_qrayConfigPath", "", CVAR_RENDERER,
                         "Optional override path to qray config file");
+idCVar r_qrayCameraMedia("r_qrayCameraMedia", "-1", CVAR_RENDERER | CVAR_INTEGER,
+                         "Game-published camera liquid media (-1=volume probe, 0=vacuum, 1=water, 2=acid)",
+                         -1, 2);
 
 namespace
 {
@@ -1211,6 +1214,7 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     }
     DestroySkyCubemapResources(inst);
     ClearFogVolumesResources(inst);
+    r_qrayCameraMedia.SetInteger(-1);
 
     QrayBackend_ClearViewPose();
 
@@ -1965,6 +1969,85 @@ void QrayScene_SetMinLuminanceLiveOverride(bool active)
 const char *QrayScene_GetLoadedProcPath(void)
 {
     return g_loadedProcPath.c_str();
+}
+
+int QrayScene_QueryPointLiquidKind(const float posQu[3], float *outSurfaceZ)
+{
+    if (outSurfaceZ)
+    {
+        *outSurfaceZ = 0.0f;
+    }
+    if (!g_hasStaticScene || !posQu)
+    {
+        return 0;
+    }
+    if (g_runtime.mediumVolumesDirty &&
+        g_runtime.resolvedMediumVolumes.empty() && !g_runtime.scene.surfaces.empty())
+    {
+        BuildSceneMaterialMediumVolumes(g_runtime.scene, g_runtime.materials,
+                                        g_runtime.resolvedMediumVolumes);
+        g_runtime.mediumVolumesDirty = false;
+    }
+    int bestPriority = -1;
+    int bestKind = 0;
+    float bestTopZ = 0.0f;
+    for (const EditorResolvedMediumVolume &vol : g_runtime.resolvedMediumVolumes)
+    {
+        if (posQu[0] < vol.boundsMinUnits[0] || posQu[0] > vol.boundsMaxUnits[0] ||
+            posQu[1] < vol.boundsMinUnits[1] || posQu[1] > vol.boundsMaxUnits[1] ||
+            posQu[2] < vol.boundsMinUnits[2] || posQu[2] > vol.boundsMaxUnits[2])
+        {
+            continue;
+        }
+        int prio = 0;
+        int kind = 1;
+        if (vol.kind == EditorParticleMediumType::Lava)
+        {
+            prio = 20;
+            kind = 3;
+        }
+        else if (vol.kind == EditorParticleMediumType::Slime)
+        {
+            prio = 10;
+            kind = 2;
+        }
+        else if (vol.kind == EditorParticleMediumType::Custom)
+        {
+            prio = 5;
+            kind = 1;
+        }
+        if (prio > bestPriority)
+        {
+            bestPriority = prio;
+            bestKind = kind;
+            bestTopZ = vol.boundsMaxUnits[2];
+        }
+    }
+    if (bestKind != 0 && outSurfaceZ)
+    {
+        *outSurfaceZ = bestTopZ;
+    }
+    return bestKind;
+}
+
+int QrayScene_QueryCameraMediaType(const float eyePosQu[3])
+{
+    const int gameMedia = r_qrayCameraMedia.GetInteger();
+    if (gameMedia >= 0)
+    {
+        return gameMedia;
+    }
+    if (!g_hasStaticScene || !eyePosQu)
+    {
+        return static_cast<int>(QR_MEDIA_TYPE_VACUUM);
+    }
+    const int kind = QrayScene_QueryPointLiquidKind(eyePosQu, nullptr);
+    if (kind == 0)
+    {
+        return static_cast<int>(QR_MEDIA_TYPE_VACUUM);
+    }
+    return (kind == 1) ? static_cast<int>(QR_MEDIA_TYPE_WATER)
+                       : static_cast<int>(QR_MEDIA_TYPE_ACID);
 }
 
 bool QrayScene_HasAuthoredConfig(void)
