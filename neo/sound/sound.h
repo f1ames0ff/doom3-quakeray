@@ -108,6 +108,7 @@ public:
 	virtual const soundShaderParms_t *GetParms() const;
 	virtual int				GetNumSounds() const;
 	virtual const char *	GetSound( int index ) const;
+	int						GetQrayClass() const { return qrayClass; }
 
 	virtual bool			CheckShakesAndOgg( void ) const;
 
@@ -126,6 +127,7 @@ private:
 	idStr					desc;						// description
 	bool					errorDuringParse;
 	float					leadinVolume;				// allows light breaking leadin sounds to be much louder than the broken loop
+	int						qrayClass;					// 0=default, 1=heavy weapon, 2=explosion (non-virtual ABI-safe)
 
 	idSoundSample *	leadins[SOUND_MAX_LIST_WAVS];
 	int						numLeadins;

@@ -31,6 +31,10 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "sound/snd_local.h"
 
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+#include "renderer/qray/QrayAudio.h"
+#endif
+
 #define USE_SOUND_CACHE_ALLOCATOR
 
 #ifdef USE_SOUND_CACHE_ALLOCATOR
@@ -298,6 +302,7 @@ idSoundSample::idSoundSample() {
 	onDemand = false;
 	purged = false;
 	levelLoadReferenced = false;
+	qrayNormGain = 1.0f;
 }
 
 /*
@@ -371,6 +376,7 @@ void idSoundSample::MakeDefault( void ) {
 	}
 
 	defaultSound = true;
+	qrayNormGain = 1.0f;
 }
 
 /*
@@ -484,9 +490,16 @@ void idSoundSample::Load( void ) {
 	// optionally convert it to 22kHz to save memory
 	CheckForDownSample();
 
+	qrayNormGain = 1.0f;
+
 	// create hardware audio buffers
 	// PCM loads directly
 	if ( objectInfo.wFormatTag == WAVE_FORMAT_TAG_PCM ) {
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+		const int nCh = ( objectInfo.nChannels >= 2 ) ? 2 : 1;
+		qrayNormGain = QrayAudio_ComputeNormGainInt16(
+			(const short *)nonCacheData, objectSize / nCh, nCh, objectInfo.nSamplesPerSec );
+#endif
 		alGetError();
 		alGenBuffers( 1, &openalBuffer );
 		if ( alGetError() != AL_NO_ERROR )
@@ -548,6 +561,12 @@ void idSoundSample::Load( void ) {
 						}
 					}
 
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+					const int nCh = ( objectInfo.nChannels >= 2 ) ? 2 : 1;
+					qrayNormGain = QrayAudio_ComputeNormGainInt16(
+						(const short *)destData, objectSize / nCh, nCh, objectInfo.nSamplesPerSec );
+#endif
+
 					alGetError();
 					alBufferData( openalBuffer, objectInfo.nChannels==1?AL_FORMAT_MONO16:AL_FORMAT_STEREO16, destData, objectSize * sizeof( short ), objectInfo.nSamplesPerSec );
 					if ( alGetError() != AL_NO_ERROR ) {
@@ -561,6 +580,32 @@ void idSoundSample::Load( void ) {
 					idSampleDecoder::Free( decoder );
 				}
 			}
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+			else {
+				// Streaming OGG (> s_decompressionLimit): measure first 15s for consistent loudness.
+				const int nCh = ( objectInfo.nChannels >= 2 ) ? 2 : 1;
+				const int totalSamples44k = LengthIn44kHzSamples();
+				const int scanLimit44k = 44100 * 15 * nCh;
+				const int toScan44k = ( totalSamples44k < scanLimit44k ) ? totalSamples44k : scanLimit44k;
+				if ( toScan44k > 0 ) {
+					idSampleDecoder *decoder = idSampleDecoder::Alloc();
+					void *meter = QrayAudio_CreateLoudnessMeter( 44100, nCh );
+					const int kChunkFrames = 4096;
+					float *chunkBuf = (float *)soundCacheAllocator.Alloc( ( kChunkFrames * nCh + 1 ) * sizeof( float ) );
+					int offset44k = 0;
+					while ( offset44k < toScan44k ) {
+						int rem = toScan44k - offset44k;
+						int count = ( rem < kChunkFrames * nCh ) ? rem : ( kChunkFrames * nCh );
+						decoder->Decode( this, offset44k, count, chunkBuf );
+						QrayAudio_FeedLoudnessFloat32768( meter, chunkBuf, count / nCh );
+						offset44k += count;
+					}
+					soundCacheAllocator.Free( (byte *)chunkBuf );
+					qrayNormGain = QrayAudio_FinishLoudnessMeter( meter );
+					idSampleDecoder::Free( decoder );
+				}
+			}
+#endif
 		}
 	}
 

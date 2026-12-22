@@ -30,6 +30,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/FileSystem.h"
 
 #include "sound/snd_local.h"
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+#include "renderer/qray/QrayAudioClassify.h"
+#endif
 
 /*
 ===============
@@ -43,6 +46,7 @@ void idSoundShader::Init( void ) {
 	numEntries = 0;
 	numLeadins = 0;
 	leadinVolume = 0;
+	qrayClass = 0;
 	altSound = NULL;
 }
 
@@ -162,6 +166,10 @@ bool idSoundShader::ParseShader( idLexer &src ) {
 
 	speakerMask = 0;
 	altSound = NULL;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	qrayClass = 0;
+	bool qrayClassExplicit = false;
+#endif
 
 	for( i = 0; i < SOUND_MAX_LIST_WAVS; i++ ) {
 		leadins[i] = NULL;
@@ -260,6 +268,25 @@ bool idSoundShader::ParseShader( idLexer &src ) {
 				return false;
 			}
 		}
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+		// QuakeRay acoustic source class
+		else if ( !token.Icmp( "qrayClass" ) ) {
+			if ( !src.ExpectAnyToken( &token ) ) {
+				return false;
+			}
+			qrayClassExplicit = true;
+			if ( !token.Icmp( "default" ) ) {
+				qrayClass = 0;
+			} else if ( !token.Icmp( "heavy_weapon" ) || !token.Icmp( "heavy" ) ) {
+				qrayClass = 1;
+			} else if ( !token.Icmp( "explosion" ) || !token.Icmp( "explosive" ) ) {
+				qrayClass = 2;
+			} else {
+				src.Warning( "Unknown qrayClass '%s'", token.c_str() );
+				return false;
+			}
+		}
+#endif
 		// altSound
 		else if ( !token.Icmp( "altSound" ) ) {
 			if ( !src.ExpectAnyToken( &token ) ) {
@@ -364,6 +391,18 @@ bool idSoundShader::ParseShader( idLexer &src ) {
 	if ( parms.shakes > 0.0f ) {
 		CheckShakesAndOgg();
 	}
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	if ( !qrayClassExplicit ) {
+		const char *sampleName = NULL;
+		if ( numEntries > 0 && entries[0] ) {
+			sampleName = entries[0]->name.c_str();
+		} else if ( numLeadins > 0 && leadins[0] ) {
+			sampleName = leadins[0]->name.c_str();
+		}
+		qrayClass = QrayAudioClassifyShaderName( GetName(), sampleName );
+	}
+#endif
 
 	return true;
 }

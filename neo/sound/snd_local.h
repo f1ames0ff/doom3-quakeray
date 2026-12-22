@@ -507,6 +507,18 @@ public:
 													// it may go through a chain of portals.  If there
 													// is not an open-portal path, distance will be > maxDistance
 
+	int					portalBlockers;				// blocking portals on the resolved sound path
+	float				qrayOcclusion;				// smoothed QuakeRay wall/portal occlusion [0..1]
+	float				qrayOcclusionTarget;		// target occlusion before smoothing
+	int					qrayAcrossWater;			// 0/1: listener and source on opposite sides of liquid surface
+	idVec3				qrayOcclusionListener;
+	idVec3				qrayOcclusionSource;
+	int					qrayOcclusionFrame;
+	int					qrayOcclusionBlockers;
+	bool				qrayOcclusionSnap;			// snap occlusion on next update (sound start)
+	int					qraySourceInLiquid;			// -1 = unknown, 0 = air, 1 = liquid
+	idVec3				qrayLiquidSourcePos;
+
 	// a single soundEmitter can have many channels playing from the same point
 	idSoundChannel		channels[SOUND_MAX_CHANNELS];
 
@@ -630,7 +642,7 @@ public:
 												int current44kHz, int numSpeakers, float *finalMixBuffer );
 	void					MixLoop( int current44kHz, int numSpeakers, float *finalMixBuffer );
 	void					AVIUpdate( void );
-	void					ResolveOrigin( const int stackDepth, const soundPortalTrace_t *prevStack, const int soundArea, const float dist, const idVec3& soundOrigin, idSoundEmitterLocal *def );
+	void					ResolveOrigin( const int stackDepth, const soundPortalTrace_t *prevStack, const int soundArea, const float dist, const idVec3& soundOrigin, idSoundEmitterLocal *def, int blockers = 0 );
 	float					FindAmplitude( idSoundEmitterLocal *sound, const int localTime, const idVec3 *listenerPosition, const s_channelType channel, bool shakesOnly );
 
 	//============================================
@@ -669,6 +681,10 @@ public:
 	bool					slowmoActive;
 	float					slowmoSpeed;
 	bool					enviroSuitActive;
+	bool					isMenuWorld;
+	int						qrayFrameCounter;
+	float					qrayFrameDtSec;
+	int						lastQrayGameMsec;
 };
 
 /*
@@ -692,6 +708,9 @@ class idSoundSystemLocal : public idSoundSystem {
 public:
 	idSoundSystemLocal( ) {
 		isInitialized = false;
+		openalDevice = NULL;
+		openalContext = NULL;
+		openalSourceCount = 0;
 	}
 
 	// all non-hardware initialization
@@ -905,6 +924,7 @@ public:
 	bool					onDemand;
 	bool					purged;
 	bool					levelLoadReferenced;		// so we can tell which samples aren't needed any more
+	float					qrayNormGain;				// per-sample -10 dBFS loudness normalization factor
 
 	int						LengthIn44kHzSamples() const;
 	ID_TIME_T					GetNewTimeStamp( void ) const;
