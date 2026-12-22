@@ -37,6 +37,77 @@ std::string ToLowerAscii(std::string s)
     return s;
 }
 
+bool ContainsInsensitive(std::string_view s, std::string_view needle)
+{
+    if (needle.empty() || s.size() < needle.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i + needle.size() <= s.size(); ++i)
+    {
+        bool match = true;
+        for (size_t j = 0; j < needle.size(); ++j)
+        {
+            if (std::tolower(static_cast<unsigned char>(s[i + j])) !=
+                std::tolower(static_cast<unsigned char>(needle[j])))
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t ClassifyD3SurfaceFlags(const EditorSurface &surf)
+{
+    uint8_t flags = 0u;
+    if (surf.kind == EditorSurfaceKind::Sky)
+    {
+        flags |= D3SurfFlag_Sky;
+    }
+    else if (surf.kind == EditorSurfaceKind::Water || surf.kind == EditorSurfaceKind::Slime ||
+             surf.kind == EditorSurfaceKind::Lava)
+    {
+        flags |= D3SurfFlag_Liquid;
+    }
+    else if (surf.kind == EditorSurfaceKind::Fence)
+    {
+        flags |= D3SurfFlag_AlphaTested;
+    }
+    if (surf.kind == EditorSurfaceKind::Teleport || ContainsInsensitive(surf.textureName, "glass") ||
+        ContainsInsensitive(surf.textureName, "window"))
+    {
+        flags |= D3SurfFlag_Glass;
+    }
+    return flags;
+}
+
+bool SurfaceExcludedByRayFilter(uint8_t surfFlags, uint32_t filterFlags)
+{
+    if ((filterFlags & D3RayFilter_IgnoreSky) && (surfFlags & D3SurfFlag_Sky))
+    {
+        return true;
+    }
+    if ((filterFlags & D3RayFilter_IgnoreLiquids) && (surfFlags & D3SurfFlag_Liquid))
+    {
+        return true;
+    }
+    if ((filterFlags & D3RayFilter_IgnoreGlass) && (surfFlags & D3SurfFlag_Glass))
+    {
+        return true;
+    }
+    if ((filterFlags & D3RayFilter_IgnoreAlphaTested) && (surfFlags & D3SurfFlag_AlphaTested))
+    {
+        return true;
+    }
+    return false;
+}
+
 bool StartsWithInsensitive(std::string_view s, std::string_view prefix)
 {
     if (s.size() < prefix.size())
@@ -2973,7 +3044,8 @@ void PopulateD3ProbeHit(const EditorScene &scene, const float originUnits[3], co
 
 bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAccelerator *accel,
                                const float originUnits[3], const float dir[3],
-                               float maxDistUnits, D3SceneProbeHit &outHit, bool skipLeafLookup)
+                               float maxDistUnits, D3SceneProbeHit &outHit, bool skipLeafLookup,
+                               uint32_t filterFlags)
 {
     outHit = D3SceneProbeHit{};
     if (!originUnits || !dir || maxDistUnits <= 0.0f)
@@ -3011,6 +3083,7 @@ bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAcceler
         }
         useAccel = (totalIndices == accel->totalIndexCount);
     }
+    const bool useAccelFlags = useAccel && accel->surfaceFlags.size() == scene.surfaces.size();
 
     float bestT = maxDistUnits;
     uint32_t bestSurfIdx = 0u;
@@ -3048,6 +3121,17 @@ bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAcceler
                 for (uint32_t ti = node.leftFirst; ti < end; ++ti)
                 {
                     const D3BvhTriangle &tri = accel->triangles[ti];
+                    if (filterFlags != D3RayFilter_None)
+                    {
+                        const uint8_t sFlags =
+                            (useAccelFlags && tri.surfaceIndex < accel->surfaceFlags.size())
+                                ? accel->surfaceFlags[tri.surfaceIndex]
+                                : ClassifyD3SurfaceFlags(scene.surfaces[tri.surfaceIndex]);
+                        if (SurfaceExcludedByRayFilter(sFlags, filterFlags))
+                        {
+                            continue;
+                        }
+                    }
                     float t = 0.0f;
                     if (IntersectRayTriangle(originUnits, rd, tri.v0, tri.e1, tri.e2,
                                              bestT, foundHit, t))
@@ -3125,6 +3209,14 @@ bool ProbeD3EditorSceneRayImpl(const EditorScene &scene, const D3SceneRayAcceler
             {
                 continue;
             }
+            if (filterFlags != D3RayFilter_None)
+            {
+                const uint8_t surfFlags = ClassifyD3SurfaceFlags(surf);
+                if (SurfaceExcludedByRayFilter(surfFlags, filterFlags))
+                {
+                    continue;
+                }
+            }
             const size_t nVerts = surf.vertices.size();
             const size_t nIdx = surf.indices.size();
             for (size_t k = 0; k + 2 < nIdx; k += 3)
@@ -3177,6 +3269,7 @@ void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator 
     outAccel.totalIndexCount = 0u;
     outAccel.nodes.clear();
     outAccel.triangles.clear();
+    outAccel.surfaceFlags.resize(scene.surfaces.size());
     outAccel.built = true;
 
     std::vector<D3BvhTriangle> rawTris;
@@ -3185,6 +3278,7 @@ void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator 
     {
         const EditorSurface &surf = scene.surfaces[sIdx];
         outAccel.totalIndexCount += surf.indices.size();
+        outAccel.surfaceFlags[sIdx] = ClassifyD3SurfaceFlags(surf);
         if (surf.isOverlayOnly)
         {
             continue;
@@ -3258,17 +3352,20 @@ void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator 
 }
 
 bool ProbeD3EditorSceneRay(const EditorScene &scene, const float originUnits[3],
-                           const float dir[3], float maxDistUnits, D3SceneProbeHit &outHit)
+                           const float dir[3], float maxDistUnits, D3SceneProbeHit &outHit,
+                           uint32_t filterFlags)
 {
-    return ProbeD3EditorSceneRayImpl(scene, nullptr, originUnits, dir, maxDistUnits, outHit, false);
+    return ProbeD3EditorSceneRayImpl(scene, nullptr, originUnits, dir, maxDistUnits, outHit, false,
+                                     filterFlags);
 }
 
 bool ProbeD3EditorSceneRayFast(const EditorScene &scene, const D3SceneRayAccelerator &accel,
                                const float originUnits[3], const float dir[3],
                                float maxDistUnits, D3SceneProbeHit &outHit,
-                               bool skipLeafLookup)
+                               bool skipLeafLookup, uint32_t filterFlags)
 {
-    return ProbeD3EditorSceneRayImpl(scene, &accel, originUnits, dir, maxDistUnits, outHit, skipLeafLookup);
+    return ProbeD3EditorSceneRayImpl(scene, &accel, originUnits, dir, maxDistUnits, outHit,
+                                     skipLeafLookup, filterFlags);
 }
 
 float D3SrgbToLinear(float c)

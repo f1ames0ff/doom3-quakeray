@@ -34,6 +34,11 @@ If you have questions concerning this license or the applicable additional terms
 #include "sound/snd_local.h"
 #if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
 #include "renderer/qray/QrayAudio.h"
+#include "renderer/qray/QrayAudioClassify.h"
+#include <qray/audio_acoustics.h>
+#endif
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+#include "renderer/qray/QrayAudio.h"
 #endif
 
 /*
@@ -125,6 +130,10 @@ void idSoundWorldLocal::Init( idRenderWorld *renderWorld ) {
 	slowmoActive		= false;
 	slowmoSpeed			= 0;
 	enviroSuitActive	= false;
+	isMenuWorld			= false;
+	qrayFrameCounter	= 0;
+	qrayFrameDtSec		= 0.0f;
+	lastQrayGameMsec	= 0;
 }
 
 /*
@@ -137,6 +146,10 @@ idSoundWorldLocal::idSoundWorldLocal() {
 	listenerSlot                  = 0;
 	listenerAreFiltersInitialized = false;
 	listenerSlotReverbGain = 1.0f;
+	isMenuWorld = false;
+	qrayFrameCounter = 0;
+	qrayFrameDtSec = 0.0f;
+	lastQrayGameMsec = 0;
 }
 
 /*
@@ -214,6 +227,12 @@ void idSoundWorldLocal::ClearAllSoundEmitters() {
 	localSound = NULL;
 
 	Sys_LeaveCriticalSection();
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	if ( !isMenuWorld ) {
+		QrayAudio_OnMapUnload();
+	}
+#endif
 }
 
 /*
@@ -524,7 +543,14 @@ void idSoundWorldLocal::MixLoop( int current44kHz, int numSpeakers, float *final
 	listenerOrientation[4] =  listenerAxis[2].z;
 	listenerOrientation[5] = -listenerAxis[2].x;
 
-	alListenerf( AL_GAIN, 1.0f );
+	float listenerGain = 1.0f;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	if ( QrayAudio_IsEnabled() && QrayAudio_IsLoudnessNormEnabled() ) {
+		// 0.20f per-voice nominal headroom * 1.665f listener gain == 0.333f stock mix level.
+		listenerGain = 1.665f * soundSystemLocal.dB2Scale( idSoundSystemLocal::s_volume.GetFloat() );
+	}
+#endif
+	alListenerf( AL_GAIN, listenerGain );
 	alListenerfv( AL_POSITION, listenerPosition );
 	alListenerfv( AL_ORIENTATION, listenerOrientation );
 
@@ -558,7 +584,7 @@ void idSoundWorldLocal::MixLoop( int current44kHz, int numSpeakers, float *final
 	}
 
 #if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
-	QrayAudio_TickEfxAudioThread( 1.0f / 60.0f );
+	QrayAudio_TickEfxAudioThread();
 #endif
 
 	// debugging option to mute all but a single soundEmitter
@@ -804,7 +830,7 @@ set at maxDistance
 */
 static const int MAX_PORTAL_TRACE_DEPTH = 10;
 
-void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTrace_t *prevStack, const int soundArea, const float dist, const idVec3& soundOrigin, idSoundEmitterLocal *def ) {
+void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTrace_t *prevStack, const int soundArea, const float dist, const idVec3& soundOrigin, idSoundEmitterLocal *def, int blockers ) {
 
 	if ( dist >= def->distance ) {
 		// we can't possibly hear the sound through this chain of portals
@@ -816,6 +842,7 @@ void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTr
 		if ( fullDist < def->distance ) {
 			def->distance = fullDist;
 			def->spatializedOrigin = soundOrigin;
+			def->portalBlockers = blockers;
 		}
 		return;
 	}
@@ -949,7 +976,8 @@ void idSoundWorldLocal::ResolveOrigin( const int stackDepth, const soundPortalTr
 		idVec3 tlen = source - soundOrigin;
 		float tlenLength = tlen.LengthFast();
 
-		ResolveOrigin( stackDepth+1, &newStack, otherArea, dist+tlenLength+occlusionDistance, source, def );
+		ResolveOrigin( stackDepth+1, &newStack, otherArea, dist+tlenLength+occlusionDistance, source, def,
+					   blockers + ( ( re.blockingBits & ( PS_BLOCK_VIEW | PS_BLOCK_AIR ) ) ? 1 : 0 ) );
 	}
 }
 
@@ -1038,6 +1066,20 @@ void idSoundWorldLocal::ForegroundUpdate( int current44kHzTime ) {
 	}
 
 	Sys_EnterCriticalSection();
+
+	qrayFrameCounter++;
+	{
+		const int deltaMsec = gameMsec - lastQrayGameMsec;
+		if ( deltaMsec > 0 && deltaMsec < 1000 ) {
+			qrayFrameDtSec = idMath::ClampFloat( 0.0f, 0.1f, deltaMsec * 0.001f );
+		} else {
+			qrayFrameDtSec = 0.0f;
+		}
+		lastQrayGameMsec = gameMsec;
+	}
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	QrayAudio_BeginOcclusionFrame( listenerQU.ToFloatPtr() );
+#endif
 
 	// if we are recording an AVI demo, don't use hardware time
 	if ( fpa[0] ) {
@@ -1715,31 +1757,82 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 		maxd *= slowmoSpeed;
 	}
 
+	const bool voiceStereo = ( sample->objectInfo.nChannels == 2 );
+	const bool shaderOmniFlag = ( parms->soundShaderFlags & SSF_OMNIDIRECTIONAL ) != 0;
+
 	// stereo samples are always omni
-	if ( sample->objectInfo.nChannels == 2 ) {
+	if ( voiceStereo ) {
 		omni = true;
 	}
 
 	// if the sound is playing from the current listener, it will not be spatialized at all
+	const bool isLocalPlayer =
+		( !isMenuWorld && listenerPrivateId > 0 && sound->listenerId == listenerPrivateId );
 	if ( sound->listenerId == listenerPrivateId ) {
 		global = true;
 	}
+
+	bool qrayUi = false;
+	bool qrayAmbient = false;
+	bool qrayFirstPerson = false;
+	int qraySourceClass = 0;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	if ( QrayAudio_IsEnabled() ) {
+		const char *shaderName = shader ? shader->GetName() : "";
+		qrayUi = isMenuWorld || ( sound == localSound ) ||
+				 ( ( parms->soundShaderFlags & SSF_GLOBAL ) && QrayAudioShaderIsUiName( shaderName ) );
+		const bool playerVoice = isLocalPlayer && !qrayUi;
+		if ( !qrayUi && !playerVoice ) {
+			if ( ( parms->soundShaderFlags & SSF_GLOBAL ) ||
+				 ( looping && ( shaderOmniFlag || voiceStereo ) ) ) {
+				qrayAmbient = true;
+			}
+		}
+		qrayFirstPerson = !qrayUi && !qrayAmbient && playerVoice;
+		qraySourceClass = shader ? shader->GetQrayClass() : 0;
+	}
+#endif
 
 	//
 	// see if it's in range
 	//
 
 	// convert volumes from decibels to float scale
+	float rawDb = ( shader->leadinVolume && current44kHz - chan->trigger44kHzTime < sample->LengthIn44kHzSamples() )
+		? shader->leadinVolume
+		: parms->volume;
 
-	// leadin volume scale for shattering lights
-	// this isn't exactly correct, because the modified volume will get applied to
-	// some initial chunk of the loop as well, because the volume is scaled for the
-	// entire mix buffer
-	if ( shader->leadinVolume && current44kHz - chan->trigger44kHzTime < sample->LengthIn44kHzSamples() ) {
-		volume = soundSystemLocal.dB2Scale( shader->leadinVolume );
-	} else {
-		volume = soundSystemLocal.dB2Scale( parms->volume );
+	float qrayGainScale = 1.0f;
+	float qraySampleNormGain = 1.0f;
+	bool qrayUseNorm = false;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	const char *qrayShaderName = shader ? shader->GetName() : nullptr;
+	const idSoundSample *activeSample =
+		( looping && !shader->numLeadins && shader->numEntries > 0 && shader->entries[0] )
+			? shader->entries[0]
+			: sample;
+	const char *qraySampleName = ( activeSample && !activeSample->name.IsEmpty() )
+		? activeSample->name.c_str()
+		: nullptr;
+	if ( QrayAudio_IsEnabled() ) {
+		qrayGainScale = QrayAudioComputeWeaponAndImpactGainScale(
+			qrayShaderName, qraySampleName, qrayFirstPerson );
+		qrayUseNorm = QrayAudio_IsLoudnessNormEnabled();
+		if ( qrayUseNorm ) {
+			qraySampleNormGain = activeSample ? activeSample->qrayNormGain : 1.0f;
+			if ( QrayAudioIsWeaponFireName( qrayShaderName, qraySampleName ) ||
+				 QrayAudioIsBulletImpactOrRicochet( qrayShaderName, qraySampleName ) ) {
+				rawDb = 0.0f;
+			} else if ( rawDb > 0.0f ) {
+				rawDb = 0.0f;
+			}
+			if ( !qrayFirstPerson && QrayAudioIsWeaponFireName( qrayShaderName, qraySampleName ) && mind > 2.0f ) {
+				mind = 2.0f;
+			}
+		}
 	}
+#endif
+	volume = soundSystemLocal.dB2Scale( rawDb );
 
 	// DG: moved global volume scale down to after clamping to 1.0
 
@@ -1750,6 +1843,7 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 	fadeDb = soundClassFade[parms->soundClass].FadeDbAt44kHz( current44kHz );
 	volume *= soundSystemLocal.dB2Scale( fadeDb );
 
+	const float preDistanceVolume = volume;
 
 	//
 	// if it's a global sound then
@@ -1757,9 +1851,8 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 	//
 	float	spatialize = 1;
 	idVec3 spatializedOriginInMeters;
+	float dlen = 0.0f;
 	if ( !global ) {
-		float	dlen;
-
 		if ( noOcclusion ) {
 			// use the real origin and distance
 			spatializedOriginInMeters = sound->origin * DOOM_TO_METERS;
@@ -1789,47 +1882,85 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 	// if it is a private sound, set the volume to zero
 	// unless we match the listenerId
 	//
+	float baseVolume = preDistanceVolume;
 	if ( parms->soundShaderFlags & SSF_PRIVATE_SOUND ) {
 		if ( sound->listenerId != listenerPrivateId ) {
 			volume = 0;
+			baseVolume = 0;
 		}
 	}
 	if ( parms->soundShaderFlags & SSF_ANTI_PRIVATE_SOUND ) {
 		if ( sound->listenerId == listenerPrivateId ) {
 			volume = 0;
+			baseVolume = 0;
 		}
 	}
 
-	// DG: scaling the volume of *everything* down a bit to prevent some sounds
-	//     (like shotgun shot) being "drowned" when lots of other loud sounds
-	//     (like shotgun impacts on metal) are played at the same time
-	//     I guess this happens because the loud sounds mixed together are too loud so
-	//     OpenAL just makes *everything* quiter or sth like that.
-	//     See also https://github.com/dhewm/dhewm3/issues/179
-	if( soundSystemLocal.s_scaleDownAndClamp.GetBool() ) {
-		// First clamp it to 1.0 - that's done anyway when setting AL_GAIN below,
-		// for consistency it must be done before scaling, because many player-weapon
-		// sounds have a too high volume defined and only sound right (relative to
-		// other weapons) when clamped
-		// see https://github.com/dhewm/dhewm3/issues/326#issuecomment-1366833004
-		if(volume > 1.0f) {
-			volume = 1.0f;
+	if ( qrayUseNorm ) {
+		const float normVoiceScale = 0.20f * qraySampleNormGain * qrayGainScale;
+		volume *= normVoiceScale;
+		baseVolume *= normVoiceScale;
+	} else {
+		if( soundSystemLocal.s_scaleDownAndClamp.GetBool() ) {
+			if(volume > 1.0f) {
+				volume = 1.0f;
+			}
+			volume *= 0.333f; // (0.333 worked fine, 0.5 didn't)
+			if(baseVolume > 1.0f) {
+				baseVolume = 1.0f;
+			}
+			baseVolume *= 0.333f;
 		}
 
-		volume *= 0.333f; // (0.333 worked fine, 0.5 didn't)
+		// global volume scale - DG: now done after clamping to 1.0, so reducing the
+		// global volume doesn't cause the different weapon volume issues described above
+		const float globalVolumeScale = soundSystemLocal.dB2Scale( idSoundSystemLocal::s_volume.GetFloat() );
+		volume *= globalVolumeScale;
+		baseVolume *= globalVolumeScale;
 	}
 
-	// global volume scale - DG: now done after clamping to 1.0, so reducing the
-	// global volume doesn't cause the different weapon volume issues described above
-	volume *= soundSystemLocal.dB2Scale( idSoundSystemLocal::s_volume.GetFloat() );
+	float qrayBaseGain = volume;
+	float qrayDryAtten = 1.0f;
+	float audibleVolume = volume;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	const bool qrayAcousticsActive =
+		QrayAudio_IsAcousticsActive( soundSystemLocal.efxloaded, enviroSuitActive );
+	if ( QrayAudio_IsEnabled() && qrayAcousticsActive &&
+		 !qrayUi && !qrayAmbient && !qrayFirstPerson && !global ) {
+		const int clsIdx = idMath::ClampInt( 0, 2, qraySourceClass );
+		const QrAudioSourceClass cls = static_cast<QrAudioSourceClass>( clsIdx );
+		const float classBoost = qrAudioClassGainBoost( cls );
+		qrayBaseGain = baseVolume * classBoost;
+		if ( !qrayUseNorm && qrayBaseGain > 1.0f ) {
+			qrayBaseGain = 1.0f;
+		}
+		qrayDryAtten = QrayAudio_ComputeDryAttenuation( dlen, mind, maxd, qraySourceClass );
+		const float wetRaw = qrayBaseGain *
+			( ( qrayDryAtten > 0.0f ) ? powf( qrayDryAtten, 0.55f ) : 0.0f ) *
+			qrAudioClassReverbWeight( cls );
+		const float wetEstimate = ( wetRaw > 1.0f ) ? 1.0f : wetRaw;
+		const float dryEstimate = qrayBaseGain * qrayDryAtten;
+		audibleVolume = ( volume > dryEstimate ) ? volume : dryEstimate;
+		if ( wetEstimate > audibleVolume ) {
+			audibleVolume = wetEstimate;
+		}
+	} else if ( qrayUi || qrayAmbient || qrayFirstPerson ) {
+		qrayBaseGain = volume;
+		qrayDryAtten = 1.0f;
+	}
+	if ( !qrayUseNorm && qrayGainScale != 1.0f ) {
+		qrayBaseGain *= qrayGainScale;
+		audibleVolume *= qrayGainScale;
+	}
+#endif
 
 	//
 	// do we have anything to add?
 	//
-	if ( volume < SND_EPSILON && chan->lastVolume < SND_EPSILON ) {
+	if ( audibleVolume < SND_EPSILON && chan->lastVolume < SND_EPSILON ) {
 		return;
 	}
-	chan->lastVolume = volume;
+	chan->lastVolume = audibleVolume;
 
 	//
 	// fetch the sound from the cache as 44kHz, 16 bit samples
@@ -1857,11 +1988,9 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 			if ( global || omni ) {
 				alSourcei( chan->openalSource, AL_SOURCE_RELATIVE, AL_TRUE);
 				alSource3f( chan->openalSource, AL_POSITION, 0.0f, 0.0f, 0.0f );
-				alSourcef( chan->openalSource, AL_GAIN, ( volume ) < ( 1.0f ) ? ( volume ) : ( 1.0f ) );
 			} else {
 				alSourcei( chan->openalSource, AL_SOURCE_RELATIVE, AL_FALSE);
 				alSource3f( chan->openalSource, AL_POSITION, -spatializedOriginInMeters.y, spatializedOriginInMeters.z, -spatializedOriginInMeters.x );
-				alSourcef( chan->openalSource, AL_GAIN, ( volume ) < ( 1.0f ) ? ( volume ) : ( 1.0f ) );
 			}
 			// DG: looping sounds with a leadin can't just use a HW buffer and openal's AL_LOOPING
 			//     because we need to switch from leadin to the looped sound.. see https://github.com/dhewm/dhewm3/issues/291
@@ -1875,18 +2004,26 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 
 #if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
 			const int voiceSlot = soundSystemLocal.FindOpenALSourceSlot( chan->openalSource );
-			const float voiceDistM = ( !global ) ? ( spatializedOriginInMeters - listenerPos ).Length() : 0.0f;
-			const bool voiceStereo = ( chan->leadinSample && chan->leadinSample->objectInfo.nChannels == 2 );
-			const bool voiceUi = ( sound == localSound ) || ( global && listenerPrivateId != 0 && sound->listenerId == listenerPrivateId );
-			const int voiceClass = QrayAudio_ClassifyShaderName( shader ? shader->GetName() : nullptr );
-			const idVec3 listenerPosDoom = listenerPos * METERS_TO_DOOM;
-			const float listenerPosQu[3] = { listenerPosDoom.x, listenerPosDoom.y, listenerPosDoom.z };
-			const idVec3 sourcePosDoom = ( !global && !omni ) ? sound->origin : listenerPosDoom;
-			const float sourcePosQu[3] = { sourcePosDoom.x, sourcePosDoom.y, sourcePosDoom.z };
-			const bool qrayEfxApplied = QrayAudio_ApplyVoiceAcoustic(
-				chan->openalSource, voiceSlot, ( global || omni ), voiceStereo,
-				voiceUi, voiceClass, soundSystemLocal.efxloaded, voiceDistM, maxd,
-				enviroSuitActive, volume, listenerPosQu, sourcePosQu );
+			QrayAudioVoiceParams qrayParams{};
+			qrayParams.source = chan->openalSource;
+			qrayParams.slotIndex = voiceSlot;
+			qrayParams.isUi = qrayUi;
+			qrayParams.isAmbient = qrayAmbient;
+			qrayParams.isFirstPerson = qrayFirstPerson;
+			qrayParams.isDirectRelative = ( global || omni );
+			qrayParams.isStereo = voiceStereo;
+			qrayParams.mapHasNativeEfx = soundSystemLocal.efxloaded;
+			qrayParams.enviroSuit = enviroSuitActive;
+			qrayParams.baseGain = qrayBaseGain;
+			qrayParams.dryAtten = qrayDryAtten;
+			qrayParams.occlusion = noOcclusion ? 0.0f : sound->qrayOcclusion;
+			qrayParams.acrossWater = ( noOcclusion || !sound->qrayAcrossWater ) ? 0 : 1;
+			qrayParams.sourceClass = qraySourceClass;
+			const bool qrayEfxApplied = QrayAudio_ApplyVoiceAcoustic( qrayParams );
+			if ( !qrayEfxApplied ) {
+				const float fallbackGain = qrayUseNorm ? volume : ( volume * qrayGainScale );
+				alSourcef( chan->openalSource, AL_GAIN, ( fallbackGain ) < ( 4.0f ) ? ( fallbackGain ) : ( 4.0f ) );
+			}
 			if ( !qrayEfxApplied && idSoundSystemLocal::useEFXReverb ) {
 				if (enviroSuitActive) {
 					alSourcei(chan->openalSource, AL_DIRECT_FILTER, listenerFilters[0]);
@@ -1897,6 +2034,7 @@ void idSoundWorldLocal::AddChannelContribution( idSoundEmitterLocal *sound, idSo
 				}
 			}
 #else
+			alSourcef( chan->openalSource, AL_GAIN, ( volume ) < ( 1.0f ) ? ( volume ) : ( 1.0f ) );
 			if (idSoundSystemLocal::useEFXReverb) {
 				if (enviroSuitActive) {
 					alSourcei(chan->openalSource, AL_DIRECT_FILTER, listenerFilters[0]);

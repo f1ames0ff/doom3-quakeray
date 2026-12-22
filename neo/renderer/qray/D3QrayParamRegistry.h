@@ -49,8 +49,12 @@ struct QrayHostExtras
     bool physicsCollisionBoxes = false;
     bool audioEnable = true;
     std::string audioHrtf = "neutral";
-    int32_t audioAcoustics = 1;
-    bool audioAcousticsOverride = false;
+    int32_t audioAcoustics = 2;
+    bool audioAcousticsOverride = true;
+    float audioReverbGain = 0.35f;
+    float audioOcclusion = 1.0f;
+    bool audioUnderwater = true;
+    bool audioLoudnessNorm = true;
     std::array<float, 3> smokeWindDir = { 0.45f, 0.20f, 0.87f };
     uint32_t debugDrawFlags = 0u;
     int32_t secondBounceOverride = -1;

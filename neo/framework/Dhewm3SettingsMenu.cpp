@@ -28,6 +28,17 @@ extern idCVar imgui_style;
 extern idCVar r_customWidth;
 extern idCVar r_customHeight;
 
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+extern idCVar s_qrayAudio;
+extern idCVar s_qrayHrtfProfile;
+extern idCVar s_qrayAcousticsMode;
+extern idCVar s_qrayAcousticsOverride;
+extern idCVar s_qrayReverbGain;
+extern idCVar s_qrayOcclusion;
+extern idCVar s_qrayUnderwater;
+extern idCVar s_qrayLoudnessNorm;
+#endif
+
 extern bool R_GetModeInfo( int *width, int *height, int mode );
 
 namespace {
@@ -2219,6 +2230,60 @@ static void DrawAudioOptionsMenu()
 		}
 		ImGui::EndDisabled();
 	}
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	ImGui::SeparatorText( "QuakeRay Spatial Audio & HRTF" );
+
+	bool qrayAudio = s_qrayAudio.GetBool();
+	if ( ImGui::Checkbox( "Enable QuakeRay HRTF & Ray Acoustics", &qrayAudio ) ) {
+		s_qrayAudio.SetBool( qrayAudio );
+	}
+	AddTooltip( "s_qrayAudio" );
+
+	int qrayProfileSel = ( idStr::Icmp( s_qrayHrtfProfile.GetString(), "kemar" ) == 0 ) ? 1 : 0;
+	if ( ImGui::Combo( "QuakeRay HRTF Profile", &qrayProfileSel, "neutral (Bundled)\0kemar (Built-In)\0" ) ) {
+		s_qrayHrtfProfile.SetString( qrayProfileSel == 1 ? "kemar" : "neutral" );
+	}
+	AddTooltip( "s_qrayHrtfProfile" );
+
+	int qrayAcousticsMode = idMath::ClampInt( 0, 2, s_qrayAcousticsMode.GetInteger() );
+	if ( ImGui::Combo( "Ray Acoustics Mode", &qrayAcousticsMode, "Off\0Subtle\0Normal\0" ) ) {
+		s_qrayAcousticsMode.SetInteger( qrayAcousticsMode );
+	}
+	AddTooltip( "s_qrayAcousticsMode" );
+
+	bool qrayOverrideEfx = s_qrayAcousticsOverride.GetBool();
+	if ( ImGui::Checkbox( "Override Native .efx with Ray Acoustics", &qrayOverrideEfx ) ) {
+		s_qrayAcousticsOverride.SetBool( qrayOverrideEfx );
+	}
+	AddTooltip( "s_qrayAcousticsOverride" );
+
+	float qrayReverbGain = s_qrayReverbGain.GetFloat();
+	if ( ImGui::SliderFloat( "Ray Acoustics Reverb Gain", &qrayReverbGain, 0.0f, 1.0f,
+			"%.2f", ImGuiSliderFlags_AlwaysClamp ) ) {
+		s_qrayReverbGain.SetFloat( qrayReverbGain );
+	}
+	AddTooltip( "s_qrayReverbGain" );
+	AddDescrTooltip( "0.35 is the nominal wet gain scale used by QuakeRaySDK" );
+
+	bool qrayOcclusion = ( s_qrayOcclusion.GetFloat() > 0.001f );
+	if ( ImGui::Checkbox( "Ray Wall/Portal Occlusion", &qrayOcclusion ) ) {
+		s_qrayOcclusion.SetFloat( qrayOcclusion ? 1.0f : 0.0f );
+	}
+	AddTooltip( "s_qrayOcclusion" );
+
+	bool qrayUnderwater = s_qrayUnderwater.GetBool();
+	if ( ImGui::Checkbox( "Underwater & Air-Water Audio Filtering", &qrayUnderwater ) ) {
+		s_qrayUnderwater.SetBool( qrayUnderwater );
+	}
+	AddTooltip( "s_qrayUnderwater" );
+
+	bool qrayLoudnessNorm = s_qrayLoudnessNorm.GetBool();
+	if ( ImGui::Checkbox( "Loudness Normalization", &qrayLoudnessNorm ) ) {
+		s_qrayLoudnessNorm.SetBool( qrayLoudnessNorm );
+	}
+	AddTooltip( "s_qrayLoudnessNorm" );
+#endif
 
 	bool playDefaultSound = idSoundSystemLocal::s_playDefaultSound.GetBool();
 	if ( ImGui::Checkbox( "Play default beep for missing sounds", &playDefaultSound ) ) {

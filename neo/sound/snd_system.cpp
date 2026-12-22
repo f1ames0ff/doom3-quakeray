@@ -85,7 +85,7 @@ idCVar idSoundSystemLocal::s_alReverbGain( "s_alReverbGain", "0.5", CVAR_SOUND |
 
 idCVar idSoundSystemLocal::s_scaleDownAndClamp( "s_scaleDownAndClamp", "1", CVAR_SOUND | CVAR_BOOL | CVAR_ARCHIVE, "Clamp and reduce volume of all sounds to prevent clipping or temporary downscaling by OpenAL. When disabling this, you probably want to explicitly disable s_alOutputLimiter" );
 idCVar idSoundSystemLocal::s_alOutputLimiter( "s_alOutputLimiter", "-1", CVAR_SOUND | CVAR_INTEGER | CVAR_ARCHIVE, "Configure OpenAL's output-limiter. 0: Disable, 1: Enable, -1: Let OpenAL decide (default)" );
-idCVar idSoundSystemLocal::s_alHRTF( "s_alHRTF", "-1", CVAR_SOUND | CVAR_INTEGER | CVAR_ARCHIVE, "Enable HRTF for better surround sound with stereo *headphones*. 0: Disable, 1: Enable, -1: Let OpenAL decide (default)" );
+idCVar idSoundSystemLocal::s_alHRTF( "s_alHRTF", "1", CVAR_SOUND | CVAR_INTEGER | CVAR_ARCHIVE, "Enable HRTF for better surround sound with stereo *headphones*. 0: Disable, 1: Enable (default), -1: Let OpenAL decide" );
 
 bool idSoundSystemLocal::useEFXReverb = false;
 int idSoundSystemLocal::EFXAvailable = -1;
@@ -100,7 +100,30 @@ bool idSoundSystemLocal::alOutputModeAvailable = false;
 idSoundSystemLocal	soundSystemLocal;
 idSoundSystem	*soundSystem  = &soundSystemLocal;
 
-enum { D3_ALC_ATTRLIST_LEN = 16 }; // ample space for QrayAudio/OpenAL context attributes + terminating 0, 0
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+static void SyncQrayAudioSources( void ) {
+	if ( soundSystemLocal.openalDevice == NULL ) {
+		return;
+	}
+	ALsizei total = soundSystemLocal.openalSourceCount + 8;
+	if ( total < 0 ) {
+		total = 0;
+	}
+	if ( total > 256 ) {
+		total = 256;
+	}
+	ALuint handles[256];
+	int count = 0;
+	for ( ALsizei i = 0; i < total; ++i ) {
+		if ( soundSystemLocal.openalSources[i].handle ) {
+			handles[count++] = soundSystemLocal.openalSources[i].handle;
+		}
+	}
+	QrayAudio_SyncDeviceState( soundSystemLocal.openalDevice, handles, count );
+}
+#endif
+
+enum { D3_ALC_ATTRLIST_LEN = 20 }; // ample space for QrayAudio/OpenAL context attributes + terminating 0, 0
 
 static ALCint cvarToAlcBoolish( const idCVar& cvar )
 {
@@ -596,23 +619,37 @@ void idSoundSystemLocal::Shutdown() {
 	efxloaded = false;
 
 	// adjust source count back up to allow for freeing of all resources
-	openalSourceCount += 8;
-
-	for ( ALsizei i = 0; i < openalSourceCount; i++ ) {
-		// stop source
-		alSourceStop( openalSources[i].handle );
-		alSourcei( openalSources[i].handle, AL_BUFFER, 0 );
-
-		// delete source
-		alDeleteSources( 1, &openalSources[i].handle );
-
-		// clear entry in source array
-		openalSources[i].handle = 0;
-		openalSources[i].startTime = 0;
-		openalSources[i].chan = NULL;
-		openalSources[i].inUse = false;
-		openalSources[i].looping = false;
+	ALsizei totalSources = openalSourceCount + 8;
+	if ( totalSources < 0 ) {
+		totalSources = 0;
 	}
+	if ( totalSources > 256 ) {
+		totalSources = 256;
+	}
+
+	if ( openalContext != NULL ) {
+		for ( ALsizei i = 0; i < totalSources; i++ ) {
+			if ( openalSources[i].handle ) {
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+				QrayAudio_DetachSource( openalSources[i].handle );
+#endif
+				// stop source
+				alSourceStop( openalSources[i].handle );
+				alSourcei( openalSources[i].handle, AL_BUFFER, 0 );
+
+				// delete source
+				alDeleteSources( 1, &openalSources[i].handle );
+			}
+
+			// clear entry in source array
+			openalSources[i].handle = 0;
+			openalSources[i].startTime = 0;
+			openalSources[i].chan = NULL;
+			openalSources[i].inUse = false;
+			openalSources[i].looping = false;
+		}
+	}
+	openalSourceCount = 0;
 
 	// destroy all the sounds (hardware buffers as well)
 	delete soundCache;
@@ -622,14 +659,17 @@ void idSoundSystemLocal::Shutdown() {
 	QrayAudio_Shutdown();
 #endif
 
-	// destroy openal device and context
-	alcMakeContextCurrent( NULL );
+	// destroy openal device and context (EFX shutdown MUST happen before context destruction)
+	if ( openalContext != NULL ) {
+		alcMakeContextCurrent( NULL );
+		alcDestroyContext( openalContext );
+		openalContext = NULL;
+	}
 
-	alcDestroyContext( openalContext );
-	openalContext = NULL;
-
-	alcCloseDevice( openalDevice );
-	openalDevice = NULL;
+	if ( openalDevice != NULL ) {
+		alcCloseDevice( openalDevice );
+		openalDevice = NULL;
+	}
 
 	idSampleDecoder::Shutdown();
 }
@@ -659,6 +699,10 @@ bool idSoundSystemLocal::InitHW() {
 
 	isInitialized = true;
 	shutdown = false;
+
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+	SyncQrayAudioSources();
+#endif
 
 	return true;
 }
@@ -715,6 +759,9 @@ bool idSoundSystemLocal::ResetALDevice()
 	if ( alcResetDeviceSOFT( openalDevice, attrList ) ) {
 		common->Printf( "OpenAL: resetting device succeeded!\n" );
 		resetRetryCount = 0;
+#if defined(D3_QUAKERAY) && !defined(ID_DEDICATED)
+		SyncQrayAudioSources();
+#endif
 		return true;
 	} else if ( resetRetryCount == 0 ) {
 		common->Warning( "OpenAL: resetting device FAILED!\n" );

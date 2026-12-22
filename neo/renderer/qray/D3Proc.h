@@ -77,6 +77,26 @@ struct D3BvhTriangle
     uint32_t surfaceIndex = 0u;
 };
 
+enum D3SurfFlagBits : uint8_t
+{
+    D3SurfFlag_Sky         = 1u << 0,
+    D3SurfFlag_Liquid      = 1u << 1,
+    D3SurfFlag_Glass       = 1u << 2,
+    D3SurfFlag_AlphaTested = 1u << 3,
+};
+
+enum D3RaySurfaceFilter : uint32_t
+{
+    D3RayFilter_None            = 0u,
+    D3RayFilter_IgnoreLiquids   = 1u << 0,
+    D3RayFilter_IgnoreGlass     = 1u << 1,
+    D3RayFilter_IgnoreAlphaTested = 1u << 2,
+    D3RayFilter_IgnoreSky       = 1u << 3,
+    D3RayFilter_SolidAndSkyOnly = D3RayFilter_IgnoreLiquids | D3RayFilter_IgnoreGlass |
+                                  D3RayFilter_IgnoreAlphaTested,
+    D3RayFilter_OcclusionSolid  = D3RayFilter_IgnoreLiquids | D3RayFilter_IgnoreSky,
+};
+
 struct D3SceneRayAccelerator
 {
     const EditorSurface *surfacesPtr = nullptr;
@@ -84,18 +104,21 @@ struct D3SceneRayAccelerator
     size_t totalIndexCount = 0;
     std::vector<D3BvhNode> nodes;
     std::vector<D3BvhTriangle> triangles;
+    std::vector<uint8_t> surfaceFlags;
     bool built = false;
 };
 
 void BuildD3SceneRayAccelerator(const EditorScene &scene, D3SceneRayAccelerator &outAccel);
 
 bool ProbeD3EditorSceneRay(const EditorScene &scene, const float originUnits[3],
-                           const float dir[3], float maxDistUnits, D3SceneProbeHit &outHit);
+                           const float dir[3], float maxDistUnits, D3SceneProbeHit &outHit,
+                           uint32_t filterFlags = D3RayFilter_None);
 
 bool ProbeD3EditorSceneRayFast(const EditorScene &scene, const D3SceneRayAccelerator &accel,
                                const float originUnits[3], const float dir[3],
                                float maxDistUnits, D3SceneProbeHit &outHit,
-                               bool skipLeafLookup = false);
+                               bool skipLeafLookup = false,
+                               uint32_t filterFlags = D3RayFilter_None);
 
 bool ExtractD3ProcLightsMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
                                const EditorScene &scene, std::vector<EditorLight> &outLights,
