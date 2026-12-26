@@ -193,7 +193,8 @@ void SCR_DrawTextRightAlign( float &y, const char *text, ... ) {
 SCR_DrawFPS
 ==================
 */
-#define	FPS_FRAMES	64
+#define	FPS_FRAMES	256
+#define	FPS_WINDOW_MS	250.0
 float SCR_DrawFPS( float y ) {
 	static float previousTimes[FPS_FRAMES];
 	static int	index;
@@ -202,26 +203,37 @@ float SCR_DrawFPS( float y ) {
 	// don't use serverTime, because that will be drifting to
 	// correct for internet lag changes, timescales, timedemos, etc
 	double t = Sys_MillisecondsPrecise();
-	float frameTime = t - previous;
+	if ( previous == 0.0 ) {
+		previous = t;
+		return y + BIGCHAR_HEIGHT + 4;
+	}
+	float frameTime = static_cast<float>( t - previous );
 	previous = t;
 
 	previousTimes[index % FPS_FRAMES] = frameTime;
 	index++;
-	if ( index > FPS_FRAMES ) {
-		// average multiple frames together to smooth changes out a bit
+	if ( index > 4 ) {
+		// Average over the last ~250ms (capped to FPS_FRAMES samples) for stable 10-1000+ FPS readouts.
+		const int maxSamples = ( index < FPS_FRAMES ) ? index : FPS_FRAMES;
 		float total = 0.0f;
-		float minTime = 10000;
-		float maxTime = 0;
-		for ( int i = 0 ; i < FPS_FRAMES ; i++ ) {
-			float pt = previousTimes[i];
+		float minTime = 10000.0f;
+		float maxTime = 0.0f;
+		int count = 0;
+		for ( int i = 0 ; i < maxSamples ; i++ ) {
+			const int slot = ( index - 1 - i ) % FPS_FRAMES;
+			float pt = previousTimes[slot];
 			total += pt;
 			minTime = Min( minTime, pt );
 			maxTime = Max( maxTime, pt );
+			count++;
+			if ( count >= 4 && total >= static_cast<float>( FPS_WINDOW_MS ) ) {
+				break;
+			}
 		}
-		if ( total == 0.0f ) {
+		if ( total <= 0.0f ) {
 			total = 0.1f;
 		}
-		float fps = (1000.0f * FPS_FRAMES) / total;
+		float fps = ( 1000.0f * count ) / total;
 
 		char* s = va( "%.2ffps", fps );
 		int w = strlen( s ) * BIGCHAR_WIDTH;
@@ -231,7 +243,7 @@ float SCR_DrawFPS( float y ) {
 		if ( com_showFPS.GetInteger() > 1 ) {
 			y +=  BIGCHAR_HEIGHT + 4;
 
-			s = va( "avg %.2fms min %.2f max %.2f", total * (1.0f / FPS_FRAMES), minTime, maxTime );
+			s = va( "avg %.2fms min %.2f max %.2f", total / static_cast<float>( count ), minTime, maxTime );
 			w = strlen ( s ) * SMALLCHAR_WIDTH;
 			renderSystem->DrawSmallStringExt( 635 - w, idMath::FtoiFast( y ) + 2, s, colorWhite, true, localConsole.charSetShader );
 		}

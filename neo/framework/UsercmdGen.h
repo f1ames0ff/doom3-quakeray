@@ -167,4 +167,12 @@ public:
 
 extern idUsercmdGen	*usercmdGen;
 
+// Engine-internal non-virtual helpers for decoupled high-Hz rendering (keeps idUsercmdGen ABI intact).
+void				UsercmdGen_PollSubTicMouse( void );
+void				UsercmdGen_BeginTicMouseConsume( void );
+void				UsercmdGen_GetRenderMouseState( float &outTicYawDeg, float &outTicPitchDeg,
+													float &outSubTicYawDeg, float &outSubTicPitchDeg,
+													bool &outInhibited );
+void				UsercmdGen_ResetSubTicMouse( void );
+
 #endif /* !__USERCMDGEN_H__ */

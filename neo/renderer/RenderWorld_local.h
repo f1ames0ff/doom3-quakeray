@@ -185,6 +185,28 @@ public:
 
 	bool					generateAllInteractionsCalled;
 
+	static constexpr int	kMaxInterpViewSlots = 4;
+	struct InterpCameraSlot {
+		idVec3				prevOrg;
+		idMat3				prevAxis;
+		float				prevFovX;
+		float				prevFovY;
+		int					prevTimeMs;
+
+		idVec3				currOrg;
+		idMat3				currAxis;
+		float				currFovX;
+		float				currFovY;
+		int					currTimeMs;
+
+		int					viewID;
+		bool				cramZNear;
+		int					lastGameTic;
+		bool				valid;
+		bool				hasPrev;
+	};
+	InterpCameraSlot		interpCamSlots[kMaxInterpViewSlots];
+
 	//-----------------------
 	// RenderWorld_load.cpp
 

@@ -30,6 +30,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "idlib/math/Interpolate.h"
 #include "framework/Game.h"
 #include "renderer/VertexCache.h"
+#include "renderer/RenderInterpolation.h"
 #include "renderer/RenderWorld_local.h"
 #include "ui/Window.h"
 
@@ -1123,13 +1124,17 @@ it and any necessary overlays
 ===================
 */
 idRenderModel *R_EntityDefDynamicModel( idRenderEntityLocal *def ) {
-	bool callbackUpdate;
+	bool callbackUpdate = false;
+	bool skipMd5Callback = false;
+	const bool isMd5Interp = R_InterpTryPrepareMd5DynamicModel( def, skipMd5Callback );
 
 	// allow deferred entities to construct themselves
-	if ( def->parms.callback ) {
+	if ( def->parms.callback && !skipMd5Callback ) {
 		callbackUpdate = R_IssueEntityDefCallback( def );
-	} else {
-		callbackUpdate = false;
+	}
+
+	if ( isMd5Interp ) {
+		R_InterpCaptureMd5CurrJoints( def );
 	}
 
 	idRenderModel *model = def->parms.hModel;
@@ -1144,8 +1149,15 @@ idRenderModel *R_EntityDefDynamicModel( idRenderEntityLocal *def ) {
 		return model;
 	}
 
+	bool forceMd5Rebuild = false;
+	idJointMat *savedMd5Joints = NULL;
+	bool usedBlendedMd5Joints = false;
+	if ( isMd5Interp ) {
+		R_InterpSelectMd5JointsForRender( def, forceMd5Rebuild, savedMd5Joints, usedBlendedMd5Joints );
+	}
+
 	// continously animating models (particle systems, etc) will have their snapshot updated every single view
-	if ( callbackUpdate || ( model->IsDynamicModel() == DM_CONTINUOUS && def->dynamicModelFrameCount != tr.frameCount ) ) {
+	if ( callbackUpdate || forceMd5Rebuild || ( model->IsDynamicModel() == DM_CONTINUOUS && def->dynamicModelFrameCount != tr.frameCount ) ) {
 		R_ClearEntityDefDynamicModel( def );
 	}
 
@@ -1179,6 +1191,10 @@ idRenderModel *R_EntityDefDynamicModel( idRenderEntityLocal *def ) {
 
 		def->dynamicModel = def->cachedDynamicModel;
 		def->dynamicModelFrameCount = tr.frameCount;
+	}
+
+	if ( isMd5Interp ) {
+		R_InterpFinishMd5DynamicModel( def, savedMd5Joints, usedBlendedMd5Joints );
 	}
 
 	// set model depth hack value

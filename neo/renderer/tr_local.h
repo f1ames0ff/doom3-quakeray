@@ -30,6 +30,9 @@ If you have questions concerning this license or the applicable additional terms
 #define __TR_LOCAL_H__
 
 #include <cstdint>
+#include <vector>
+
+#include "idlib/geometry/JointTransform.h"
 
 class idScreenRect; // yay for include recursion
 
@@ -238,6 +241,26 @@ public:
 	idInteraction *			lastInteraction;
 
 	struct doublePortal_s *	foggedPortals;
+
+	struct InterpLightPose {
+		idVec3				origin;
+		idVec3				lightRadius;
+		idVec3				lightCenter;
+		idVec3				target;
+		idVec3				right;
+		idVec3				up;
+		idVec3				start;
+		idVec3				end;
+		idMat3				axis;
+		bool				pointLight;
+		bool				parallel;
+	};
+	InterpLightPose			interpPrev;
+	InterpLightPose			interpCurr;
+	bool					interpPoseValid;
+	bool					interpHasPrev;
+	bool					interpApplied;
+	bool					interpMoved;
 };
 
 
@@ -294,6 +317,23 @@ public:
 	idInteraction *			lastInteraction;
 
 	bool					needsPortalSky;
+
+	idVec3					interpPrevOrigin;
+	idVec3					interpCurrOrigin;
+	idMat3					interpPrevAxis;
+	idMat3					interpCurrAxis;
+	bool					interpPoseValid;
+	bool					interpHasPrev;
+	bool					interpApplied;
+	idRenderModel *			interpLastModel;
+	std::vector<idJointMat>	interpPrevJoints;
+	std::vector<idJointMat>	interpCurrJoints;
+	std::vector<idJointMat>	interpBlendedJoints;
+	int						interpJointsTic;
+	bool					interpJointsDiffer;
+	bool					interpDynamicModelIsBlended;
+	int						interpBlendedFrameCount;
+	float					interpBlendedAlpha;
 };
 
 

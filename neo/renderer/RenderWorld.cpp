@@ -30,6 +30,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/Session.h"
 #include "framework/DeclSkin.h"
 #include "renderer/GuiModel.h"
+#include "renderer/RenderInterpolation.h"
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
@@ -152,6 +153,8 @@ idRenderWorldLocal::idRenderWorldLocal() {
 	interactionTable = 0;
 	interactionTableWidth = 0;
 	interactionTableHeight = 0;
+
+	R_InterpResetWorld( this );
 }
 
 /*
@@ -281,6 +284,7 @@ void idRenderWorldLocal::UpdateEntityDef( qhandle_t entityHandle, const renderEn
 	def->parms = *re;
 
 	R_AxisToModelMatrix( def->parms.axis, def->parms.origin, def->modelMatrix );
+	R_InterpOnUpdateEntityDef( def, re );
 
 	def->lastModifiedFrameNum = tr.frameCount;
 	if ( session->writeDemo && def->archived ) {
@@ -448,6 +452,7 @@ void idRenderWorldLocal::UpdateLightDef( qhandle_t lightHandle, const renderLigh
 		R_CreateLightRefs( light );
 		R_CreateLightDefFogPortals( light );
 	}
+	R_InterpOnUpdateLightDef( light, rlight );
 }
 
 /*
@@ -753,7 +758,10 @@ void idRenderWorldLocal::RenderScene( const renderView_t *renderView ) {
 	// setup view parms for the initial view
 	//
 	viewDef_t		*parms = (viewDef_t *)R_ClearedFrameAlloc( sizeof( *parms ) );
-	parms->renderView = *renderView;
+	renderView_t	interpView;
+	float			interpFloatTime = renderView->time * 0.001f;
+	const bool		interpActive = R_InterpPrepareRenderScene( this, renderView, interpView, interpFloatTime );
+	parms->renderView = interpView;
 
 	if ( tr.takingScreenshot ) {
 		parms->renderView.forceUpdate = true;
@@ -772,8 +780,8 @@ void idRenderWorldLocal::RenderScene( const renderView_t *renderView ) {
 
 
 	parms->isSubview = false;
-	parms->initialViewAreaOrigin = renderView->vieworg;
-	parms->floatTime = parms->renderView.time * 0.001f;
+	parms->initialViewAreaOrigin = parms->renderView.vieworg;
+	parms->floatTime = interpFloatTime;
 	parms->renderWorld = this;
 
 	// use this time for any subsequent 2D rendering, so damage blobs/etc
@@ -819,7 +827,7 @@ void idRenderWorldLocal::RenderScene( const renderView_t *renderView ) {
 
 	// save this world for use by some console commands
 	tr.primaryWorld = this;
-	tr.primaryRenderView = *renderView;
+	tr.primaryRenderView = parms->renderView;
 	tr.primaryView = parms;
 
 	// rendering this view may cause other views to be rendered
@@ -827,6 +835,9 @@ void idRenderWorldLocal::RenderScene( const renderView_t *renderView ) {
 	// this will also cause any necessary entities and lights to be
 	// updated to the demo file
 	R_RenderView( parms );
+	if ( interpActive ) {
+		R_InterpEndRenderScene();
+	}
 
 	// now write delete commands for any modified-but-not-visible entities, and
 	// add the renderView command to the demo

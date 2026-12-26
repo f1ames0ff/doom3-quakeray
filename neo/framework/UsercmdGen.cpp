@@ -32,6 +32,10 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/CVarSystem.h"
 #include "framework/KeyInput.h"
 #include "framework/async/AsyncNetwork.h"
+#include "renderer/qray/D3RenderInterpCore.h"
+
+#include <utility>
+#include <vector>
 
 #include "framework/UsercmdGen.h"
 
@@ -343,7 +347,15 @@ public:
 
 	usercmd_t		GetDirectUsercmd( void );
 
+	void			PollSubTicMouse( void );
+	void			BeginTicMouseConsume( void );
+	void			GetRenderMouseState( float &outTicYawDeg, float &outTicPitchDeg,
+										 float &outSubTicYawDeg, float &outSubTicPitchDeg,
+										 bool &outInhibited ) const;
+	void			ResetSubTicMouse( void );
+
 private:
+	void			ProcessMouseButtonOrWheelEvent( int action, int value );
 	void			MakeCurrent( void );
 	void			InitCurrent( void );
 
@@ -396,6 +408,9 @@ private:
 
 	int				mouseDx, mouseDy;	// added to by mouse events
 	float			joystickAxis[MAX_JOYSTICK_AXIS];	// set by joystick events
+
+	D3SubTicMouseState				subTicMouse;
+	std::vector<std::pair<int,int>>	queuedMouseEvents;
 
 	int				pollTime;
 	int				lastPollTime;
@@ -1054,7 +1069,12 @@ void idUsercmdGenLocal::MakeCurrent( void ) {
 		KeyMove();
 
 		// get basic movement from mouse
+		idVec3 mouseAnglesBefore = viewangles;
 		MouseMove();
+		subTicMouse.RecordTicConsumedAngles(
+			viewangles[YAW] - mouseAnglesBefore[YAW],
+			viewangles[PITCH] - mouseAnglesBefore[PITCH],
+			true );
 
 		// check to make sure the angles haven't wrapped
 		if ( viewangles[PITCH] - oldAngles[PITCH] > 90 ) {
@@ -1065,6 +1085,7 @@ void idUsercmdGenLocal::MakeCurrent( void ) {
 	} else {
 		mouseDx = 0;
 		mouseDy = 0;
+		subTicMouse.ResetSubTicOnly();
 	}
 
 	for ( i = 0; i < 3; i++ ) {
@@ -1150,6 +1171,8 @@ void idUsercmdGenLocal::Clear( void ) {
 	mouseDx = mouseDy = 0;
 	mouseButton = 0;
 	mouseDown = false;
+	subTicMouse.Reset();
+	queuedMouseEvents.clear();
 }
 
 /*
@@ -1159,6 +1182,7 @@ idUsercmdGenLocal::ClearAngles
 */
 void idUsercmdGenLocal::ClearAngles( void ) {
 	viewangles.Zero();
+	subTicMouse.ResetSubTicOnly();
 }
 
 /*
@@ -1229,11 +1253,46 @@ void idUsercmdGenLocal::Key( int keyNum, bool down ) {
 
 /*
 ===================
+idUsercmdGenLocal::ProcessMouseButtonOrWheelEvent
+===================
+*/
+void idUsercmdGenLocal::ProcessMouseButtonOrWheelEvent( int action, int value ) {
+	if ( action >= M_ACTION1 && action <= M_ACTION8 ) {
+		mouseButton = K_MOUSE1 + ( action - M_ACTION1 );
+		mouseDown = ( value != 0 );
+		Key( mouseButton, mouseDown );
+	} else if ( action == M_DELTAZ ) {
+		int key = value < 0 ? K_MWHEELDOWN : K_MWHEELUP;
+		value = abs( value );
+		while ( value-- > 0 ) {
+			Key( key, true );
+			Key( key, false );
+			mouseButton = key;
+			mouseDown = true;
+		}
+	}
+}
+
+/*
+===================
 idUsercmdGenLocal::Mouse
 ===================
 */
 void idUsercmdGenLocal::Mouse( void ) {
 	int i, numEvents;
+
+	if ( !queuedMouseEvents.empty() ) {
+		for ( const auto &ev : queuedMouseEvents ) {
+			ProcessMouseButtonOrWheelEvent( ev.first, ev.second );
+		}
+		queuedMouseEvents.clear();
+	}
+
+	int pendingDx = 0;
+	int pendingDy = 0;
+	subTicMouse.ConsumePendingCounts( pendingDx, pendingDy );
+	mouseDx += pendingDx;
+	mouseDy += pendingDy;
 
 	numEvents = Sys_PollMouseInputEvents();
 
@@ -1245,9 +1304,7 @@ void idUsercmdGenLocal::Mouse( void ) {
 			int action, value;
 			if ( Sys_ReturnMouseInputEvent( i, action, value ) ) {
 				if ( action >= M_ACTION1 && action <= M_ACTION8 ) {
-					mouseButton = K_MOUSE1 + ( action - M_ACTION1 );
-					mouseDown = ( value != 0 );
-					Key( mouseButton, mouseDown );
+					ProcessMouseButtonOrWheelEvent( action, value );
 				} else {
 					switch ( action ) {
 						case M_DELTAX:
@@ -1259,14 +1316,7 @@ void idUsercmdGenLocal::Mouse( void ) {
 							continuousMouseY += value;
 							break;
 						case M_DELTAZ:
-							int key = value < 0 ? K_MWHEELDOWN : K_MWHEELUP;
-							value = abs( value );
-							while( value-- > 0 ) {
-								Key( key, true );
-								Key( key, false );
-								mouseButton = key;
-								mouseDown = true;
-							}
+							ProcessMouseButtonOrWheelEvent( action, value );
 							break;
 					}
 				}
@@ -1275,6 +1325,99 @@ void idUsercmdGenLocal::Mouse( void ) {
 	}
 
 	Sys_EndMouseInputEvents();
+}
+
+/*
+===================
+idUsercmdGenLocal::PollSubTicMouse
+===================
+*/
+void idUsercmdGenLocal::PollSubTicMouse( void ) {
+	if ( !initialized ) {
+		return;
+	}
+
+	const int numEvents = Sys_PollMouseInputEvents();
+	if ( numEvents <= 0 ) {
+		Sys_EndMouseInputEvents();
+		if ( Inhibited() ) {
+			subTicMouse.ResetSubTicOnly();
+		}
+		return;
+	}
+
+	const bool inhibited = Inhibited();
+	const bool strafing = ( ButtonState( UB_STRAFE ) != 0 );
+	const bool mlookActive = in_freeLook.GetBool() || ( ButtonState( UB_MLOOK ) != 0 );
+	const bool allowYaw = !inhibited && !strafing;
+	const bool allowPitch = allowYaw && mlookActive;
+	const float sens = sensitivity.GetFloat();
+	const float invYaw = ( m_invertLook.GetInteger() & 2 ) ? -1.0f : 1.0f;
+	const float invPitch = ( m_invertLook.GetInteger() & 1 ) ? -1.0f : 1.0f;
+	const float yawPerCount = -m_yaw.GetFloat() * sens * invYaw;
+	const float pitchPerCount = m_pitch.GetFloat() * sens * invPitch;
+
+	if ( inhibited ) {
+		subTicMouse.ResetSubTicOnly();
+	}
+
+	for ( int i = 0; i < numEvents; ++i ) {
+		int action = 0;
+		int value = 0;
+		if ( !Sys_ReturnMouseInputEvent( i, action, value ) ) {
+			continue;
+		}
+		if ( action == M_DELTAX ) {
+			continuousMouseX += value;
+			subTicMouse.AddRawMotion( value, 0, yawPerCount, pitchPerCount, allowYaw, false );
+		} else if ( action == M_DELTAY ) {
+			continuousMouseY += value;
+			subTicMouse.AddRawMotion( 0, value, yawPerCount, pitchPerCount, false, allowPitch );
+		} else if ( ( action >= M_ACTION1 && action <= M_ACTION8 ) || action == M_DELTAZ ) {
+			queuedMouseEvents.emplace_back( action, value );
+		}
+	}
+
+	Sys_EndMouseInputEvents();
+}
+
+void idUsercmdGenLocal::BeginTicMouseConsume( void ) {
+	subTicMouse.BeginTicConsume();
+}
+
+void idUsercmdGenLocal::GetRenderMouseState( float &outTicYawDeg, float &outTicPitchDeg,
+											 float &outSubTicYawDeg, float &outSubTicPitchDeg,
+											 bool &outInhibited ) const {
+	outTicYawDeg = subTicMouse.lastTicYawDeg;
+	outTicPitchDeg = subTicMouse.lastTicPitchDeg;
+	outSubTicYawDeg = subTicMouse.subTicYawDeg;
+	outSubTicPitchDeg = subTicMouse.subTicPitchDeg;
+	outInhibited = ( inhibitCommands != 0 );
+}
+
+void idUsercmdGenLocal::ResetSubTicMouse( void ) {
+	subTicMouse.Reset();
+	queuedMouseEvents.clear();
+}
+
+void UsercmdGen_PollSubTicMouse( void ) {
+	localUsercmdGen.PollSubTicMouse();
+}
+
+void UsercmdGen_BeginTicMouseConsume( void ) {
+	localUsercmdGen.BeginTicMouseConsume();
+}
+
+void UsercmdGen_GetRenderMouseState( float &outTicYawDeg, float &outTicPitchDeg,
+									 float &outSubTicYawDeg, float &outSubTicPitchDeg,
+									 bool &outInhibited ) {
+	localUsercmdGen.GetRenderMouseState( outTicYawDeg, outTicPitchDeg,
+										 outSubTicYawDeg, outSubTicPitchDeg,
+										 outInhibited );
+}
+
+void UsercmdGen_ResetSubTicMouse( void ) {
+	localUsercmdGen.ResetSubTicMouse();
 }
 
 /*

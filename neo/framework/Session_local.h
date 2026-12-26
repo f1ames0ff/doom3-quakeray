@@ -113,6 +113,9 @@ public:
 
 	virtual void		Frame();
 
+	bool				AllowUnlockedFPS() const;
+	bool				IsMenuOrPaused() const;
+
 	virtual bool		IsMultiplayer();
 
 	virtual bool		ProcessEvent( const sysEvent_t *event );

@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/Material.h"
 #include "renderer/GuiModel.h"
 #include "renderer/VertexCache.h"
+#include "renderer/RenderInterpolation.h"
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
@@ -631,6 +632,7 @@ void idRenderSystemLocal::BeginFrame( int windowWidth, int windowHeight ) {
 
 	// this is the ONLY place this is modified
 	frameCount++;
+	R_InterpBeginFrame();
 
 	// just in case we did a common->Error while this
 	// was set
@@ -709,6 +711,7 @@ void idRenderSystemLocal::EndFrame( int *frontEndMsec, int *backEndMsec ) {
 
 	// start the back end up again with the new command list
 	R_IssueRenderCommands();
+	R_InterpRestoreAllWorlds();
 
 	// use the other buffers next frame, because another CPU
 	// may still be rendering into the current buffers

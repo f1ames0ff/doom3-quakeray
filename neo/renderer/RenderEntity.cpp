@@ -58,6 +58,20 @@ idRenderEntityLocal::idRenderEntityLocal() {
 	firstInteraction		= NULL;
 	lastInteraction			= NULL;
 	needsPortalSky			= false;
+
+	interpPrevOrigin		= vec3_zero;
+	interpCurrOrigin		= vec3_zero;
+	interpPrevAxis			= mat3_identity;
+	interpCurrAxis			= mat3_identity;
+	interpPoseValid			= false;
+	interpHasPrev			= false;
+	interpApplied			= false;
+	interpLastModel			= NULL;
+	interpJointsTic			= -1;
+	interpJointsDiffer		= false;
+	interpDynamicModelIsBlended = false;
+	interpBlendedFrameCount	= -1;
+	interpBlendedAlpha		= -1.0f;
 }
 
 void idRenderEntityLocal::FreeRenderEntity() {
@@ -109,6 +123,15 @@ idRenderLightLocal::idRenderLightLocal() {
 	foggedPortals			= NULL;
 	firstInteraction		= NULL;
 	lastInteraction			= NULL;
+
+	memset( &interpPrev, 0, sizeof( interpPrev ) );
+	memset( &interpCurr, 0, sizeof( interpCurr ) );
+	interpPrev.axis			= mat3_identity;
+	interpCurr.axis			= mat3_identity;
+	interpPoseValid			= false;
+	interpHasPrev			= false;
+	interpApplied			= false;
+	interpMoved				= false;
 }
 
 void idRenderLightLocal::FreeRenderLight() {
