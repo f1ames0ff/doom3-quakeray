@@ -53,7 +53,7 @@ struct D3FixedTicClock
 
         const double rawDtSec = rawDtMs * 0.001;
         renderDtSec = D3Clamp(rawDtSec, 0.0001, 0.05);
-        monotonicRenderTimeSec += std::max(rawDtSec, 0.0001);
+        monotonicRenderTimeSec += (std::max)(rawDtSec, 0.0001);
 
         if (!advanceSim)
         {
@@ -96,7 +96,7 @@ struct D3FixedTicClock
         lastWallMs = nowMs;
         const double rawDtSec = rawDtMs * 0.001;
         renderDtSec = D3Clamp(rawDtSec, 0.0001, 0.05);
-        monotonicRenderTimeSec += std::max(rawDtSec, 0.0001);
+        monotonicRenderTimeSec += (std::max)(rawDtSec, 0.0001);
         alpha = 1.0;
     }
 
@@ -199,7 +199,7 @@ inline D3Quat D3Mat3ToQuat(const float m[9])
         const int j = next[i];
         const int k = next[j];
         const float t = (at(i, i) - (at(j, j) + at(k, k))) + 1.0f;
-        const float s = 0.5f / std::sqrt(std::max(t, 1e-12f));
+        const float s = 0.5f / std::sqrt((std::max)(t, 1e-12f));
         float comp[4]{};
         comp[i] = s * t;
         comp[3] = (at(k, j) - at(j, k)) * s;
@@ -279,7 +279,7 @@ inline D3Quat D3SlerpQuat(const D3Quat &a, const D3Quat &b, float alpha)
         to.w = -to.w;
         dot = -dot;
     }
-    dot = std::min(dot, 1.0f);
+    dot = (std::min)(dot, 1.0f);
 
     float scale0 = 1.0f - t;
     float scale1 = t;
@@ -424,8 +424,8 @@ inline void D3ComputeInterpolatedFpvCamera(const float prevOrg[3], const float p
     D3Mat3ToAngles(prevAxis, prevPitch, prevYaw, prevRoll);
     D3Mat3ToAngles(currAxis, currPitch, currYaw, currRoll);
 
-    const float minPrevPitch = std::min(-maxPitchDeg, prevPitch);
-    const float maxPrevPitch = std::max(maxPitchDeg, prevPitch);
+    const float minPrevPitch = (std::min)(-maxPitchDeg, prevPitch);
+    const float maxPrevPitch = (std::max)(maxPitchDeg, prevPitch);
     const float prevMouseYaw = D3NormalizeAngle180(prevYaw + ticMouseYawDeg);
     const float prevMousePitch = D3Clamp(prevPitch + ticMousePitchDeg, minPrevPitch, maxPrevPitch);
 
@@ -433,8 +433,8 @@ inline void D3ComputeInterpolatedFpvCamera(const float prevOrg[3], const float p
     const float baseYaw = D3NormalizeAngle180(prevMouseYaw + t * D3AngleDelta180(prevMouseYaw, currYaw));
     const float baseRoll = D3NormalizeAngle180(prevRoll + t * D3AngleDelta180(prevRoll, currRoll));
 
-    const float minPitch = std::min(-maxPitchDeg, basePitch);
-    const float maxPitch = std::max(maxPitchDeg, basePitch);
+    const float minPitch = (std::min)(-maxPitchDeg, basePitch);
+    const float maxPitch = (std::max)(maxPitchDeg, basePitch);
     const float finalYaw = D3NormalizeAngle180(baseYaw + subTicYawDeg);
     const float finalPitch = D3Clamp(basePitch + subTicPitchDeg, minPitch, maxPitch);
     D3AnglesToMat3(finalPitch, finalYaw, baseRoll, outAxis);
