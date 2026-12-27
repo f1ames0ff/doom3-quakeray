@@ -261,6 +261,8 @@ public:
 	bool					interpHasPrev;
 	bool					interpApplied;
 	bool					interpMoved;
+	int						interpPrevTic;
+	int						interpCurrTic;
 };
 
 
@@ -325,13 +327,17 @@ public:
 	bool					interpPoseValid;
 	bool					interpHasPrev;
 	bool					interpApplied;
+	int						interpPrevTic;
+	int						interpCurrTic;
 	idRenderModel *			interpLastModel;
 	std::vector<idJointMat>	interpPrevJoints;
 	std::vector<idJointMat>	interpCurrJoints;
 	std::vector<idJointMat>	interpBlendedJoints;
+	int						interpPrevJointsTic;
 	int						interpJointsTic;
 	bool					interpJointsDiffer;
 	bool					interpDynamicModelIsBlended;
+	bool					interpDynamicModelDirty;
 	int						interpBlendedFrameCount;
 	float					interpBlendedAlpha;
 };

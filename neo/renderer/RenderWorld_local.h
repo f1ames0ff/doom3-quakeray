@@ -201,11 +201,35 @@ public:
 
 		int					viewID;
 		bool				cramZNear;
+		int					prevTic;
+		int					currTic;
 		int					lastGameTic;
 		bool				valid;
 		bool				hasPrev;
 	};
 	InterpCameraSlot		interpCamSlots[kMaxInterpViewSlots];
+
+	struct InterpTicCameraState {
+		idVec3				prevOrg;
+		idMat3				prevAxis;
+		float				prevFovX;
+		float				prevFovY;
+		int					prevTimeMs;
+
+		idVec3				currOrg;
+		idMat3				currAxis;
+		float				currFovX;
+		float				currFovY;
+		int					currTimeMs;
+
+		int					viewID;
+		bool				cramZNear;
+		int					prevTic;
+		int					currTic;
+		bool				valid;
+		bool				hasPrev;
+	};
+	InterpTicCameraState	interpTicCam;
 
 	//-----------------------
 	// RenderWorld_load.cpp

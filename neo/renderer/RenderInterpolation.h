@@ -11,7 +11,7 @@ struct renderView_s;
 
 // Engine-internal sub-tic interpolation hooks (no changes to idGame / idRenderSystem ABI).
 void R_InterpBeginGameTic( int nextGameTic );
-void R_InterpEndGameTic( int gameTic );
+void R_InterpEndGameTic( int gameTic, bool isIntermediateTic = false );
 void R_InterpResetAll( void );
 void R_InterpResetWorld( idRenderWorldLocal *rw );
 void R_InterpBeginFrame( void );
@@ -24,6 +24,7 @@ float R_InterpGetAlpha( void );
 
 void R_InterpOnUpdateEntityDef( idRenderEntityLocal *def, const renderEntity_s *re );
 void R_InterpOnUpdateLightDef( idRenderLightLocal *ld, const renderLight_s *rlight );
+void R_InterpOnSetRenderView( idRenderWorldLocal *rw, const renderView_s *rv );
 
 bool R_InterpPrepareRenderScene( idRenderWorldLocal *rw, const renderView_s *inView,
 								 renderView_s &outView, float &outFloatTime );

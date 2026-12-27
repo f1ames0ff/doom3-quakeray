@@ -2279,6 +2279,7 @@ void idWeapon::PresentWeapon( bool showViewModel ) {
 				} else {
 					//Manually update the position of the emitter so it follows the weapon
 					renderEntity_t* rendEnt = part->emitter->GetRenderEntity();
+					rendEnt->allowSurfaceInViewID = owner->entityNumber + 1;
 					GetGlobalJointTransform( true, part->joint, rendEnt->origin, rendEnt->axis );
 
 					if ( part->emitter->GetModelDefHandle() != -1 ) {

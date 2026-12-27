@@ -116,6 +116,22 @@ void ShiftWorldForNewTic( idRenderWorldLocal *rw, int nextGameTic ) {
 	R_InterpRestoreWorld( rw );
 
 	const int prevTic = g_currentGameTic;
+	const bool contiguousTic = ( prevTic > 0 && ( nextGameTic - prevTic ) == 1 );
+
+	idRenderWorldLocal::InterpTicCameraState &ticCam = rw->interpTicCam;
+	if ( ticCam.valid && ticCam.currTic == prevTic && contiguousTic ) {
+		ticCam.prevOrg = ticCam.currOrg;
+		ticCam.prevAxis = ticCam.currAxis;
+		ticCam.prevFovX = ticCam.currFovX;
+		ticCam.prevFovY = ticCam.currFovY;
+		ticCam.prevTimeMs = ticCam.currTimeMs;
+		ticCam.prevTic = prevTic;
+		ticCam.hasPrev = true;
+	} else {
+		ticCam.prevTic = -1;
+		ticCam.hasPrev = false;
+	}
+
 	for ( int i = 0; i < rw->entityDefs.Num(); ++i ) {
 		idRenderEntityLocal *def = rw->entityDefs[i];
 		if ( !def ) {
@@ -124,13 +140,23 @@ void ShiftWorldForNewTic( idRenderWorldLocal *rw, int nextGameTic ) {
 		if ( def->interpPoseValid ) {
 			def->interpPrevOrigin = def->interpCurrOrigin;
 			def->interpPrevAxis = def->interpCurrAxis;
-			def->interpHasPrev = true;
+			const bool wasAtPrev = ( def->interpCurrTic == prevTic || def->interpCurrTic >= 0 );
+			if ( contiguousTic && wasAtPrev ) {
+				def->interpPrevTic = prevTic;
+				def->interpCurrTic = nextGameTic;
+				def->interpHasPrev = true;
+			} else {
+				def->interpPrevTic = -1;
+				def->interpCurrTic = nextGameTic;
+				def->interpHasPrev = false;
+			}
 		}
-		if ( def->interpJointsTic == prevTic && !def->interpCurrJoints.empty() &&
-			 ( nextGameTic - prevTic ) == 1 ) {
+		if ( contiguousTic && def->interpJointsTic == prevTic && !def->interpCurrJoints.empty() ) {
 			def->interpPrevJoints = def->interpCurrJoints;
+			def->interpPrevJointsTic = prevTic;
 		} else if ( def->interpJointsTic != nextGameTic ) {
 			def->interpPrevJoints.clear();
+			def->interpPrevJointsTic = -1;
 		}
 		def->interpJointsDiffer = false;
 	}
@@ -142,7 +168,16 @@ void ShiftWorldForNewTic( idRenderWorldLocal *rw, int nextGameTic ) {
 		}
 		if ( ld->interpPoseValid ) {
 			ld->interpPrev = ld->interpCurr;
-			ld->interpHasPrev = true;
+			const bool wasAtPrev = ( ld->interpCurrTic == prevTic || ld->interpCurrTic >= 0 );
+			if ( contiguousTic && wasAtPrev ) {
+				ld->interpPrevTic = prevTic;
+				ld->interpCurrTic = nextGameTic;
+				ld->interpHasPrev = true;
+			} else {
+				ld->interpPrevTic = -1;
+				ld->interpCurrTic = nextGameTic;
+				ld->interpHasPrev = false;
+			}
 			ld->interpMoved = false;
 		}
 	}
@@ -183,14 +218,19 @@ void ApplyWorldPoseInterpolation( idRenderWorldLocal *rw,
 			continue;
 		}
 
-		const bool isFpvEntity = ( viewId > 0 && def->parms.allowSurfaceInViewID == viewId );
+		const bool isFpvEntity = def->parms.weaponDepthHack ||
+								 ( viewId > 0 && def->parms.allowSurfaceInViewID == viewId );
 		if ( isFpvEntity && lockFpvToCamera ) {
 			float entPrevOrg[3]{}, entCurrOrg[3]{}, outOrg[3]{};
 			float entPrevAxis[9]{}, entCurrAxis[9]{}, outAxis[9]{};
 			Vec3ToArr( def->interpCurrOrigin, entCurrOrg );
 			Mat3ToArr( def->interpCurrAxis, entCurrAxis );
 
-			if ( def->interpHasPrev ) {
+			const bool canInterpFpv = D3CanInterpolateFpvLocalPose(
+				camSlot.hasPrev && !com_renderPaused, camSlot.prevTic, camSlot.currTic,
+				def->interpHasPrev, def->interpPrevTic, def->interpCurrTic,
+				g_currentGameTic );
+			if ( canInterpFpv ) {
 				Vec3ToArr( def->interpPrevOrigin, entPrevOrg );
 				Mat3ToArr( def->interpPrevAxis, entPrevAxis );
 				D3InterpolateCameraRelativePose(
@@ -217,7 +257,9 @@ void ApplyWorldPoseInterpolation( idRenderWorldLocal *rw,
 			continue;
 		}
 
-		if ( def->interpHasPrev && alpha < 0.9999f &&
+		if ( D3CanInterpolateTicPair( def->interpHasPrev, def->interpPrevTic,
+									  def->interpCurrTic, g_currentGameTic ) &&
+			 !com_renderPaused && alpha < 0.9999f &&
 			 ( def->interpPrevOrigin != def->interpCurrOrigin ||
 			   def->interpPrevAxis != def->interpCurrAxis ) ) {
 			float pOrg[3]{}, cOrg[3]{}, oOrg[3]{};
@@ -250,7 +292,11 @@ void ApplyWorldPoseInterpolation( idRenderWorldLocal *rw,
 			Vec3ToArr( ld->interpCurr.origin, lCurrOrg );
 			Mat3ToArr( ld->interpCurr.axis, lCurrAxis );
 
-			if ( ld->interpHasPrev ) {
+			const bool canInterpFpvLight = D3CanInterpolateFpvLocalPose(
+				camSlot.hasPrev && !com_renderPaused, camSlot.prevTic, camSlot.currTic,
+				ld->interpHasPrev, ld->interpPrevTic, ld->interpCurrTic,
+				g_currentGameTic );
+			if ( canInterpFpvLight ) {
 				Vec3ToArr( ld->interpPrev.origin, lPrevOrg );
 				Mat3ToArr( ld->interpPrev.axis, lPrevAxis );
 				D3InterpolateCameraRelativePose(
@@ -284,7 +330,9 @@ void ApplyWorldPoseInterpolation( idRenderWorldLocal *rw,
 			continue;
 		}
 
-		if ( ld->interpHasPrev && ld->interpMoved && alpha < 0.9999f ) {
+		if ( D3CanInterpolateTicPair( ld->interpHasPrev, ld->interpPrevTic,
+									  ld->interpCurrTic, g_currentGameTic ) &&
+			 !com_renderPaused && ld->interpMoved && alpha < 0.9999f ) {
 			float pAxis[9]{}, cAxis[9]{}, oAxis[9]{};
 			Mat3ToArr( ld->interpPrev.axis, pAxis );
 			Mat3ToArr( ld->interpCurr.axis, cAxis );
@@ -314,9 +362,36 @@ void R_InterpBeginGameTic( int nextGameTic ) {
 	g_currentGameTic = nextGameTic;
 }
 
-void R_InterpEndGameTic( int gameTic ) {
+void R_InterpEndGameTic( int gameTic, bool isIntermediateTic ) {
 	g_currentGameTic = gameTic;
 	g_renderSceneCallIndex = 0;
+
+	for ( int w = 0; w < tr.worlds.Num(); ++w ) {
+		idRenderWorldLocal *rw = tr.worlds[w];
+		if ( !rw ) {
+			continue;
+		}
+		for ( int i = 0; i < rw->entityDefs.Num(); ++i ) {
+			idRenderEntityLocal *def = rw->entityDefs[i];
+			if ( !def || def->entityRefs == nullptr || !def->parms.hModel ) {
+				continue;
+			}
+			if ( def->parms.hModel->IsDynamicModel() != DM_CACHED ||
+				 def->parms.joints == nullptr ||
+				 def->parms.numJoints <= 0 ) {
+				continue;
+			}
+			const bool isFpv = def->parms.weaponDepthHack ||
+							   ( def->parms.allowSurfaceInViewID > 0 );
+			const bool recentlyAnimated = ( def->interpJointsTic >= gameTic - 2 );
+			if ( isFpv || ( isIntermediateTic && recentlyAnimated ) ) {
+				if ( def->parms.callback != nullptr && def->interpJointsTic != gameTic ) {
+					def->parms.callback( &def->parms, nullptr );
+				}
+				R_InterpCaptureMd5CurrJoints( def );
+			}
+		}
+	}
 }
 
 void R_InterpResetWorld( idRenderWorldLocal *rw ) {
@@ -339,10 +414,30 @@ void R_InterpResetWorld( idRenderWorldLocal *rw ) {
 		slot.currTimeMs = 0;
 		slot.viewID = 0;
 		slot.cramZNear = false;
+		slot.prevTic = -1;
+		slot.currTic = -1;
 		slot.lastGameTic = -1;
 		slot.valid = false;
 		slot.hasPrev = false;
 	}
+
+	idRenderWorldLocal::InterpTicCameraState &ticCam = rw->interpTicCam;
+	ticCam.prevOrg = vec3_zero;
+	ticCam.prevAxis = mat3_identity;
+	ticCam.prevFovX = 0.0f;
+	ticCam.prevFovY = 0.0f;
+	ticCam.prevTimeMs = 0;
+	ticCam.currOrg = vec3_zero;
+	ticCam.currAxis = mat3_identity;
+	ticCam.currFovX = 0.0f;
+	ticCam.currFovY = 0.0f;
+	ticCam.currTimeMs = 0;
+	ticCam.viewID = 0;
+	ticCam.cramZNear = false;
+	ticCam.prevTic = -1;
+	ticCam.currTic = -1;
+	ticCam.valid = false;
+	ticCam.hasPrev = false;
 
 	for ( int i = 0; i < rw->entityDefs.Num(); ++i ) {
 		idRenderEntityLocal *def = rw->entityDefs[i];
@@ -351,12 +446,16 @@ void R_InterpResetWorld( idRenderWorldLocal *rw ) {
 		}
 		def->interpHasPrev = false;
 		def->interpPoseValid = false;
+		def->interpPrevTic = -1;
+		def->interpCurrTic = -1;
 		def->interpPrevJoints.clear();
 		def->interpCurrJoints.clear();
 		def->interpBlendedJoints.clear();
+		def->interpPrevJointsTic = -1;
 		def->interpJointsTic = -1;
 		def->interpJointsDiffer = false;
 		def->interpDynamicModelIsBlended = false;
+		def->interpDynamicModelDirty = false;
 		def->interpBlendedFrameCount = -1;
 		def->interpBlendedAlpha = -1.0f;
 	}
@@ -369,6 +468,8 @@ void R_InterpResetWorld( idRenderWorldLocal *rw ) {
 		ld->interpHasPrev = false;
 		ld->interpPoseValid = false;
 		ld->interpMoved = false;
+		ld->interpPrevTic = -1;
+		ld->interpCurrTic = -1;
 	}
 }
 
@@ -376,6 +477,7 @@ void R_InterpResetAll( void ) {
 	g_activeForCurrentView = false;
 	g_activeViewWorld = nullptr;
 	g_renderSceneCallIndex = 0;
+	Com_ResetRenderClock();
 	for ( int i = 0; i < tr.worlds.Num(); ++i ) {
 		R_InterpResetWorld( tr.worlds[i] );
 	}
@@ -437,20 +539,24 @@ void R_InterpOnUpdateEntityDef( idRenderEntityLocal *def, const renderEntity_s *
 	if ( !def->interpPoseValid || modelChanged || D3ShouldSnapPose( prevOrg, currOrg ) ) {
 		def->interpPrevOrigin = re->origin;
 		def->interpPrevAxis = re->axis;
+		def->interpPrevTic = -1;
 		def->interpHasPrev = false;
 		if ( modelChanged ) {
 			def->interpPrevJoints.clear();
 			def->interpCurrJoints.clear();
 			def->interpBlendedJoints.clear();
+			def->interpPrevJointsTic = -1;
 			def->interpJointsTic = -1;
 			def->interpJointsDiffer = false;
 			def->interpDynamicModelIsBlended = false;
+			def->interpDynamicModelDirty = true;
 			def->interpBlendedFrameCount = -1;
 		}
 	}
 
 	def->interpCurrOrigin = re->origin;
 	def->interpCurrAxis = re->axis;
+	def->interpCurrTic = g_currentGameTic;
 	def->interpLastModel = re->hModel;
 	def->interpPoseValid = true;
 	def->interpApplied = false;
@@ -471,6 +577,7 @@ void R_InterpOnUpdateLightDef( idRenderLightLocal *ld, const renderLight_s *rlig
 							 ( ld->interpPrev.parallel != curr.parallel );
 	if ( !ld->interpPoseValid || typeChanged || D3ShouldSnapPose( prevOrg, currOrg ) ) {
 		ld->interpPrev = curr;
+		ld->interpPrevTic = -1;
 		ld->interpHasPrev = false;
 		ld->interpMoved = false;
 	} else {
@@ -478,8 +585,42 @@ void R_InterpOnUpdateLightDef( idRenderLightLocal *ld, const renderLight_s *rlig
 	}
 
 	ld->interpCurr = curr;
+	ld->interpCurrTic = g_currentGameTic;
 	ld->interpPoseValid = true;
 	ld->interpApplied = false;
+}
+
+void R_InterpOnSetRenderView( idRenderWorldLocal *rw, const renderView_s *rv ) {
+	if ( !rw || !rv || g_currentGameTic <= 0 ) {
+		return;
+	}
+
+	idRenderWorldLocal::InterpTicCameraState &ticCam = rw->interpTicCam;
+	if ( ticCam.hasPrev && ticCam.prevTic == ( g_currentGameTic - 1 ) ) {
+		float prevOrgArr[3]{};
+		float currOrgArr[3]{};
+		Vec3ToArr( ticCam.prevOrg, prevOrgArr );
+		Vec3ToArr( rv->vieworg, currOrgArr );
+		if ( ticCam.viewID != rv->viewID ||
+			 ticCam.cramZNear != rv->cramZNear ||
+			 D3ShouldSnapPose( prevOrgArr, currOrgArr ) ) {
+			ticCam.hasPrev = false;
+			ticCam.prevTic = -1;
+		}
+	} else {
+		ticCam.hasPrev = false;
+		ticCam.prevTic = -1;
+	}
+
+	ticCam.currOrg = rv->vieworg;
+	ticCam.currAxis = rv->viewaxis;
+	ticCam.currFovX = rv->fov_x;
+	ticCam.currFovY = rv->fov_y;
+	ticCam.currTimeMs = rv->time;
+	ticCam.viewID = rv->viewID;
+	ticCam.cramZNear = rv->cramZNear;
+	ticCam.currTic = g_currentGameTic;
+	ticCam.valid = true;
 }
 
 bool R_InterpPrepareRenderScene( idRenderWorldLocal *rw, const renderView_s *inView,
@@ -503,32 +644,71 @@ bool R_InterpPrepareRenderScene( idRenderWorldLocal *rw, const renderView_s *inV
 
 	idRenderWorldLocal::InterpCameraSlot &slot = rw->interpCamSlots[slotIdx];
 	if ( slot.lastGameTic != g_currentGameTic ) {
-		float oldCurrOrg[3]{};
-		float newCurrOrg[3]{};
-		Vec3ToArr( slot.currOrg, oldCurrOrg );
-		Vec3ToArr( inView->vieworg, newCurrOrg );
+		const idRenderWorldLocal::InterpTicCameraState &ticCam = rw->interpTicCam;
+		const bool matchesTicCam =
+			ticCam.valid &&
+			ticCam.currTic == g_currentGameTic &&
+			ticCam.viewID == inView->viewID &&
+			ticCam.cramZNear == inView->cramZNear &&
+			( inView->vieworg - ticCam.currOrg ).LengthSqr() <= 1.0f;
 
-		const bool contiguous =
-			slot.valid &&
-			slot.viewID == inView->viewID &&
-			slot.cramZNear == inView->cramZNear &&
-			( g_currentGameTic - slot.lastGameTic ) <= 1 &&
-			!D3ShouldSnapPose( oldCurrOrg, newCurrOrg );
+		if ( matchesTicCam ) {
+			float prevOrgArr[3]{};
+			float newCurrOrg[3]{};
+			Vec3ToArr( ticCam.prevOrg, prevOrgArr );
+			Vec3ToArr( inView->vieworg, newCurrOrg );
 
-		if ( contiguous ) {
-			slot.prevOrg = slot.currOrg;
-			slot.prevAxis = slot.currAxis;
-			slot.prevFovX = slot.currFovX;
-			slot.prevFovY = slot.currFovY;
-			slot.prevTimeMs = slot.currTimeMs;
-			slot.hasPrev = true;
+			const bool hasValidPrev =
+				ticCam.hasPrev &&
+				ticCam.prevTic == ( g_currentGameTic - 1 ) &&
+				!D3ShouldSnapPose( prevOrgArr, newCurrOrg );
+			if ( hasValidPrev ) {
+				slot.prevOrg = ticCam.prevOrg;
+				slot.prevAxis = ticCam.prevAxis;
+				slot.prevFovX = ticCam.prevFovX;
+				slot.prevFovY = ticCam.prevFovY;
+				slot.prevTimeMs = ticCam.prevTimeMs;
+				slot.prevTic = ticCam.prevTic;
+				slot.hasPrev = true;
+			} else {
+				slot.prevOrg = inView->vieworg;
+				slot.prevAxis = inView->viewaxis;
+				slot.prevFovX = inView->fov_x;
+				slot.prevFovY = inView->fov_y;
+				slot.prevTimeMs = inView->time;
+				slot.prevTic = -1;
+				slot.hasPrev = false;
+			}
 		} else {
-			slot.prevOrg = inView->vieworg;
-			slot.prevAxis = inView->viewaxis;
-			slot.prevFovX = inView->fov_x;
-			slot.prevFovY = inView->fov_y;
-			slot.prevTimeMs = inView->time;
-			slot.hasPrev = false;
+			float oldCurrOrg[3]{};
+			float newCurrOrg[3]{};
+			Vec3ToArr( slot.currOrg, oldCurrOrg );
+			Vec3ToArr( inView->vieworg, newCurrOrg );
+
+			const bool contiguous =
+				slot.valid &&
+				slot.viewID == inView->viewID &&
+				slot.cramZNear == inView->cramZNear &&
+				slot.currTic == ( g_currentGameTic - 1 ) &&
+				!D3ShouldSnapPose( oldCurrOrg, newCurrOrg );
+
+			if ( contiguous ) {
+				slot.prevOrg = slot.currOrg;
+				slot.prevAxis = slot.currAxis;
+				slot.prevFovX = slot.currFovX;
+				slot.prevFovY = slot.currFovY;
+				slot.prevTimeMs = slot.currTimeMs;
+				slot.prevTic = slot.currTic;
+				slot.hasPrev = true;
+			} else {
+				slot.prevOrg = inView->vieworg;
+				slot.prevAxis = inView->viewaxis;
+				slot.prevFovX = inView->fov_x;
+				slot.prevFovY = inView->fov_y;
+				slot.prevTimeMs = inView->time;
+				slot.prevTic = -1;
+				slot.hasPrev = false;
+			}
 		}
 
 		slot.currOrg = inView->vieworg;
@@ -538,6 +718,7 @@ bool R_InterpPrepareRenderScene( idRenderWorldLocal *rw, const renderView_s *inV
 		slot.currTimeMs = inView->time;
 		slot.viewID = inView->viewID;
 		slot.cramZNear = inView->cramZNear;
+		slot.currTic = g_currentGameTic;
 		slot.lastGameTic = g_currentGameTic;
 		slot.valid = true;
 	}
@@ -628,7 +809,9 @@ void R_InterpCaptureMd5CurrJoints( idRenderEntityLocal *def ) {
 		def->interpCurrJoints.resize( count );
 		std::memcpy( def->interpCurrJoints.data(), def->parms.joints, count * sizeof( idJointMat ) );
 		def->interpJointsTic = g_currentGameTic;
-		if ( def->interpPrevJoints.size() == count ) {
+		def->interpDynamicModelDirty = true;
+		if ( def->interpPrevJointsTic == ( g_currentGameTic - 1 ) &&
+			 def->interpPrevJoints.size() == count ) {
 			def->interpJointsDiffer = D3JointMatsDiffer(
 				def->interpPrevJoints.data()->ToFloatPtr(),
 				def->interpCurrJoints.data()->ToFloatPtr(),
@@ -650,6 +833,8 @@ void R_InterpSelectMd5JointsForRender( idRenderEntityLocal *def, bool &outForceR
 	const float alpha = com_renderPaused ? 1.0f : R_InterpGetAlpha();
 	const size_t count = static_cast<size_t>( def->parms.numJoints );
 	const bool wantBlend = def->interpJointsDiffer && ( alpha < 0.9995f ) &&
+						   def->interpJointsTic == g_currentGameTic &&
+						   def->interpPrevJointsTic == ( g_currentGameTic - 1 ) &&
 						   def->interpPrevJoints.size() == count &&
 						   def->interpCurrJoints.size() == count;
 	if ( wantBlend ) {
@@ -668,14 +853,16 @@ void R_InterpSelectMd5JointsForRender( idRenderEntityLocal *def, bool &outForceR
 		outSavedJoints = def->parms.joints;
 		def->parms.joints = def->interpBlendedJoints.data();
 		def->interpDynamicModelIsBlended = true;
+		def->interpDynamicModelDirty = false;
 		def->interpBlendedFrameCount = tr.frameCount;
 		def->interpBlendedAlpha = alpha;
 		outForceRebuild = true;
 		outUsedBlendedJoints = true;
 		return;
 	}
-	if ( def->interpDynamicModelIsBlended ) {
+	if ( def->interpDynamicModelIsBlended || def->interpDynamicModelDirty ) {
 		def->interpDynamicModelIsBlended = false;
+		def->interpDynamicModelDirty = false;
 		def->interpBlendedFrameCount = -1;
 		def->interpBlendedAlpha = -1.0f;
 		outForceRebuild = true;

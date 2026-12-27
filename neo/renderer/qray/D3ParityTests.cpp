@@ -12017,6 +12017,234 @@ void RunRenderInterpolationCoreTests()
                std::fabs(m.subTicYawDeg) < 1e-6f && std::fabs(m.subTicPitchDeg) < 1e-6f,
                "INTERP: D3SubTicMouseState preserves exact integer mouse counts across tics");
     }
+
+    // 7. Multi-tic (0/1/2 tics/frame) FPV camera + weapon movement invariance across directions.
+    {
+        const float dirs[5][3] = {
+            { 1.0f, 0.0f, 0.0f },
+            { -1.0f, 0.0f, 0.0f },
+            { 0.0f, 1.0f, 0.0f },
+            { 0.0f, -1.0f, 0.0f },
+            { 0.70710678f, 0.70710678f, 0.0f },
+        };
+        const float gunOffset[3] = { 12.0f, -4.5f, -3.2f };
+        bool allSteady = true;
+        float maxLocalErr = 0.0f;
+
+        for (int d = 0; d < 5; ++d)
+        {
+            D3FixedTicClock clock;
+            double nowMs = 0.0;
+            int initTics = 0;
+            clock.Step(nowMs, 1.0f, true, initTics);
+
+            int gameTic = 1;
+            float camPrevOrg[3] = { 0.0f, 0.0f, 0.0f };
+            float camCurrOrg[3] = { 0.0f, 0.0f, 0.0f };
+            float camPrevAxis[9]{}, camCurrAxis[9]{};
+            D3AnglesToMat3(5.0f, 20.0f, 0.0f, camPrevAxis);
+            D3AnglesToMat3(5.0f, 20.0f, 0.0f, camCurrAxis);
+            int camPrevTic = -1, camCurrTic = gameTic;
+            bool camHasPrev = false;
+
+            float wepPrevOrg[3] = { 0.0f, 0.0f, 0.0f };
+            float wepCurrOrg[3] = { 0.0f, 0.0f, 0.0f };
+            float wepPrevAxis[9]{}, wepCurrAxis[9]{};
+            auto placeWeapon = [](const float cOrg[3], const float cAxis[9], const float off[3],
+                                  float outOrg[3], float outAxis[9]) {
+                for (int k = 0; k < 3; ++k)
+                {
+                    outOrg[k] = cOrg[k] +
+                                off[0] * cAxis[0 * 3 + k] +
+                                off[1] * cAxis[1 * 3 + k] +
+                                off[2] * cAxis[2 * 3 + k];
+                }
+                for (int i = 0; i < 9; ++i)
+                {
+                    outAxis[i] = cAxis[i];
+                }
+            };
+            placeWeapon(camCurrOrg, camCurrAxis, gunOffset, wepCurrOrg, wepCurrAxis);
+            int wepPrevTic = -1, wepCurrTic = gameTic;
+            bool wepHasPrev = false;
+
+            const double frameDts[6] = { 14.0, 17.8, 17.8, 14.0, 17.8, 14.0 };
+            for (int f = 0; f < 30; ++f)
+            {
+                nowMs += frameDts[f % 6];
+                int tics = 0;
+                clock.Step(nowMs, 1.0f, true, tics);
+                for (int t = 0; t < tics; ++t)
+                {
+                    const int prevT = gameTic;
+                    ++gameTic;
+                    std::copy_n(camCurrOrg, 3, camPrevOrg);
+                    std::copy_n(camCurrAxis, 9, camPrevAxis);
+                    camPrevTic = prevT;
+                    camCurrTic = gameTic;
+                    camHasPrev = true;
+
+                    std::copy_n(wepCurrOrg, 3, wepPrevOrg);
+                    std::copy_n(wepCurrAxis, 9, wepPrevAxis);
+                    wepPrevTic = prevT;
+                    wepCurrTic = gameTic;
+                    wepHasPrev = true;
+
+                    camCurrOrg[0] += dirs[d][0] * 6.0f;
+                    camCurrOrg[1] += dirs[d][1] * 6.0f;
+                    camCurrOrg[2] += dirs[d][2] * 6.0f;
+                    D3AnglesToMat3(5.0f, 20.0f + static_cast<float>(gameTic) * 0.5f, 0.0f, camCurrAxis);
+                    placeWeapon(camCurrOrg, camCurrAxis, gunOffset, wepCurrOrg, wepCurrAxis);
+                }
+
+                const float alpha = static_cast<float>(clock.alpha);
+                float renOrg[3]{}, renAxis[9]{};
+                if (camHasPrev)
+                {
+                    D3ComputeInterpolatedFpvCamera(
+                        camPrevOrg, camPrevAxis, camCurrOrg, camCurrAxis,
+                        alpha, false, 0.0f, 0.0f, 0.0f, 0.0f, renOrg, renAxis);
+                }
+                else
+                {
+                    std::copy_n(camCurrOrg, 3, renOrg);
+                    std::copy_n(camCurrAxis, 9, renAxis);
+                }
+
+                float outWepOrg[3]{}, outWepAxis[9]{};
+                const bool canInterp = D3CanInterpolateFpvLocalPose(
+                    camHasPrev, camPrevTic, camCurrTic,
+                    wepHasPrev, wepPrevTic, wepCurrTic,
+                    gameTic);
+                if (canInterp)
+                {
+                    D3InterpolateCameraRelativePose(
+                        camPrevOrg, camPrevAxis, camCurrOrg, camCurrAxis,
+                        renOrg, renAxis,
+                        wepPrevOrg, wepPrevAxis, wepCurrOrg, wepCurrAxis,
+                        alpha, outWepOrg, outWepAxis);
+                }
+                else
+                {
+                    D3InterpolateCameraRelativePose(
+                        camCurrOrg, camCurrAxis, camCurrOrg, camCurrAxis,
+                        renOrg, renAxis,
+                        wepCurrOrg, wepCurrAxis, wepCurrOrg, wepCurrAxis,
+                        1.0f, outWepOrg, outWepAxis);
+                }
+
+                const float diff[3] = {
+                    outWepOrg[0] - renOrg[0],
+                    outWepOrg[1] - renOrg[1],
+                    outWepOrg[2] - renOrg[2],
+                };
+                for (int c = 0; c < 3; ++c)
+                {
+                    const float localC = diff[0] * renAxis[c * 3 + 0] +
+                                         diff[1] * renAxis[c * 3 + 1] +
+                                         diff[2] * renAxis[c * 3 + 2];
+                    const float err = std::fabs(localC - gunOffset[c]);
+                    if (err > maxLocalErr)
+                    {
+                        maxLocalErr = err;
+                    }
+                    if (err >= 1e-4f)
+                    {
+                        allSteady = false;
+                    }
+                }
+            }
+        }
+        Expect(allSteady && maxLocalErr < 1e-4f,
+               "INTERP: multi-tic FPV weapon stays locked in camera space across all move directions");
+    }
+
+    // 8. Mismatched/missing camera prev prevents velocity leak into FPV weapon.
+    {
+        Expect(!D3CanInterpolateFpvLocalPose(false, -1, 10, true, 9, 10, 10),
+               "INTERP: D3CanInterpolateFpvLocalPose rejects missing camHasPrev");
+        Expect(!D3CanInterpolateFpvLocalPose(true, 8, 10, true, 9, 10, 10),
+               "INTERP: D3CanInterpolateFpvLocalPose rejects non-contiguous camPrevTic");
+        Expect(!D3CanInterpolateFpvLocalPose(true, 9, 10, true, 8, 10, 10),
+               "INTERP: D3CanInterpolateFpvLocalPose rejects non-contiguous entPrevTic");
+        Expect(D3CanInterpolateFpvLocalPose(true, 9, 10, true, 9, 10, 10),
+               "INTERP: D3CanInterpolateFpvLocalPose accepts matching contiguous tic pair");
+
+        const float gunOffset[3] = { 10.0f, -3.0f, -2.0f };
+        const float camCurrOrg[3] = { 100.0f, 50.0f, 0.0f };
+        const float camAxis[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+        const float wepCurrOrg[3] = {
+            camCurrOrg[0] + gunOffset[0],
+            camCurrOrg[1] + gunOffset[1],
+            camCurrOrg[2] + gunOffset[2],
+        };
+        float outOrg[3]{}, outAxis[9]{};
+        D3InterpolateCameraRelativePose(
+            camCurrOrg, camAxis, camCurrOrg, camAxis,
+            camCurrOrg, camAxis,
+            wepCurrOrg, camAxis, wepCurrOrg, camAxis,
+            1.0f, outOrg, outAxis);
+        Expect(std::fabs((outOrg[0] - camCurrOrg[0]) - gunOffset[0]) < 1e-4f &&
+               std::fabs((outOrg[1] - camCurrOrg[1]) - gunOffset[1]) < 1e-4f &&
+               std::fabs((outOrg[2] - camCurrOrg[2]) - gunOffset[2]) < 1e-4f,
+               "INTERP: fallback camera-relative projection preserves exact gunOffset without velocity leak");
+    }
+
+    // 9. Per-tic BeginTicConsume prevents double-counting Tic 1 mouse delta on 2-tic frames.
+    {
+        D3SubTicMouseState m;
+        // Tic 1
+        m.BeginTicConsume();
+        m.AddRawMotion(10, 0, -0.1f, 0.1f, true, true);
+        int dx = 0, dy = 0;
+        m.ConsumePendingCounts(dx, dy);
+        m.RecordTicConsumedAngles(-0.1f * dx, 0.1f * dy, true);
+        // Tic 2 (same render frame)
+        m.BeginTicConsume();
+        m.AddRawMotion(4, 0, -0.1f, 0.1f, true, true);
+        m.ConsumePendingCounts(dx, dy);
+        m.RecordTicConsumedAngles(-0.1f * dx, 0.1f * dy, true);
+        Expect(std::fabs(m.lastTicYawDeg - (-0.4f)) < 1e-5f,
+               "INTERP: per-tic BeginTicConsume keeps only final tic mouse delta on 2-tic frames");
+    }
+
+    // 10. Sub-tic < 16.67 ms press+release button tap latch survives until next tic consume.
+    {
+        D3SubTicButtonLatch<32> latch;
+        latch.OnKey(20, true, false);
+        latch.OnKey(20, false, false);
+        Expect(latch.EffectiveState(20, 0) == 1,
+               "INTERP: D3SubTicButtonLatch preserves sub-tic press+release tap");
+        latch.OnKey(21, true, true);
+        Expect(latch.EffectiveState(21, 0) == 0,
+               "INTERP: D3SubTicButtonLatch ignores inhibited key press");
+        latch.Clear();
+        Expect(latch.EffectiveState(20, 0) == 0,
+               "INTERP: D3SubTicButtonLatch clears after tic consume");
+        Expect(latch.EffectiveState(20, 1) == 1,
+               "INTERP: D3SubTicButtonLatch preserves held buttons");
+    }
+
+    // 11. Recoil kick beyond +-89 deg pitch interpolates smoothly without clipping.
+    {
+        const float zeroOrg[3] = { 0.0f, 0.0f, 0.0f };
+        float prevAxis[9]{}, currAxis[9]{}, outOrg[3]{}, outAxis[9]{}, outAxisFull[9]{};
+        D3AnglesToMat3(-87.0f, 0.0f, 0.0f, prevAxis);
+        D3AnglesToMat3(-89.8f, 0.0f, 0.0f, currAxis);
+        D3ComputeInterpolatedFpvCamera(
+            zeroOrg, prevAxis, zeroOrg, currAxis,
+            0.75f, true, 0.0f, 0.0f, 0.0f, 0.0f, outOrg, outAxis, 89.0f);
+        D3ComputeInterpolatedFpvCamera(
+            zeroOrg, prevAxis, zeroOrg, currAxis,
+            1.0f, true, 0.0f, 0.0f, 0.0f, 0.0f, outOrg, outAxisFull, 89.0f);
+        float pMid = 0.0f, yMid = 0.0f, rMid = 0.0f;
+        float pFull = 0.0f, yFull = 0.0f, rFull = 0.0f;
+        D3Mat3ToAngles(outAxis, pMid, yMid, rMid);
+        D3Mat3ToAngles(outAxisFull, pFull, yFull, rFull);
+        Expect(std::fabs(pMid - (-89.1f)) < 0.05f &&
+               std::fabs(pFull - (-89.8f)) < 0.05f,
+               "INTERP: recoil kick past -89 deg pitch interpolates smoothly without clamping");
+    }
 }
 
 } // namespace

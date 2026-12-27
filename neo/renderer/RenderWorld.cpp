@@ -241,6 +241,7 @@ void idRenderWorldLocal::UpdateEntityDef( qhandle_t entityHandle, const renderEn
 
 			// check for exact match (OPTIMIZE: check through pointers more)
 			if ( !re->joints && !re->callbackData && !def->dynamicModel && !memcmp( re, &def->parms, sizeof( *re ) ) ) {
+				R_InterpOnUpdateEntityDef( def, re );
 				return;
 			}
 
@@ -261,6 +262,8 @@ void idRenderWorldLocal::UpdateEntityDef( qhandle_t entityHandle, const renderEn
 					c_callbackUpdate++;
 					R_ClearEntityDefDynamicModel( def );
 					def->parms = *re;
+					def->interpDynamicModelDirty = true;
+					R_InterpOnUpdateEntityDef( def, re );
 					return;
 				}
 			}
@@ -713,7 +716,11 @@ Sets the current view so any calls to the render world will use the correct parm
 ====================
 */
 void idRenderWorldLocal::SetRenderView( const renderView_t *renderView ) {
+	if ( !renderView ) {
+		return;
+	}
 	tr.primaryRenderView = *renderView;
+	R_InterpOnSetRenderView( this, renderView );
 }
 
 /*

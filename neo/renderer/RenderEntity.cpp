@@ -66,10 +66,14 @@ idRenderEntityLocal::idRenderEntityLocal() {
 	interpPoseValid			= false;
 	interpHasPrev			= false;
 	interpApplied			= false;
+	interpPrevTic			= -1;
+	interpCurrTic			= -1;
 	interpLastModel			= NULL;
+	interpPrevJointsTic		= -1;
 	interpJointsTic			= -1;
 	interpJointsDiffer		= false;
 	interpDynamicModelIsBlended = false;
+	interpDynamicModelDirty	= false;
 	interpBlendedFrameCount	= -1;
 	interpBlendedAlpha		= -1.0f;
 }
@@ -132,6 +136,8 @@ idRenderLightLocal::idRenderLightLocal() {
 	interpHasPrev			= false;
 	interpApplied			= false;
 	interpMoved				= false;
+	interpPrevTic			= -1;
+	interpCurrTic			= -1;
 }
 
 void idRenderLightLocal::FreeRenderLight() {

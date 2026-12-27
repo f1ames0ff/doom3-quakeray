@@ -284,6 +284,7 @@ static double nextTicTime = 0.0;
 static int s_lastTicNumForFrameTime = 0;
 static D3FixedTicClock s_renderClock;
 static bool s_wasUnlockedFPSActive = false;
+static bool s_wasMenuOrPaused = true;
 
 bool Com_IsUnlockedFPSActive( void ) {
 #ifdef ID_DEDICATED
@@ -294,6 +295,10 @@ bool Com_IsUnlockedFPSActive( void ) {
 		   !idAsyncNetwork::IsActive() &&
 		   sessLocal.AllowUnlockedFPS();
 #endif
+}
+
+void Com_ResetRenderClock( void ) {
+	s_renderClock.initialized = false;
 }
 
 // DG: updates the tic number based on the (real) time expired since it has last been updated
@@ -2537,11 +2542,11 @@ void idCommonLocal::Frame( void ) {
 		const bool unlockedActive = Com_IsUnlockedFPSActive();
 		if ( unlockedActive != s_wasUnlockedFPSActive ) {
 			s_wasUnlockedFPSActive = unlockedActive;
+			R_InterpResetAll();
 			s_renderClock.Reset( frameStartMs );
 			nextTicTime = frameStartMs + com_preciseFrameLengthMS;
 			s_lastTicNumForFrameTime = com_ticNumber;
 			com_renderInterpAlpha = 1.0;
-			R_InterpResetAll();
 			UsercmdGen_ResetSubTicMouse();
 		}
 
@@ -2576,9 +2581,19 @@ void idCommonLocal::Frame( void ) {
 		// DG: prepare new ImGui frame - I guess this is a good place, as all new events should be available?
 		D3::ImGuiHooks::NewFrame();
 
+		const double simNowMs = Sys_MillisecondsPrecise();
+		const bool isMenuOrPaused = sessLocal.IsMenuOrPaused();
+		if ( unlockedActive && s_wasMenuOrPaused && !isMenuOrPaused ) {
+			R_InterpResetAll();
+			s_renderClock.Reset( simNowMs );
+			UsercmdGen_ResetSubTicMouse();
+		}
+		s_wasMenuOrPaused = isMenuOrPaused;
+		const double sleepBaseMs = ( ( simNowMs - frameStartMs ) > 50.0 ) ? simNowMs : frameStartMs;
+
 		if ( unlockedActive ) {
 			int ticsThisFrame = 0;
-			s_renderClock.Step( frameStartMs, com_timescale.GetFloat(), true, ticsThisFrame );
+			s_renderClock.Step( simNowMs, com_timescale.GetFloat(), true, ticsThisFrame );
 			if ( ticsThisFrame > 0 ) {
 				com_ticNumber += ticsThisFrame;
 				com_prevFrameTime = com_frameTime;
@@ -2590,12 +2605,12 @@ void idCommonLocal::Frame( void ) {
 			com_renderTimeSec = s_renderClock.monotonicRenderTimeSec;
 			com_renderDtSec = s_renderClock.renderDtSec;
 			com_gameTicsRanThisFrame = ticsThisFrame;
-			if ( !sessLocal.IsMenuOrPaused() ) {
+			if ( !isMenuOrPaused ) {
 				UsercmdGen_PollSubTicMouse();
 			}
 		} else {
 			Com_UpdateFrameTime(); // DG: put updating com_frameTime into a function
-			s_renderClock.StepWallClockOnly( frameStartMs );
+			s_renderClock.StepWallClockOnly( simNowMs );
 			com_renderInterpAlpha = 1.0;
 			com_renderTimeSec = s_renderClock.monotonicRenderTimeSec;
 			com_renderDtSec = s_renderClock.renderDtSec;
@@ -2651,7 +2666,7 @@ void idCommonLocal::Frame( void ) {
 					capFps = ( capFps > 0 ) ? Min( capFps, com_menuMaxFPS.GetInteger() ) : com_menuMaxFPS.GetInteger();
 				}
 				if ( capFps > 0 ) {
-					Sys_SleepUntilPrecise( frameStartMs + 1000.0 / static_cast<double>( capFps ) );
+					Sys_SleepUntilPrecise( sleepBaseMs + 1000.0 / static_cast<double>( capFps ) );
 				}
 			} else if ( com_timescale.GetFloat() == 1.0f && GLimp_GetSwapInterval() != 0
 				&& fabsf(60.0f - GLimp_GetDisplayRefresh()) < 1.0f ) {

@@ -383,6 +383,11 @@ private:
 		return in_allowAlwaysRunInSP.GetBool() || idAsyncNetwork::IsActive();
 	}
 
+	inline int ButtonStateLatched( int key ) const
+	{
+		return subTicButtons.EffectiveState( key, const_cast<idUsercmdGenLocal *>( this )->ButtonState( key ) );
+	}
+
 	idVec3			viewangles;
 	int				flags;
 	int				impulse;
@@ -410,6 +415,7 @@ private:
 	float			joystickAxis[MAX_JOYSTICK_AXIS];	// set by joystick events
 
 	D3SubTicMouseState				subTicMouse;
+	D3SubTicButtonLatch<UB_MAX_BUTTONS> subTicButtons;
 	std::vector<std::pair<int,int>>	queuedMouseEvents;
 
 	int				pollTime;
@@ -614,19 +620,19 @@ void idUsercmdGenLocal::KeyMove( void ) {
 	forward = 0;
 	side = 0;
 	up = 0;
-	if ( ButtonState( UB_STRAFE ) ) {
-		side += KEY_MOVESPEED * ButtonState( UB_RIGHT );
-		side -= KEY_MOVESPEED * ButtonState( UB_LEFT );
+	if ( ButtonStateLatched( UB_STRAFE ) ) {
+		side += KEY_MOVESPEED * ButtonStateLatched( UB_RIGHT );
+		side -= KEY_MOVESPEED * ButtonStateLatched( UB_LEFT );
 	}
 
-	side += KEY_MOVESPEED * ButtonState( UB_MOVERIGHT );
-	side -= KEY_MOVESPEED * ButtonState( UB_MOVELEFT );
+	side += KEY_MOVESPEED * ButtonStateLatched( UB_MOVERIGHT );
+	side -= KEY_MOVESPEED * ButtonStateLatched( UB_MOVELEFT );
 
 	up -= KEY_MOVESPEED * toggled_crouch.on;
-	up += KEY_MOVESPEED * ButtonState( UB_UP );
+	up += KEY_MOVESPEED * ButtonStateLatched( UB_UP );
 
-	forward += KEY_MOVESPEED * ButtonState( UB_FORWARD );
-	forward -= KEY_MOVESPEED * ButtonState( UB_BACK );
+	forward += KEY_MOVESPEED * ButtonStateLatched( UB_FORWARD );
+	forward -= KEY_MOVESPEED * ButtonStateLatched( UB_BACK );
 
 	// only set each movement variable if its unset at this point.
 	// NOTE: joystick input happens before this.
@@ -989,13 +995,13 @@ void idUsercmdGenLocal::CmdButtons( void ) {
 
 	// figure button bits
 	for (i = 0 ; i <= 7 ; i++) {
-		if ( ButtonState( (usercmdButton_t)( UB_BUTTON0 + i ) ) ) {
+		if ( ButtonStateLatched( (usercmdButton_t)( UB_BUTTON0 + i ) ) ) {
 			cmd.buttons |= 1 << i;
 		}
 	}
 
 	// check the attack button
-	if ( ButtonState( UB_ATTACK ) ) {
+	if ( ButtonStateLatched( UB_ATTACK ) ) {
 		cmd.buttons |= BUTTON_ATTACK;
 	}
 
@@ -1051,10 +1057,10 @@ void idUsercmdGenLocal::MakeCurrent( void ) {
 
 	if ( !Inhibited() ) {
 		// update toggled key states
-		toggled_crouch.SetKeyState( ButtonState( UB_DOWN ), in_toggleCrouch.GetBool() );
+		toggled_crouch.SetKeyState( ButtonStateLatched( UB_DOWN ), in_toggleCrouch.GetBool() );
 		// DG: allow toggle run in SP (of in_allowAlwaysRun is set)
-		toggled_run.SetKeyState( ButtonState( UB_SPEED ), in_toggleRun.GetBool() && AlwaysRunAllowed() );
-		toggled_zoom.SetKeyState( ButtonState( UB_ZOOM ), in_toggleZoom.GetBool() );
+		toggled_run.SetKeyState( ButtonStateLatched( UB_SPEED ), in_toggleRun.GetBool() && AlwaysRunAllowed() );
+		toggled_zoom.SetKeyState( ButtonStateLatched( UB_ZOOM ), in_toggleZoom.GetBool() );
 
 		// keyboard angle adjustment
 		AdjustAngles();
@@ -1087,6 +1093,7 @@ void idUsercmdGenLocal::MakeCurrent( void ) {
 		mouseDy = 0;
 		subTicMouse.ResetSubTicOnly();
 	}
+	subTicButtons.Clear();
 
 	for ( i = 0; i < 3; i++ ) {
 		cmd.angles[i] = ANGLE2SHORT( viewangles[i] );
@@ -1172,6 +1179,7 @@ void idUsercmdGenLocal::Clear( void ) {
 	mouseButton = 0;
 	mouseDown = false;
 	subTicMouse.Reset();
+	subTicButtons.Clear();
 	queuedMouseEvents.clear();
 }
 
@@ -1235,6 +1243,7 @@ void idUsercmdGenLocal::Key( int keyNum, bool down ) {
 	if ( down ) {
 
 		buttonState[ action ]++;
+		subTicButtons.OnKey( action, true, Inhibited() );
 
 		if ( !Inhibited()  ) {
 			if ( action >= UB_IMPULSE0 && action <= UB_IMPULSE61 ) {
@@ -1397,6 +1406,7 @@ void idUsercmdGenLocal::GetRenderMouseState( float &outTicYawDeg, float &outTicP
 
 void idUsercmdGenLocal::ResetSubTicMouse( void ) {
 	subTicMouse.Reset();
+	subTicButtons.Clear();
 	queuedMouseEvents.clear();
 }
 

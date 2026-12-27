@@ -93,6 +93,7 @@ extern idCVar		com_unlockFPS;
 extern idCVar		com_maxFPS;
 extern idCVar		com_menuMaxFPS;
 bool				Com_IsUnlockedFPSActive( void );
+void				Com_ResetRenderClock( void );
 extern int			com_editors;			// current active editor(s)
 extern bool			com_editorActive;		// true if an editor has focus
 

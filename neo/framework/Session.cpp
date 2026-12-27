@@ -2916,15 +2916,16 @@ void idSessionLocal::Frame() {
 
 	int	gameTicsToRun = latchedTicNumber - lastGameTic;
 	com_gameTicsRanThisFrame = gameTicsToRun;
-	if ( gameTicsToRun > 0 && unlockedActive ) {
-		UsercmdGen_BeginTicMouseConsume();
-	}
 	int i;
 	for ( i = 0 ; i < gameTicsToRun ; i++ ) {
 		if ( unlockedActive ) {
+			UsercmdGen_BeginTicMouseConsume();
 			R_InterpBeginGameTic( lastGameTic + 1 );
 		}
 		RunGameTic();
+		if ( unlockedActive && mapSpawned ) {
+			R_InterpEndGameTic( lastGameTic, ( i + 1 ) < gameTicsToRun );
+		}
 		if ( !mapSpawned ) {
 			// exited game play
 			break;
@@ -2933,9 +2934,6 @@ void idSessionLocal::Frame() {
 			// long game frame, so break out and continue executing as if there was no hitch
 			break;
 		}
-	}
-	if ( gameTicsToRun > 0 && unlockedActive ) {
-		R_InterpEndGameTic( lastGameTic );
 	}
 }
 

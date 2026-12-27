@@ -387,6 +387,19 @@ inline bool D3IsUprightCameraAxis(const float axis[9])
     return std::isfinite(axis[5]) && std::fabs(axis[5]) < 0.35f && axis[8] > 0.0f;
 }
 
+inline bool D3CanInterpolateTicPair(bool hasPrev, int prevTic, int currTic, int activeGameTic)
+{
+    return hasPrev && (currTic == activeGameTic) && ((currTic - prevTic) == 1);
+}
+
+inline bool D3CanInterpolateFpvLocalPose(bool camHasPrev, int camPrevTic, int camCurrTic,
+                                         bool entHasPrev, int entPrevTic, int entCurrTic,
+                                         int activeGameTic)
+{
+    return D3CanInterpolateTicPair(camHasPrev, camPrevTic, camCurrTic, activeGameTic) &&
+           D3CanInterpolateTicPair(entHasPrev, entPrevTic, entCurrTic, activeGameTic);
+}
+
 // Interpolates an FPV camera between prev and curr tic poses while removing the mouse look
 // component from the 1-tic lag and adding live sub-tic mouse deltas with zero backward snap.
 inline void D3ComputeInterpolatedFpvCamera(const float prevOrg[3], const float prevAxis[9],
@@ -411,15 +424,19 @@ inline void D3ComputeInterpolatedFpvCamera(const float prevOrg[3], const float p
     D3Mat3ToAngles(prevAxis, prevPitch, prevYaw, prevRoll);
     D3Mat3ToAngles(currAxis, currPitch, currYaw, currRoll);
 
+    const float minPrevPitch = std::min(-maxPitchDeg, prevPitch);
+    const float maxPrevPitch = std::max(maxPitchDeg, prevPitch);
     const float prevMouseYaw = D3NormalizeAngle180(prevYaw + ticMouseYawDeg);
-    const float prevMousePitch = D3Clamp(prevPitch + ticMousePitchDeg, -maxPitchDeg, maxPitchDeg);
+    const float prevMousePitch = D3Clamp(prevPitch + ticMousePitchDeg, minPrevPitch, maxPrevPitch);
 
     const float basePitch = prevMousePitch + t * (currPitch - prevMousePitch);
     const float baseYaw = D3NormalizeAngle180(prevMouseYaw + t * D3AngleDelta180(prevMouseYaw, currYaw));
     const float baseRoll = D3NormalizeAngle180(prevRoll + t * D3AngleDelta180(prevRoll, currRoll));
 
+    const float minPitch = std::min(-maxPitchDeg, basePitch);
+    const float maxPitch = std::max(maxPitchDeg, basePitch);
     const float finalYaw = D3NormalizeAngle180(baseYaw + subTicYawDeg);
-    const float finalPitch = D3Clamp(basePitch + subTicPitchDeg, -maxPitchDeg, maxPitchDeg);
+    const float finalPitch = D3Clamp(basePitch + subTicPitchDeg, minPitch, maxPitch);
     D3AnglesToMat3(finalPitch, finalYaw, baseRoll, outAxis);
 }
 
@@ -628,6 +645,42 @@ struct D3SubTicMouseState
         pendingTicDx = 0;
         pendingTicDy = 0;
         ResetSubTicOnly();
+    }
+};
+
+template <size_t N>
+struct D3SubTicButtonLatch
+{
+    uint8_t latchedDown[N]{};
+
+    void OnKey(int action, bool down, bool inhibited)
+    {
+        if (down && !inhibited && action >= 0 && static_cast<size_t>(action) < N)
+        {
+            latchedDown[static_cast<size_t>(action)] = 1u;
+        }
+    }
+
+    int EffectiveState(int action, int heldCount) const
+    {
+        if (heldCount > 0)
+        {
+            return heldCount;
+        }
+        if (action >= 0 && static_cast<size_t>(action) < N &&
+            latchedDown[static_cast<size_t>(action)] != 0u)
+        {
+            return 1;
+        }
+        return 0;
+    }
+
+    void Clear()
+    {
+        for (size_t i = 0; i < N; ++i)
+        {
+            latchedDown[i] = 0u;
+        }
     }
 };
 
