@@ -4,6 +4,7 @@
 #include "D3EditorAdapter.h"
 #include "D3FrontendPolicy.h"
 #include "D3ImageDecoder.h"
+#include "D3MainMenuConfig.h"
 #include "D3Material.h"
 #include "D3Model.h"
 #include "D3Proc.h"
@@ -11884,6 +11885,213 @@ model {
     std::filesystem::remove_all(tmpDir, ec);
 }
 
+void RunClassicVideoMenuTests()
+{
+    std::cout << "=== Classic Video & RT Menu Config Tests ===\n";
+
+    auto countItems = [](const std::string &s) -> size_t {
+        if (s.empty())
+        {
+            return 0u;
+        }
+        size_t count = 1u;
+        for (char ch : s)
+        {
+            if (ch == ';')
+            {
+                ++count;
+            }
+        }
+        return count;
+    };
+    auto hasBadChoiceChar = [](const std::string &s) -> bool {
+        return s.find('(') != std::string::npos ||
+               s.find(')') != std::string::npos ||
+               s.find('-') != std::string::npos;
+    };
+
+    const QrayMenuCapabilities capsNone{};
+    const QrayMenuCapabilities capsLinuxAmd{ false, true, false, false, false };
+    const QrayMenuCapabilities capsWinAmd{ true, true, false, true, true };
+    const QrayMenuCapabilities capsNvidia{ false, false, true, false, false };
+    const QrayMenuCapabilities capsFgFsr3Only{ false, true, false, false, true };
+
+    const QrayMenuChoiceList upNone = BuildQrayUpscalerMenuChoices(capsNone);
+    Expect(upNone.choices == "Native" && upNone.values == "native",
+           "upscaler menu with no caps contains only Native");
+
+    const QrayMenuChoiceList upLinux = BuildQrayUpscalerMenuChoices(capsLinuxAmd);
+    Expect(countItems(upLinux.choices) == 5u &&
+               countItems(upLinux.choices) == countItems(upLinux.values) &&
+               upLinux.choices.find("FSR 3.1") != std::string::npos &&
+               upLinux.choices.find("FSR 4") == std::string::npos &&
+               !hasBadChoiceChar(upLinux.choices),
+           "upscaler menu for Linux AMD lists Native + FSR 3.1 without forbidden lexer chars");
+
+    const QrayMenuChoiceList upWin = BuildQrayUpscalerMenuChoices(capsWinAmd);
+    Expect(countItems(upWin.choices) == 9u &&
+               countItems(upWin.choices) == countItems(upWin.values) &&
+               upWin.choices.find("FSR 4") != std::string::npos &&
+               upWin.choices.find("FSR 3.1") != std::string::npos &&
+               !hasBadChoiceChar(upWin.choices),
+           "upscaler menu for Windows AMD lists Native + FSR 4 + FSR 3.1 without forbidden chars");
+
+    const QrayMenuChoiceList upNv = BuildQrayUpscalerMenuChoices(capsNvidia);
+    Expect(countItems(upNv.choices) == 5u &&
+               countItems(upNv.choices) == countItems(upNv.values) &&
+               upNv.choices.find("DLSS") != std::string::npos &&
+               !hasBadChoiceChar(upNv.choices),
+           "upscaler menu for NVIDIA lists Native + DLSS without forbidden chars");
+
+    Expect(NormalizeQrayUpscalerForCaps("fsr4", capsLinuxAmd) == "fsr3" &&
+               NormalizeQrayUpscalerForCaps("fsr4_balanced", capsLinuxAmd) == "fsr3_balanced" &&
+               NormalizeQrayUpscalerForCaps("dlss", capsLinuxAmd) == "native",
+           "NormalizeQrayUpscalerForCaps falls back cleanly on Linux AMD");
+    Expect(NormalizeQrayUpscalerForCaps("fsr4_balanced", capsWinAmd) == "fsr4_balanced",
+           "NormalizeQrayUpscalerForCaps preserves fsr4_balanced on Windows AMD");
+    Expect(NormalizeQrayUpscalerForCaps("fsr4_performance", capsNvidia) == "dlss_performance",
+           "NormalizeQrayUpscalerForCaps falls back to DLSS on NVIDIA");
+    Expect(NormalizeQrayUpscalerForCaps("fsr4", capsNone) == "native",
+           "NormalizeQrayUpscalerForCaps falls back to native when no upscalers exist");
+
+    const QrayMenuChoiceList fgNone = BuildQrayFrameGenMenuChoices(capsNone);
+    Expect(fgNone.choices == "Unavailable" && fgNone.values == "0",
+           "framegen menu shows Unavailable/0 when neither FG mode exists");
+    const QrayMenuChoiceList fgFsr3 = BuildQrayFrameGenMenuChoices(capsFgFsr3Only);
+    Expect(fgFsr3.choices == "Off;FSR 3" && fgFsr3.values == "0;2",
+           "framegen menu lists Off + FSR 3 when only FSR 3 FG exists");
+    const QrayMenuChoiceList fgBoth = BuildQrayFrameGenMenuChoices(capsWinAmd);
+    Expect(fgBoth.choices == "Off;FSR 4;FSR 3" && fgBoth.values == "0;1;2",
+           "framegen menu lists Off + FSR 4 + FSR 3 when both exist");
+
+    Expect(QrayQualityPresetToMachineSpec("high") == 3 &&
+               QrayQualityPresetToMachineSpec("balanced") == 2 &&
+               QrayQualityPresetToMachineSpec("performance") == 1 &&
+               QrayQualityPresetToMachineSpec("custom") == 0,
+           "QrayQualityPresetToMachineSpec maps presets to com_machineSpec");
+    Expect(std::strcmp(MachineSpecVideoCmdToQrayPreset("ultra"), "high") == 0 &&
+               std::strcmp(MachineSpecVideoCmdToQrayPreset("high"), "balanced") == 0 &&
+               std::strcmp(MachineSpecVideoCmdToQrayPreset("medium"), "performance") == 0 &&
+               std::strcmp(MachineSpecVideoCmdToQrayPreset("low"), "custom") == 0 &&
+               MachineSpecVideoCmdToQrayPreset("restart") == nullptr,
+           "MachineSpecVideoCmdToQrayPreset maps video preset commands cleanly");
+
+    const std::vector<QrayAdvMenuRowDef> rows = BuildQrayAdvancedMenuRows(capsLinuxAmd);
+    Expect(rows.size() == 12u, "BuildQrayAdvancedMenuRows produces 12 rows");
+    bool rowsValid = true;
+    for (const QrayAdvMenuRowDef &r : rows)
+    {
+        if (hasBadChoiceChar(r.label) || hasBadChoiceChar(r.choices))
+        {
+            rowsValid = false;
+        }
+        if (!r.values.empty() && countItems(r.values) != countItems(r.choices))
+        {
+            rowsValid = false;
+        }
+    }
+    Expect(rowsValid, "all 12 advanced menu rows have balanced choices/values and safe labels");
+
+    const std::string guiAdv8 = FormatQrayMenuRowGuiDef(rows[6], 152);
+    Expect(guiAdv8.find("windowDef QRAY_ADV8") != std::string::npos &&
+               guiAdv8.find("matcolor 0, 0, 0, 1") != std::string::npos &&
+               guiAdv8.find("choiceDef QRAY_ADV8Primary") != std::string::npos &&
+               guiAdv8.find("cvar \"qray_ssdo\"") != std::string::npos &&
+               guiAdv8.find("values \"") == std::string::npos,
+           "FormatQrayMenuRowGuiDef emits dark row bars and omits values when empty");
+
+    const std::string guiAdv10 = FormatQrayMenuRowGuiDef(rows[8], 192);
+    Expect(guiAdv10.find("values \"volumetric;billboard\"") != std::string::npos,
+           "FormatQrayMenuRowGuiDef emits values line when non-empty");
+
+    const QrayParamDesc *tmParam = FindQrayParamByName("qray_tonemap");
+    Expect(tmParam != nullptr && tmParam->parseAndApply && tmParam->formatValue,
+           "qray_tonemap param descriptor exists");
+    if (tmParam && tmParam->parseAndApply && tmParam->formatValue)
+    {
+        static constexpr std::pair<const char *, int32_t> kExpectedTonemap[] = {
+            { "off", QR_TONEMAP_MODE_OFF },
+            { "none", QR_TONEMAP_MODE_OFF },
+            { "q2rtx", QR_TONEMAP_MODE_Q2RTX },
+            { "reinhard", QR_TONEMAP_MODE_REINHARD },
+            { "aces", QR_TONEMAP_MODE_ACES },
+            { "agx", QR_TONEMAP_MODE_AGX },
+            { "sdr", QR_TONEMAP_MODE_SDR },
+        };
+        bool tmOk = true;
+        for (const auto &entry : kExpectedTonemap)
+        {
+            QrayRuntimeBridgeState st{};
+            st.settings.tonemapType = -1;
+            if (!tmParam->parseAndApply(entry.first, st) ||
+                st.settings.tonemapType != entry.second ||
+                tmParam->formatValue(st) != std::to_string(entry.second))
+            {
+                tmOk = false;
+            }
+        }
+        Expect(tmOk, "qray_tonemap names map 1-to-1 to QrTonemapMode enum values and round-trip");
+    }
+
+    const std::vector<QrayAudioChoiceRowDef> audioRows = BuildQrayAudioMenuChoices();
+    Expect(audioRows.size() == 6u, "BuildQrayAudioMenuChoices produces 6 compact rows");
+    bool audioLayoutOk = true;
+    for (size_t i = 0; i < audioRows.size(); ++i)
+    {
+        const QrayAudioChoiceRowDef &a = audioRows[i];
+        if (hasBadChoiceChar(a.label) || hasBadChoiceChar(a.choices))
+        {
+            audioLayoutOk = false;
+        }
+        if (!a.values.empty() && countItems(a.values) != countItems(a.choices))
+        {
+            audioLayoutOk = false;
+        }
+        if (a.xPos < 34 || a.xPos + a.width > 354 || a.yPos < 242 || a.yPos + 16 > 294)
+        {
+            audioLayoutOk = false;
+        }
+        for (size_t j = i + 1; j < audioRows.size(); ++j)
+        {
+            const QrayAudioChoiceRowDef &b = audioRows[j];
+            const bool overlapX = (a.xPos < b.xPos + b.width) && (b.xPos < a.xPos + a.width);
+            const bool overlapY = (a.yPos < b.yPos + 16) && (b.yPos < a.yPos + 16);
+            if (overlapX && overlapY)
+            {
+                audioLayoutOk = false;
+            }
+        }
+    }
+    Expect(audioLayoutOk, "all 6 audio menu rows fit inside [34..354]x[242..294] with no overlap and balanced choices");
+
+    const std::string guiHrtf = FormatQrayAudioChoiceGuiDef(audioRows[0]);
+    Expect(guiHrtf.find("matcolor 0, 0, 0, 1") != std::string::npos &&
+               guiHrtf.find("choiceDef QRAY_AUD_HRTFPrimary") != std::string::npos &&
+               guiHrtf.find("cvar \"s_alHRTF\"") != std::string::npos &&
+               guiHrtf.find("values \"-1;0;1\"") != std::string::npos,
+           "FormatQrayAudioChoiceGuiDef emits HRTF dark row with -1;0;1 values");
+
+    const std::string guiOccl = FormatQrayAudioChoiceGuiDef(audioRows[3]);
+    Expect(guiOccl.find("cvar \"s_qrayOcclusion\"") != std::string::npos &&
+               guiOccl.find("values \"0;0.35;0.7;1\"") != std::string::npos,
+           "FormatQrayAudioChoiceGuiDef emits occlusion values");
+
+    const std::string guiUw = FormatQrayAudioChoiceGuiDef(audioRows[4]);
+    Expect(guiUw.find("cvar \"s_qrayUnderwater\"") != std::string::npos &&
+               guiUw.find("values \"") == std::string::npos,
+           "FormatQrayAudioChoiceGuiDef omits values line when empty");
+
+    const std::string guiRev = FormatQrayAudioSliderGuiDef(
+        "QRAY_AUD_REVERB", "QRAY_AUD_REVERBTitle", "QRAY_AUD_REVERBPrimary",
+        "Reverb Gain", "s_qrayReverbGain", 296, 0.0f, 1.0f, 0.05f);
+    Expect(guiRev.find("sliderDef QRAY_AUD_REVERBPrimary") != std::string::npos &&
+               guiRev.find("cvar \"s_qrayReverbGain\"") != std::string::npos &&
+               guiRev.find("slider_bg") != std::string::npos &&
+               guiRev.find("slider_bar") != std::string::npos &&
+               guiRev.find("matcolor 0, 0, 0, 1") != std::string::npos,
+           "FormatQrayAudioSliderGuiDef emits dark slider bar bound to s_qrayReverbGain");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -11923,6 +12131,7 @@ int main(int argc, char **argv)
     RunCpuMtWorkerAndAudioSchedulerTests();
     RunScreenEffectsPrewarmAndPresetTests();
     RunOverlayAreaBucketTests();
+    RunClassicVideoMenuTests();
     RunQrayPhysicsHostTests();
     RunSpatialAudioComplianceTests();
 

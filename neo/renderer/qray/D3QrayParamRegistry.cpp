@@ -336,8 +336,13 @@ bool ParseTonemapType(const char *text, QrayRuntimeBridgeState &s)
     }
     const std::string lower = ToLowerAsciiLocal(text);
     static constexpr std::pair<const char *, int32_t> kNames[] = {
-        { "q2rtx", 0 }, { "agx", 1 }, { "aces", 2 },
-        { "reinhard", 3 }, { "sdr", 4 }, { "off", 5 }, { "none", 5 },
+        { "off", QR_TONEMAP_MODE_OFF },
+        { "none", QR_TONEMAP_MODE_OFF },
+        { "q2rtx", QR_TONEMAP_MODE_Q2RTX },
+        { "reinhard", QR_TONEMAP_MODE_REINHARD },
+        { "aces", QR_TONEMAP_MODE_ACES },
+        { "agx", QR_TONEMAP_MODE_AGX },
+        { "sdr", QR_TONEMAP_MODE_SDR },
     };
     for (const auto &entry : kNames)
     {
@@ -881,7 +886,7 @@ std::vector<QrayParamDesc> BuildParamRegistry()
         { "qray_smoke_wind", nullptr, QrayParamGroup::Volumetrics, QrayParamType::Vec3Raw, -1000.0f, 1000.0f, nullptr, "Volumetric smoke wind direction vector in host scene space (+Z up)", false, false, &FmtHostSmokeWind, &ParseHostSmokeWind },
 
         // 6. Tonemapping & HDR Display
-        { "qray_tonemap", "rt_tonemap", QrayParamGroup::Tonemap, QrayParamType::Enum, 0.0f, float(QR_TONEMAP_MODE_MAX), "0=q2rtx,1=agx,2=aces,3=reinhard,4=sdr,5=off", "Tonemapper curve (0/q2rtx, 1/agx, 2/aces, 3/reinhard, 4/sdr, 5/off)", false, false, &FmtTonemapType, &ParseTonemapType },
+        { "qray_tonemap", "rt_tonemap", QrayParamGroup::Tonemap, QrayParamType::Enum, 0.0f, float(QR_TONEMAP_MODE_MAX), "0=off,1=q2rtx,2=reinhard,3=aces,4=agx,5=sdr", "Tonemapper curve (0/off, 1/q2rtx, 2/reinhard, 3/aces, 4/agx, 5/sdr)", false, false, &FmtTonemapType, &ParseTonemapType },
         QRAY_BOOL("qray_auto_exposure", "rt_auto_exposure", Tonemap, autoExposure, false, false, "Enable histogram eye-adaptation auto exposure"),
         QRAY_FLOAT("qray_exposure_bias", "rt_exposure_bias", Tonemap, exposureBias, -8.0, 8.0, false, false, "Manual exposure compensation in EV stops (-8..8)"),
         QRAY_FLOAT("qray_tonemap_white", "rt_tonemap_white", Tonemap, tonemapWhite, 0.1, 100.0, false, false, "Tonemapper white point luminance"),

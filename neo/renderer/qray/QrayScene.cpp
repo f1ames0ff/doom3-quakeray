@@ -86,6 +86,7 @@ bool g_hasStaticScene = false;
 bool g_uploadingStaticScene = false;
 bool g_hasAuthoredSky = false;
 bool g_hasAuthoredConfig = false;
+bool g_seededMenuDefaults = false;
 bool g_minLuminanceLiveOverride = false;
 bool g_replacedStandardLights = false;
 bool g_lastFrameHasActiveLightShafts = false;
@@ -724,6 +725,7 @@ void ApplyUpscalerCvarToSettings(QrInstance inst, EditorRenderSettings &s)
     const idStr mode = r_qrayUpscaler.GetString();
     s.upscaleFsr4 = 0;
     s.upscaleFsr31 = 0;
+    s.upscaleDlss = 0;
     s.renderScale = 100.0f;
 
     if (!inst)
@@ -735,16 +737,22 @@ void ApplyUpscalerCvarToSettings(QrInstance inst, EditorRenderSettings &s)
         qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
     const bool availFsr3 =
         qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3) == QR_TRUE;
+    const bool availDlss =
+        qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS) == QR_TRUE;
 
     int preset = 2; // Quality default
+    int dlssPreset = 1;
     bool wantFsr4 = false;
     bool wantFsr3 = false;
+    bool wantDlss = false;
 
     if (idStr::Icmp(mode.c_str(), "fsr4") == 0 || idStr::Icmp(mode.c_str(), "fsr4_quality") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 2;
+        dlssPreset = 1;
     }
     else if (idStr::Icmp(mode.c_str(), "fsr4_balanced") == 0 ||
              idStr::Icmp(mode.c_str(), "balanced") == 0 ||
@@ -752,21 +760,27 @@ void ApplyUpscalerCvarToSettings(QrInstance inst, EditorRenderSettings &s)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 3; // Balanced (2258x1270 at 4K)
+        dlssPreset = 2;
     }
     else if (idStr::Icmp(mode.c_str(), "fsr4_performance") == 0 ||
              idStr::Icmp(mode.c_str(), "performance") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 4; // Performance
+        dlssPreset = 3;
     }
     else if (idStr::Icmp(mode.c_str(), "fsr4_ultra_performance") == 0 ||
              idStr::Icmp(mode.c_str(), "ultra_performance") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 5; // Ultra Performance
+        dlssPreset = 4;
     }
     else if (idStr::Icmp(mode.c_str(), "fsr3") == 0 || idStr::Icmp(mode.c_str(), "fsr3_quality") == 0)
     {
@@ -788,11 +802,33 @@ void ApplyUpscalerCvarToSettings(QrInstance inst, EditorRenderSettings &s)
         wantFsr3 = true;
         preset = 5;
     }
+    else if (idStr::Icmp(mode.c_str(), "dlss") == 0 || idStr::Icmp(mode.c_str(), "dlss_quality") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 1;
+    }
+    else if (idStr::Icmp(mode.c_str(), "dlss_balanced") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 2;
+    }
+    else if (idStr::Icmp(mode.c_str(), "dlss_performance") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 3;
+    }
+    else if (idStr::Icmp(mode.c_str(), "dlss_ultra_performance") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 4;
+    }
     else if (idStr::Icmp(mode.c_str(), "auto") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 2;
+        dlssPreset = 1;
     }
 
     if (wantFsr4 && availFsr4)
@@ -802,6 +838,10 @@ void ApplyUpscalerCvarToSettings(QrInstance inst, EditorRenderSettings &s)
     else if (wantFsr3 && availFsr3)
     {
         s.upscaleFsr31 = preset;
+    }
+    else if (wantDlss && availDlss)
+    {
+        s.upscaleDlss = dlssPreset;
     }
 }
 
@@ -1448,16 +1488,34 @@ void QrayScene_DestroyGpuResources(void)
     ClearFogVolumesResources(inst);
     g_uploadedInstance = nullptr;
     g_prewarmedWorld = nullptr;
+    g_seededMenuDefaults = false;
 }
 
 void QrayScene_SyncSettings(void)
 {
     QrInstance inst = QrayBackend_GetInstance();
     QrayConsole_Init();
+    if (!g_hasStaticScene && !g_seededMenuDefaults)
+    {
+        QrayConsole_CapturePreLoadOverrides();
+        EnsureVfsConfigured();
+        std::string cfgText;
+        if ((ReadTextDocumentOverrideOrVfs(r_qrayConfigPath.GetString(), "config.cfg", cfgText) ||
+             ReadTextDocumentOverrideOrVfs(nullptr, "qray.cfg", cfgText)) &&
+            g_runtime.ApplyConfigText(cfgText) > 0)
+        {
+            g_hasAuthoredConfig = true;
+            ApplyD3ParamRegistryConfigText(cfgText, g_runtime.settings, g_runtime.sun);
+        }
+        ClearLiveSettingCvarModifiedFlags();
+        QrayConsole_SyncCvarsFromRuntime(g_runtime, true);
+        g_seededMenuDefaults = true;
+    }
     QrayConsole_SyncModifiedCvarsToRuntime(g_runtime, inst);
 
     if (!g_hasStaticScene && inst &&
         g_runtime.settings.upscaleFsr4 == 0 && g_runtime.settings.upscaleFsr31 == 0 &&
+        g_runtime.settings.upscaleDlss == 0 &&
         idStr::Icmp(r_qrayUpscaler.GetString(), "native") != 0)
     {
         ApplyUpscalerCvarToSettings(inst, g_runtime.settings);

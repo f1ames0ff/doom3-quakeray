@@ -34,6 +34,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/Game.h"
 #include "sound/sound.h"
 #include "ui/UserInterface.h"
+#ifdef D3_QUAKERAY
+#include "ui/QrayMainMenu.h"
+#endif
 
 #include "framework/Session_local.h"
 
@@ -301,6 +304,9 @@ void idSessionLocal::SetMainMenuGuiVars( void ) {
 	guiMainMenu->SetStateString( "serverlist_selid_0", "-1" );
 
 	guiMainMenu->SetStateInt( "com_machineSpec", com_machineSpec.GetInteger() );
+#ifdef D3_QUAKERAY
+	QrayMainMenu_SyncVars( guiMainMenu );
+#endif
 
 	// "inetGame" will hold a hand-typed inet address, which is not archived to a cvar
 	guiMainMenu->SetStateString( "inetGame", "" );
@@ -951,6 +957,12 @@ void idSessionLocal::HandleMainMenuCommands( const char *menuCommand ) {
 				vcmd = args.Argv( icmd++ );
 			}
 
+#ifdef D3_QUAKERAY
+			if ( QrayMainMenu_HandleVideoCommand( guiActive, vcmd.c_str() ) ) {
+				continue;
+			}
+#endif
+
 			int oldSpec = com_machineSpec.GetInteger();
 
 			if ( idStr::Icmp( vcmd, "low" ) == 0 ) {
@@ -967,6 +979,9 @@ void idSessionLocal::HandleMainMenuCommands( const char *menuCommand ) {
 
 			if ( oldSpec != com_machineSpec.GetInteger() ) {
 				guiActive->SetStateInt( "com_machineSpec", com_machineSpec.GetInteger() );
+#ifdef D3_QUAKERAY
+				QrayMainMenu_SyncVars( guiActive );
+#endif
 				guiActive->StateChanged( com_frameTime );
 				cmdSystem->BufferCommandText( CMD_EXEC_NOW, "execMachineSpec\n" );
 			}
@@ -1014,6 +1029,9 @@ void idSessionLocal::HandleMainMenuCommands( const char *menuCommand ) {
 				cvarSystem->SetModifiedFlags(CVAR_USERINFO);
 
 				guiActive->SetStateInt( "com_machineSpec", com_machineSpec.GetInteger() );
+#ifdef D3_QUAKERAY
+				QrayMainMenu_SyncVars( guiActive );
+#endif
 
 				//Restore the language
 				cvarSystem->SetCVarString("sys_lang", lang);
@@ -1030,6 +1048,9 @@ void idSessionLocal::HandleMainMenuCommands( const char *menuCommand ) {
 		if ( !idStr::Icmp( cmd, "systemCvars" ) ) {
 			guiActive->HandleNamedEvent( "cvar read render" );
 			guiActive->HandleNamedEvent( "cvar read sound" );
+#ifdef D3_QUAKERAY
+			QrayMainMenu_SyncVars( guiActive );
+#endif
 			continue;
 		}
 

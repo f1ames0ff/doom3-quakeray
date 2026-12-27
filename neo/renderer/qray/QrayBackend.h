@@ -61,6 +61,8 @@ bool QrayBackend_Init(void);
 void QrayBackend_Shutdown(void);
 bool QrayBackend_IsInitialized(void);
 QrInstance QrayBackend_GetInstance(void);
+void QrayBackend_QueryMenuCapabilities(bool *hasFsr4, bool *hasFsr3, bool *hasDlss,
+                                       bool *hasFgFsr4, bool *hasFgFsr3);
 uint32_t QrayBackend_GetWhiteMaterial(void);
 D3ParallelWorkerPool &QrayBackend_GetUploadWorkerPool(void);
 void QrayBackend_ClearViewPose(void);

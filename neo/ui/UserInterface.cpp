@@ -35,6 +35,9 @@ If you have questions concerning this license or the applicable additional terms
 #include "ui/Window.h"
 
 #include "ui/UserInterfaceLocal.h"
+#ifdef D3_QUAKERAY
+#include "ui/QrayMainMenu.h"
+#endif
 
 #include "renderer/tr_local.h" // glConfig for winWidth/winHeight
 
@@ -309,6 +312,12 @@ bool idUserInterfaceLocal::InitFromFile( const char *qpath, bool rebuild, bool c
 				if ( desktop->Parse( &src, rebuild ) ) {
 					desktop->SetFlag( WIN_DESKTOP );
 					desktop->FixupParms();
+#ifdef D3_QUAKERAY
+					if ( idStr::Icmp( qpath, "guis/mainmenu.gui" ) == 0 ||
+					     idStr::Icmp( qpath, "guis/demo_mainmenu.gui" ) == 0 ) {
+						QrayMainMenu_PatchGui( this );
+					}
+#endif
 				}
 				continue;
 			}

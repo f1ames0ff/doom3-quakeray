@@ -340,6 +340,7 @@ public:
 	void		ClientToScreen		( idRectangle* rect );
 
 	bool		UpdateFromDictionary ( idDict& dict );
+	bool		AppendParsedWindow ( const char *guiSnippet );
 
 protected:
 

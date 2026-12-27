@@ -1405,6 +1405,27 @@ QrInstance QrayBackend_GetInstance(void)
     return g_instance;
 }
 
+void QrayBackend_QueryMenuCapabilities(bool *hasFsr4, bool *hasFsr3, bool *hasDlss,
+                                       bool *hasFgFsr4, bool *hasFgFsr3)
+{
+    const bool availFsr4 = g_instance &&
+        qrIsRenderUpscaleTechniqueAvailable(g_instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
+    const bool availFsr3 = g_instance &&
+        qrIsRenderUpscaleTechniqueAvailable(g_instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3) == QR_TRUE;
+    const bool availDlss = g_instance &&
+        qrIsRenderUpscaleTechniqueAvailable(g_instance, QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS) == QR_TRUE;
+    const bool availFgFsr4 = g_instance &&
+        qrIsFrameGenerationAvailable(g_instance, QR_FRAME_GENERATION_MODE_FSR4) == QR_TRUE;
+    const bool availFgFsr3 = g_instance &&
+        qrIsFrameGenerationAvailable(g_instance, QR_FRAME_GENERATION_MODE_FSR3) == QR_TRUE;
+
+    if (hasFsr4) { *hasFsr4 = availFsr4; }
+    if (hasFsr3) { *hasFsr3 = availFsr3; }
+    if (hasDlss) { *hasDlss = availDlss; }
+    if (hasFgFsr4) { *hasFgFsr4 = availFgFsr4; }
+    if (hasFgFsr3) { *hasFgFsr3 = availFgFsr3; }
+}
+
 uint32_t QrayBackend_GetWhiteMaterial(void)
 {
     return g_whiteMaterial;

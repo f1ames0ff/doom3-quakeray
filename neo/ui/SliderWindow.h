@@ -59,6 +59,7 @@ public:
 	virtual void		SetBuddy(idWindow *buddy);
 
 	void				RunNamedEvent( const char* eventName );
+	void				RebindSlider( const char *newCvar, float newLow, float newHigh, float newStep );
 
 private:
 	virtual bool		ParseInternalVar(const char *name, idParser *src);
