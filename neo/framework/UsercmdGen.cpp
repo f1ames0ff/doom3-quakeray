@@ -27,15 +27,13 @@ If you have questions concerning this license or the applicable additional terms
 */
 
 #include "sys/platform.h"
+#include "renderer/qray/D3RenderInterpCore.h"
+#include "idlib/containers/List.h"
 #include "idlib/math/Vector.h"
 #include "idlib/Lib.h"
 #include "framework/CVarSystem.h"
 #include "framework/KeyInput.h"
 #include "framework/async/AsyncNetwork.h"
-#include "renderer/qray/D3RenderInterpCore.h"
-
-#include <utility>
-#include <vector>
 
 #include "framework/UsercmdGen.h"
 
@@ -416,7 +414,11 @@ private:
 
 	D3SubTicMouseState				subTicMouse;
 	D3SubTicButtonLatch<UB_MAX_BUTTONS> subTicButtons;
-	std::vector<std::pair<int,int>>	queuedMouseEvents;
+	struct QueuedMouseEvent {
+		int action;
+		int value;
+	};
+	idList<QueuedMouseEvent>		queuedMouseEvents;
 
 	int				pollTime;
 	int				lastPollTime;
@@ -1180,7 +1182,7 @@ void idUsercmdGenLocal::Clear( void ) {
 	mouseDown = false;
 	subTicMouse.Reset();
 	subTicButtons.Clear();
-	queuedMouseEvents.clear();
+	queuedMouseEvents.Clear();
 }
 
 /*
@@ -1290,11 +1292,11 @@ idUsercmdGenLocal::Mouse
 void idUsercmdGenLocal::Mouse( void ) {
 	int i, numEvents;
 
-	if ( !queuedMouseEvents.empty() ) {
-		for ( const auto &ev : queuedMouseEvents ) {
-			ProcessMouseButtonOrWheelEvent( ev.first, ev.second );
+	if ( queuedMouseEvents.Num() > 0 ) {
+		for ( int j = 0; j < queuedMouseEvents.Num(); ++j ) {
+			ProcessMouseButtonOrWheelEvent( queuedMouseEvents[j].action, queuedMouseEvents[j].value );
 		}
-		queuedMouseEvents.clear();
+		queuedMouseEvents.SetNum( 0, false );
 	}
 
 	int pendingDx = 0;
@@ -1383,7 +1385,8 @@ void idUsercmdGenLocal::PollSubTicMouse( void ) {
 			continuousMouseY += value;
 			subTicMouse.AddRawMotion( 0, value, yawPerCount, pitchPerCount, false, allowPitch );
 		} else if ( ( action >= M_ACTION1 && action <= M_ACTION8 ) || action == M_DELTAZ ) {
-			queuedMouseEvents.emplace_back( action, value );
+			QueuedMouseEvent ev = { action, value };
+			queuedMouseEvents.Append( ev );
 		}
 	}
 
@@ -1407,7 +1410,7 @@ void idUsercmdGenLocal::GetRenderMouseState( float &outTicYawDeg, float &outTicP
 void idUsercmdGenLocal::ResetSubTicMouse( void ) {
 	subTicMouse.Reset();
 	subTicButtons.Clear();
-	queuedMouseEvents.clear();
+	queuedMouseEvents.Clear();
 }
 
 void UsercmdGen_PollSubTicMouse( void ) {

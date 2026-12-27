@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #endif
 
 #include "sys/platform.h"
+#include "renderer/qray/D3RenderInterpCore.h"
 #include "idlib/containers/HashTable.h"
 #include "idlib/LangDict.h"
 #include "idlib/MapFile.h"
@@ -54,7 +55,6 @@ If you have questions concerning this license or the applicable additional terms
 #include "renderer/RenderSystem.h"
 #include "renderer/RenderInterpolation.h"
 #include "renderer/tr_local.h" // to get swapinterval and refreshrate
-#include "renderer/qray/D3RenderInterpCore.h"
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayPhysics.h"
 #endif

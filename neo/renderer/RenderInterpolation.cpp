@@ -1,8 +1,9 @@
 #include "sys/platform.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstring>
+
+#include "renderer/qray/D3RenderInterpCore.h"
 
 #include "framework/Common.h"
 #include "framework/Session.h"
@@ -10,7 +11,6 @@
 #include "renderer/RenderInterpolation.h"
 #include "renderer/RenderWorld_local.h"
 #include "renderer/tr_local.h"
-#include "renderer/qray/D3RenderInterpCore.h"
 
 namespace {
 
@@ -151,11 +151,14 @@ void ShiftWorldForNewTic( idRenderWorldLocal *rw, int nextGameTic ) {
 				def->interpHasPrev = false;
 			}
 		}
-		if ( contiguousTic && def->interpJointsTic == prevTic && !def->interpCurrJoints.empty() ) {
-			def->interpPrevJoints = def->interpCurrJoints;
+		if ( contiguousTic && def->interpJointsTic == prevTic && def->interpCurrJoints.Num() > 0 ) {
+			const int numJoints = def->interpCurrJoints.Num();
+			def->interpPrevJoints.SetNum( numJoints, false );
+			std::memcpy( def->interpPrevJoints.Ptr(), def->interpCurrJoints.Ptr(),
+						 static_cast<size_t>( numJoints ) * sizeof( idJointMat ) );
 			def->interpPrevJointsTic = prevTic;
 		} else if ( def->interpJointsTic != nextGameTic ) {
-			def->interpPrevJoints.clear();
+			def->interpPrevJoints.SetNum( 0, false );
 			def->interpPrevJointsTic = -1;
 		}
 		def->interpJointsDiffer = false;
@@ -448,9 +451,9 @@ void R_InterpResetWorld( idRenderWorldLocal *rw ) {
 		def->interpPoseValid = false;
 		def->interpPrevTic = -1;
 		def->interpCurrTic = -1;
-		def->interpPrevJoints.clear();
-		def->interpCurrJoints.clear();
-		def->interpBlendedJoints.clear();
+		def->interpPrevJoints.Clear();
+		def->interpCurrJoints.Clear();
+		def->interpBlendedJoints.Clear();
 		def->interpPrevJointsTic = -1;
 		def->interpJointsTic = -1;
 		def->interpJointsDiffer = false;
@@ -542,9 +545,9 @@ void R_InterpOnUpdateEntityDef( idRenderEntityLocal *def, const renderEntity_s *
 		def->interpPrevTic = -1;
 		def->interpHasPrev = false;
 		if ( modelChanged ) {
-			def->interpPrevJoints.clear();
-			def->interpCurrJoints.clear();
-			def->interpBlendedJoints.clear();
+			def->interpPrevJoints.SetNum( 0, false );
+			def->interpCurrJoints.SetNum( 0, false );
+			def->interpBlendedJoints.SetNum( 0, false );
 			def->interpPrevJointsTic = -1;
 			def->interpJointsTic = -1;
 			def->interpJointsDiffer = false;
@@ -804,17 +807,18 @@ void R_InterpCaptureMd5CurrJoints( idRenderEntityLocal *def ) {
 	if ( !def || def->parms.joints == nullptr || def->parms.numJoints <= 0 ) {
 		return;
 	}
-	const size_t count = static_cast<size_t>( def->parms.numJoints );
+	const int numJoints = def->parms.numJoints;
+	const size_t count = static_cast<size_t>( numJoints );
 	if ( def->interpJointsTic != g_currentGameTic ) {
-		def->interpCurrJoints.resize( count );
-		std::memcpy( def->interpCurrJoints.data(), def->parms.joints, count * sizeof( idJointMat ) );
+		def->interpCurrJoints.SetNum( numJoints, false );
+		std::memcpy( def->interpCurrJoints.Ptr(), def->parms.joints, count * sizeof( idJointMat ) );
 		def->interpJointsTic = g_currentGameTic;
 		def->interpDynamicModelDirty = true;
 		if ( def->interpPrevJointsTic == ( g_currentGameTic - 1 ) &&
-			 def->interpPrevJoints.size() == count ) {
+			 def->interpPrevJoints.Num() == numJoints ) {
 			def->interpJointsDiffer = D3JointMatsDiffer(
-				def->interpPrevJoints.data()->ToFloatPtr(),
-				def->interpCurrJoints.data()->ToFloatPtr(),
+				def->interpPrevJoints.Ptr()->ToFloatPtr(),
+				def->interpCurrJoints.Ptr()->ToFloatPtr(),
 				count );
 		} else {
 			def->interpJointsDiffer = false;
@@ -831,12 +835,13 @@ void R_InterpSelectMd5JointsForRender( idRenderEntityLocal *def, bool &outForceR
 		return;
 	}
 	const float alpha = com_renderPaused ? 1.0f : R_InterpGetAlpha();
-	const size_t count = static_cast<size_t>( def->parms.numJoints );
+	const int numJoints = def->parms.numJoints;
+	const size_t count = static_cast<size_t>( numJoints );
 	const bool wantBlend = def->interpJointsDiffer && ( alpha < 0.9995f ) &&
 						   def->interpJointsTic == g_currentGameTic &&
 						   def->interpPrevJointsTic == ( g_currentGameTic - 1 ) &&
-						   def->interpPrevJoints.size() == count &&
-						   def->interpCurrJoints.size() == count;
+						   def->interpPrevJoints.Num() == numJoints &&
+						   def->interpCurrJoints.Num() == numJoints;
 	if ( wantBlend ) {
 		if ( def->interpDynamicModelIsBlended &&
 			 def->interpBlendedFrameCount == tr.frameCount &&
@@ -844,14 +849,14 @@ void R_InterpSelectMd5JointsForRender( idRenderEntityLocal *def, bool &outForceR
 			 def->dynamicModel != nullptr ) {
 			return;
 		}
-		def->interpBlendedJoints.resize( count );
+		def->interpBlendedJoints.SetNum( numJoints, false );
 		D3BlendJointMats(
-			def->interpPrevJoints.data()->ToFloatPtr(),
-			def->interpCurrJoints.data()->ToFloatPtr(),
+			def->interpPrevJoints.Ptr()->ToFloatPtr(),
+			def->interpCurrJoints.Ptr()->ToFloatPtr(),
 			count, alpha,
-			def->interpBlendedJoints.data()->ToFloatPtr() );
+			def->interpBlendedJoints.Ptr()->ToFloatPtr() );
 		outSavedJoints = def->parms.joints;
-		def->parms.joints = def->interpBlendedJoints.data();
+		def->parms.joints = def->interpBlendedJoints.Ptr();
 		def->interpDynamicModelIsBlended = true;
 		def->interpDynamicModelDirty = false;
 		def->interpBlendedFrameCount = tr.frameCount;

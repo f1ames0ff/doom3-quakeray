@@ -30,8 +30,8 @@ If you have questions concerning this license or the applicable additional terms
 #define __TR_LOCAL_H__
 
 #include <cstdint>
-#include <vector>
 
+#include "idlib/containers/List.h"
 #include "idlib/geometry/JointTransform.h"
 
 class idScreenRect; // yay for include recursion
@@ -330,9 +330,9 @@ public:
 	int						interpPrevTic;
 	int						interpCurrTic;
 	idRenderModel *			interpLastModel;
-	std::vector<idJointMat>	interpPrevJoints;
-	std::vector<idJointMat>	interpCurrJoints;
-	std::vector<idJointMat>	interpBlendedJoints;
+	idList<idJointMat>		interpPrevJoints;
+	idList<idJointMat>		interpCurrJoints;
+	idList<idJointMat>		interpBlendedJoints;
 	int						interpPrevJointsTic;
 	int						interpJointsTic;
 	bool					interpJointsDiffer;
