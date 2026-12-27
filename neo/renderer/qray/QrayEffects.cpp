@@ -68,6 +68,7 @@ namespace
 constexpr uint32_t kMaxEffectDrawsPerFrame = 2400u;
 constexpr uint32_t kMaxRawEffectSubmissionsPerFrame = 8192u;
 uint32_t g_lastUploadedEffects = 0;
+uint32_t g_lastUploadedSmokePuffs = 0;
 
 QrInstance g_fxInstance = nullptr;
 QrInstance g_smokeSettingsInstance = nullptr;
@@ -76,6 +77,14 @@ QrFloat3D g_lastSmokeWind = { { 0.0f, 0.0f, 0.0f } };
 bool g_smokeSettingsValid = false;
 uint64_t g_levelEffectsFrameCounter = 0;
 std::unordered_map<idCinematic *, QrMaterial> g_cinematicMats;
+struct CinematicUploadCacheEntry
+{
+    const byte *lastPtr = nullptr;
+    int lastW = 0;
+    int lastH = 0;
+    int lastBucket = -1;
+};
+std::unordered_map<idCinematic *, CinematicUploadCacheEntry> g_cinematicUploadCache;
 std::unordered_map<const idImage *, QrMaterial> g_cleanAdditiveMats;
 std::unordered_map<const idImage *, QrMaterial> g_screenEmissiveAdditiveMats;
 std::unordered_map<const idImage *, QrMaterial> g_lumaAlphaMats;
@@ -209,15 +218,17 @@ void FlushEffectBatcher(QrInstance inst, D3RasterBatcher &batcher)
     });
 }
 
-EditorMaterialParams ResolveAuthoredFxMaterialParams(const std::string &normName, bool *outAuthored)
+const EditorMaterialParams *ResolveAuthoredFxMaterialParams(const std::string &normName,
+                                                              bool *outAuthored)
 {
+    static const EditorMaterialParams kDefaultFxParams{};
     if (outAuthored)
     {
         *outAuthored = false;
     }
     if (normName.empty() || !QrayScene_HasLoadedWorld())
     {
-        return EditorMaterialParams{};
+        return &kDefaultFxParams;
     }
     EditorSceneRuntime &runtime = QrayScene_GetRuntime();
     const EditorMaterialsDocument *doc = QrayScene_GetActiveMaterialsDoc();
@@ -228,7 +239,7 @@ EditorMaterialParams ResolveAuthoredFxMaterialParams(const std::string &normName
         {
             *outAuthored = doc->HasMaterial(normName);
         }
-        return runtime.materials.At(static_cast<size_t>(idx));
+        return &runtime.materials.At(static_cast<size_t>(idx));
     }
     if (const auto cached = g_fxMaterialParamsCache.find(normName);
         cached != g_fxMaterialParamsCache.end())
@@ -237,19 +248,20 @@ EditorMaterialParams ResolveAuthoredFxMaterialParams(const std::string &normName
         {
             *outAuthored = cached->second.authored;
         }
-        return cached->second.params;
+        return &cached->second.params;
     }
     CachedFxMaterialParams entry;
     if (doc && doc->Exists())
     {
         entry.authored = doc->ReadMaterial(normName, entry.params);
     }
-    g_fxMaterialParamsCache.emplace(normName, entry);
+    auto [insIt, inserted] = g_fxMaterialParamsCache.emplace(normName, std::move(entry));
+    (void)inserted;
     if (outAuthored)
     {
-        *outAuthored = entry.authored;
+        *outAuthored = insIt->second.authored;
     }
-    return entry.params;
+    return &insIt->second.params;
 }
 
 std::string ToLowerAsciiFx(const char *str)
@@ -522,7 +534,8 @@ QrMaterial EnsureLumaAlphaMaterial(QrInstance inst, idImage *img)
     return mat != QR_NO_MATERIAL ? mat : QrayBackend_EnsureImageMaterial(img);
 }
 
-QrMaterial EnsureCinematicMaterial(QrInstance inst, idCinematic *cinObj, const byte *rgba, int w, int h)
+QrMaterial EnsureCinematicMaterial(QrInstance inst, idCinematic *cinObj, const byte *rgba, int w,
+                                   int h, int cinMs = -1)
 {
     if (!inst || !cinObj || !rgba || w <= 0 || h <= 0)
     {
@@ -530,9 +543,20 @@ QrMaterial EnsureCinematicMaterial(QrInstance inst, idCinematic *cinObj, const b
     }
 
     const QrExtent2D ext = { static_cast<uint32_t>(w), static_cast<uint32_t>(h) };
+    const int frameBucket = (cinMs >= 0) ? (cinMs / 33) : -1;
     auto it = g_cinematicMats.find(cinObj);
     if (it != g_cinematicMats.end() && it->second != QR_NO_MATERIAL)
     {
+        if (frameBucket >= 0)
+        {
+            const auto cit = g_cinematicUploadCache.find(cinObj);
+            if (cit != g_cinematicUploadCache.end() && cit->second.lastPtr == rgba &&
+                cit->second.lastW == w && cit->second.lastH == h &&
+                cit->second.lastBucket == frameBucket)
+            {
+                return it->second;
+            }
+        }
         if (qrCanUpdateMaterialContents(inst, it->second, ext) == QR_SUCCESS)
         {
             QrMaterialUpdateInfo updateInfo{};
@@ -540,11 +564,13 @@ QrMaterial EnsureCinematicMaterial(QrInstance inst, idCinematic *cinObj, const b
             updateInfo.textures.pDataAlbedoAlpha = rgba;
             if (qrUpdateMaterialContents(inst, &updateInfo) == QR_SUCCESS)
             {
+                g_cinematicUploadCache[cinObj] = { rgba, w, h, frameBucket };
                 return it->second;
             }
         }
         qrDestroyMaterial(inst, it->second);
         it->second = QR_NO_MATERIAL;
+        g_cinematicUploadCache.erase(cinObj);
     }
 
     QrMaterialCreateInfo createInfo{};
@@ -561,6 +587,7 @@ QrMaterial EnsureCinematicMaterial(QrInstance inst, idCinematic *cinObj, const b
     if (qrCreateMaterial(inst, &createInfo, &mat) == QR_SUCCESS && mat != QR_NO_MATERIAL)
     {
         g_cinematicMats[cinObj] = mat;
+        g_cinematicUploadCache[cinObj] = { rgba, w, h, frameBucket };
         return mat;
     }
     return QR_NO_MATERIAL;
@@ -1289,6 +1316,8 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
     bool anyStageUploaded = false;
     bool hasMaskAlpha = false;
     float maskAlpha = 1.0f;
+    const bool managedRasterDecal =
+        (isDecal && !isGuiSurface && !isSpectrumDecal) ? QrayDecals_IsManagedRasterDecal(ds) : false;
     const int nStages = mat->GetNumStages();
     for (int s = 0; s < nStages; ++s)
     {
@@ -1386,8 +1415,7 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
         const bool stageAlphaTested = (pStage->hasAlphaTest && !pStage->ignoreAlphaTest);
         // FX-02/FX-03: when the PBR G-buffer decal manager owns this surface, skip the
         // base/darken raster stage (keeping any additive glow stage).
-        if (isDecal && !isGuiSurface && !isAdditiveBlend && !isSpectrumDecal &&
-            QrayDecals_IsManagedRasterDecal(ds))
+        if (managedRasterDecal && !isAdditiveBlend)
         {
             continue;
         }
@@ -1409,7 +1437,8 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                 if (cin.image && cin.imageWidth > 0 && cin.imageHeight > 0)
                 {
                     qrMat = EnsureCinematicMaterial(inst, pStage->texture.cinematic,
-                                                    cin.image, cin.imageWidth, cin.imageHeight);
+                                                    cin.image, cin.imageWidth, cin.imageHeight,
+                                                    cinMs);
                 }
                 else
                 {
@@ -1761,6 +1790,7 @@ void EnsureFxInstanceCaches(QrInstance inst)
     if (g_fxInstance != inst)
     {
         g_cinematicMats.clear();
+    g_cinematicUploadCache.clear();
         g_cleanAdditiveMats.clear();
         g_screenEmissiveAdditiveMats.clear();
         g_lumaAlphaMats.clear();
@@ -1856,15 +1886,15 @@ FxMatMeta BuildFxMatMeta(const idMaterial *mat, const D3MaterialLibrary *matLib)
     meta.isShockwave = ContainsLower(meta.normName, "shockwave");
 
     bool fxAuthored = false;
-    const EditorMaterialParams fxParams = ResolveAuthoredFxMaterialParams(meta.normName, &fxAuthored);
+    const EditorMaterialParams *fxParams = ResolveAuthoredFxMaterialParams(meta.normName, &fxAuthored);
     meta.fxAllowed =
-        fxParams.enabled &&
-        !((meta.d3Def && meta.d3Def->IsOverlayOnly()) && (fxParams.disabledStagesMask & 1u) != 0u);
-    meta.fxColorScale = std::max(0.0f, fxParams.baseFactor);
+        fxParams->enabled &&
+        !((meta.d3Def && meta.d3Def->IsOverlayOnly()) && (fxParams->disabledStagesMask & 1u) != 0u);
+    meta.fxColorScale = std::max(0.0f, fxParams->baseFactor);
     meta.fxScreenEmission =
-        fxAuthored && fxParams.emissiveEnabled &&
-        (!fxParams.emissiveTexture.empty() || fxParams.luma);
-    meta.fxEmissiveScale = std::max(0.0f, fxParams.emissiveFactor);
+        fxAuthored && fxParams->emissiveEnabled &&
+        (!fxParams->emissiveTexture.empty() || fxParams->luma);
+    meta.fxEmissiveScale = std::max(0.0f, fxParams->emissiveFactor);
 
     meta.isTracedOpaqueGlassWaterMirror =
         IsTracedOpaqueGlassWaterMirror(mat, meta.d3Def, meta.normName);
@@ -1892,8 +1922,10 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
 
     EditorAssetSource &assets = QrayScene_GetAssets();
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
+
     CollectActiveSpectrumLights(vd, g_frameState.spectrumLights);
-    std::unordered_map<uint64_t, uint32_t> entityMatOccurrences;
+    static std::unordered_map<uint64_t, uint32_t> entityMatOccurrences;
+    entityMatOccurrences.clear();
     const idVec3 &camOrg = vd->renderView.vieworg;
     const float fxCullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
 
@@ -2031,9 +2063,9 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
         const float fxColorScale = meta.fxColorScale;
         const bool fxScreenEmission = meta.fxScreenEmission;
         const float fxEmissiveScale = meta.fxEmissiveScale;
+        const int surfSpectrum = mat->Spectrum();
 
         // Spectrum-gated decals/surfaces ("invisible ink" pentagrams revealed only during spawn FX)
-        const int surfSpectrum = mat->Spectrum();
         if (surfSpectrum != 0)
         {
             if (SurfaceOverlapsSpectrumLight(ds, g_frameState.spectrumLights, surfSpectrum))
@@ -2076,13 +2108,16 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
             continue;
         }
 
-        if (meta.isTracedOpaqueGlassWaterMirror && !isLiveDecal &&
-            !IsNonTracedFxDrawSurf(ds, mat, entDef))
+        bool isTraced = meta.isTracedOpaqueGlassWaterMirror;
+        if (meta.d3Def && meta.d3Def->isLightFixtureNoShadow)
+        {
+            isTraced = QrayScene_MaterialUsesAuthoredDtal(normName);
+        }
+        if (isTraced && !isLiveDecal && !IsNonTracedFxDrawSurf(ds, mat, entDef))
         {
             // Traced opaque / cutout / mirror / glass / water handled by QrayDynamics.
             continue;
         }
-
         if (stats)
         {
             ++stats->totalFx;
@@ -2288,6 +2323,7 @@ struct FxSmokePuff
 
 void UploadSmokeCandidates(QrInstance inst, const viewDef_t *vd)
 {
+    g_lastUploadedSmokePuffs = 0u;
     if (!inst || !vd || !g_frameState.classified || g_frameState.vd != vd)
     {
         return;
@@ -2299,7 +2335,8 @@ void UploadSmokeCandidates(QrInstance inst, const viewDef_t *vd)
         EditorMetersLength(vieworg[2]),
     };
     const double now = static_cast<double>(vd->floatTime);
-    std::vector<FxSmokePuff> puffs;
+    static std::vector<FxSmokePuff> puffs;
+    puffs.clear();
     puffs.reserve(g_frameState.passSmoke.size());
 
     for (const FxDrawCandidate &cand : g_frameState.passSmoke)
@@ -2491,6 +2528,7 @@ void UploadSmokeCandidates(QrInstance inst, const viewDef_t *vd)
         return;
     }
 
+    g_lastUploadedSmokePuffs = static_cast<uint32_t>(puffs.size());
     std::sort(puffs.begin(), puffs.end(), [](const FxSmokePuff &a, const FxSmokePuff &b) {
         return a.distSq > b.distSq; // back-to-front
     });
@@ -2758,6 +2796,7 @@ void QrayEffects_DestroyGpuResources(void)
         }
     }
     g_cinematicMats.clear();
+    g_cinematicUploadCache.clear();
     g_cleanAdditiveMats.clear();
     g_screenEmissiveAdditiveMats.clear();
     g_lumaAlphaMats.clear();
@@ -2785,4 +2824,9 @@ void QrayEffects_DestroyGpuResources(void)
 uint32_t QrayEffects_GetLastUploadedEffects(void)
 {
     return g_lastUploadedEffects;
+}
+
+uint32_t QrayEffects_GetLastUploadedSmokePuffs(void)
+{
+    return g_lastUploadedSmokePuffs;
 }

@@ -38,6 +38,8 @@ If you have questions concerning this license or the applicable additional terms
 #if defined(__GNUC__) && defined(__SSE2__)
 
 #include <emmintrin.h>
+#include "idlib/geometry/DrawVert.h"
+#include "idlib/geometry/JointTransform.h"
 
 #define SHUFFLEPS( x, y, z, w )		(( (x) & 3 ) << 6 | ( (y) & 3 ) << 4 | ( (z) & 3 ) << 2 | ( (w) & 3 ))
 #define R_SHUFFLEPS( x, y, z, w )	(( (w) & 3 ) << 6 | ( (z) & 3 ) << 4 | ( (y) & 3 ) << 2 | ( (x) & 3 ))
@@ -236,6 +238,71 @@ void VPCALL idSIMD_SSE2::CmpLT( byte *dst, const byte bitNum, const float *src0,
 	}
 	for ( i = count - post; i < count; i++ ) {
 		dst[i] |= ( src0[i] < c ) << bitNum;
+	}
+}
+
+/*
+============
+idSIMD_SSE2::MinMax
+============
+*/
+void VPCALL idSIMD_SSE2::MinMax( idVec3 &min, idVec3 &max, const idDrawVert *src, const int count ) {
+	__m128 vMin = _mm_set1_ps( idMath::INFINITY );
+	__m128 vMax = _mm_set1_ps( -idMath::INFINITY );
+	for ( int i = 0; i < count; i++ ) {
+		// idDrawVert is 60 bytes so loading 4 floats from xyz is always in-bounds.
+		__m128 p = _mm_loadu_ps( &src[i].xyz.x );
+		vMin = _mm_min_ps( vMin, p );
+		vMax = _mm_max_ps( vMax, p );
+	}
+	float minBuf[4];
+	float maxBuf[4];
+	_mm_storeu_ps( minBuf, vMin );
+	_mm_storeu_ps( maxBuf, vMax );
+	min[0] = minBuf[0];
+	min[1] = minBuf[1];
+	min[2] = minBuf[2];
+	max[0] = maxBuf[0];
+	max[1] = maxBuf[1];
+	max[2] = maxBuf[2];
+}
+
+/*
+============
+idSIMD_SSE2::TransformVerts
+============
+*/
+void VPCALL idSIMD_SSE2::TransformVerts( idDrawVert *verts, const int numVerts, const idJointMat *joints, const idVec4 *weights, const int *index, const int numWeights ) {
+	(void)numWeights;
+	const byte *jointsPtr = (const byte *)joints;
+	int j = 0;
+	for ( int i = 0; i < numVerts; i++ ) {
+		const float *m = (const float *)( jointsPtr + index[j * 2 + 0] );
+		__m128 w = _mm_loadu_ps( weights[j].ToFloatPtr() );
+		__m128 accX = _mm_mul_ps( _mm_loadu_ps( m + 0 ), w );
+		__m128 accY = _mm_mul_ps( _mm_loadu_ps( m + 4 ), w );
+		__m128 accZ = _mm_mul_ps( _mm_loadu_ps( m + 8 ), w );
+		while ( index[j * 2 + 1] == 0 ) {
+			j++;
+			m = (const float *)( jointsPtr + index[j * 2 + 0] );
+			w = _mm_loadu_ps( weights[j].ToFloatPtr() );
+			accX = _mm_add_ps( accX, _mm_mul_ps( _mm_loadu_ps( m + 0 ), w ) );
+			accY = _mm_add_ps( accY, _mm_mul_ps( _mm_loadu_ps( m + 4 ), w ) );
+			accZ = _mm_add_ps( accZ, _mm_mul_ps( _mm_loadu_ps( m + 8 ), w ) );
+		}
+		j++;
+
+		// Horizontal sum of accX, accY, accZ using SSE2 shuffles.
+		__m128 sX = _mm_add_ps( accX, _mm_movehl_ps( accX, accX ) );
+		sX = _mm_add_ss( sX, _mm_shuffle_ps( sX, sX, 1 ) );
+		__m128 sY = _mm_add_ps( accY, _mm_movehl_ps( accY, accY ) );
+		sY = _mm_add_ss( sY, _mm_shuffle_ps( sY, sY, 1 ) );
+		__m128 sZ = _mm_add_ps( accZ, _mm_movehl_ps( accZ, accZ ) );
+		sZ = _mm_add_ss( sZ, _mm_shuffle_ps( sZ, sZ, 1 ) );
+
+		_mm_store_ss( &verts[i].xyz.x, sX );
+		_mm_store_ss( &verts[i].xyz.y, sY );
+		_mm_store_ss( &verts[i].xyz.z, sZ );
 	}
 }
 

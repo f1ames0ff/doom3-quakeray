@@ -766,6 +766,16 @@ void QrayDecals_UploadView(const viewDef_s *vd)
     const int nowMs = vd->renderView.time;
     const idRenderWorldLocal *world = vd->renderWorld;
     const float invUnitsPerMeter = 1.0f / std::max(1.0f, kEditorUnitsPerMeter);
+    const float camMeters[3] = {
+        vd->renderView.vieworg.x * invUnitsPerMeter,
+        vd->renderView.vieworg.y * invUnitsPerMeter,
+        vd->renderView.vieworg.z * invUnitsPerMeter,
+    };
+    const float maxDecalDistUnits = std::max(0.0f, r_qrayOverlayCullDist.GetFloat());
+    const float maxDecalDistMetersSq =
+        (maxDecalDistUnits > 0.0f)
+            ? (maxDecalDistUnits * invUnitsPerMeter) * (maxDecalDistUnits * invUnitsPerMeter)
+            : 0.0f;
 
     for (uint32_t i = 0u; i < QRAY_DECALS_MAX_ACTIVE; ++i)
     {
@@ -811,6 +821,21 @@ void QrayDecals_UploadView(const viewDef_s *vd)
             for (int k = 0; k < 12; ++k)
             {
                 worldMatrix[k] = rec.transform[k];
+            }
+        }
+
+        if (maxDecalDistMetersSq > 0.0f)
+        {
+            const float dx = worldMatrix[3] - camMeters[0];
+            const float dy = worldMatrix[7] - camMeters[1];
+            const float dz = worldMatrix[11] - camMeters[2];
+            if ((dx * dx + dy * dy + dz * dz) > maxDecalDistMetersSq)
+            {
+                if (rec.managedRaster)
+                {
+                    g_managedRasterMaterials.insert(rec.material);
+                }
+                continue;
             }
         }
 

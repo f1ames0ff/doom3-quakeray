@@ -41,8 +41,8 @@
 #include <unordered_map>
 #include <vector>
 
-idCVar r_qrayUpscaler("r_qrayUpscaler", "native", CVAR_RENDERER | CVAR_ARCHIVE,
-                      "QuakeRay upscaler: native, fsr3, fsr4, auto");
+idCVar r_qrayUpscaler("r_qrayUpscaler", "fsr4_balanced", CVAR_RENDERER | CVAR_ARCHIVE,
+                      "QuakeRay upscaler: native, fsr3, fsr3_balanced, fsr3_performance, fsr4, fsr4_balanced, fsr4_performance, balanced, auto, auto_balanced");
 idCVar r_qrayExposureBias("r_qrayExposureBias", "0", CVAR_RENDERER | CVAR_ARCHIVE,
                           "QuakeRay Doom 3 fallback exposure bias in EV stops (used when no authored config.cfg is loaded or modified live)");
 idCVar r_qrayTonemap("r_qrayTonemap", "q2rtx", CVAR_RENDERER | CVAR_ARCHIVE,
@@ -55,9 +55,9 @@ idCVar r_qrayTruelight("r_qrayTruelight", "0", CVAR_RENDERER | CVAR_ARCHIVE,
                        "QuakeRay truelight emissive DTAL mode (0=Doom3 lights, 1=truelight)");
 idCVar r_qrayPortalCullStatic("r_qrayPortalCullStatic", "1", CVAR_RENDERER | CVAR_ARCHIVE,
                               "Portal-area culling for static DTAL, authored lights, and static overlays (0=off, 1=on)");
-idCVar r_qrayDtalCullDist("r_qrayDtalCullDist", "1200", CVAR_RENDERER | CVAR_ARCHIVE,
+idCVar r_qrayDtalCullDist("r_qrayDtalCullDist", "1004", CVAR_RENDERER | CVAR_ARCHIVE,
                           "360-degree radial cull distance in Doom 3 units for static/dynamic DTAL lights (0=unlimited)");
-idCVar r_qrayDtalMaxReach("r_qrayDtalMaxReach", "14.0", CVAR_RENDERER | CVAR_ARCHIVE,
+idCVar r_qrayDtalMaxReach("r_qrayDtalMaxReach", "12.0", CVAR_RENDERER | CVAR_ARCHIVE,
                           "Maximum DTAL LightGrid reach cap in meters (0=SDK default 64m)");
 idCVar r_qrayLightCullDist("r_qrayLightCullDist", "1600", CVAR_RENDERER | CVAR_ARCHIVE,
                            "360-degree radial cull distance in Doom 3 units for Doom 3 and authored lights (0=unlimited)");
@@ -88,6 +88,7 @@ bool g_hasAuthoredSky = false;
 bool g_hasAuthoredConfig = false;
 bool g_minLuminanceLiveOverride = false;
 bool g_replacedStandardLights = false;
+bool g_lastFrameHasActiveLightShafts = false;
 size_t g_populatedNormalMaps = 0;
 size_t g_populatedHeightMaps = 0;
 size_t g_populatedGlossMaps = 0;
@@ -179,6 +180,8 @@ struct StaticSpatialEntry
     D3CachedPortalAreas areas;
     float center[3] = { 0.0f, 0.0f, 0.0f };
     float radiusUnits = 0.0f;
+    float naturalReachM = 0.0f;
+    bool hasNaturalReach = false;
 };
 
 struct StaticSpatialCache
@@ -353,6 +356,10 @@ void EnsureStaticDtalSpatialCache(const idRenderWorldLocal *rw)
         bounds.AddPoint(idVec3(sp.center[0], sp.center[1], sp.center[2]) + nOffset);
         bounds.ExpandSelf(4.0f);
         PopulateCachedPortalAreasFromBounds(rw, bounds, sp.center, entry.info.normal.data, sp.areas);
+        sp.naturalReachM = EstimateD3TexturedAreaNaturalReachMeters(
+            entry.info.color.data, entry.info.area, entry.info.meanEmiss, sp.radiusUnits,
+            kEditorUnitsPerMeter);
+        sp.hasNaturalReach = true;
     }
 }
 
@@ -729,34 +736,72 @@ void ApplyUpscalerCvarToSettings(QrInstance inst, EditorRenderSettings &s)
     const bool availFsr3 =
         qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3) == QR_TRUE;
 
-    if (idStr::Icmp(mode.c_str(), "fsr4") == 0)
+    int preset = 2; // Quality default
+    bool wantFsr4 = false;
+    bool wantFsr3 = false;
+
+    if (idStr::Icmp(mode.c_str(), "fsr4") == 0 || idStr::Icmp(mode.c_str(), "fsr4_quality") == 0)
     {
-        if (availFsr4)
-        {
-            s.upscaleFsr4 = 2; // Quality
-        }
-        else if (availFsr3)
-        {
-            s.upscaleFsr31 = 2;
-        }
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 2;
     }
-    else if (idStr::Icmp(mode.c_str(), "fsr3") == 0)
+    else if (idStr::Icmp(mode.c_str(), "fsr4_balanced") == 0 ||
+             idStr::Icmp(mode.c_str(), "balanced") == 0 ||
+             idStr::Icmp(mode.c_str(), "auto_balanced") == 0)
     {
-        if (availFsr3)
-        {
-            s.upscaleFsr31 = 2; // Quality
-        }
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 3; // Balanced (2258x1270 at 4K)
+    }
+    else if (idStr::Icmp(mode.c_str(), "fsr4_performance") == 0 ||
+             idStr::Icmp(mode.c_str(), "performance") == 0)
+    {
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 4; // Performance
+    }
+    else if (idStr::Icmp(mode.c_str(), "fsr4_ultra_performance") == 0 ||
+             idStr::Icmp(mode.c_str(), "ultra_performance") == 0)
+    {
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 5; // Ultra Performance
+    }
+    else if (idStr::Icmp(mode.c_str(), "fsr3") == 0 || idStr::Icmp(mode.c_str(), "fsr3_quality") == 0)
+    {
+        wantFsr3 = true;
+        preset = 2;
+    }
+    else if (idStr::Icmp(mode.c_str(), "fsr3_balanced") == 0)
+    {
+        wantFsr3 = true;
+        preset = 3;
+    }
+    else if (idStr::Icmp(mode.c_str(), "fsr3_performance") == 0)
+    {
+        wantFsr3 = true;
+        preset = 4;
+    }
+    else if (idStr::Icmp(mode.c_str(), "fsr3_ultra_performance") == 0)
+    {
+        wantFsr3 = true;
+        preset = 5;
     }
     else if (idStr::Icmp(mode.c_str(), "auto") == 0)
     {
-        if (availFsr4)
-        {
-            s.upscaleFsr4 = 2; // Quality FSR4 ML
-        }
-        else if (availFsr3)
-        {
-            s.upscaleFsr31 = 2; // Quality FSR3 fallback
-        }
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 2;
+    }
+
+    if (wantFsr4 && availFsr4)
+    {
+        s.upscaleFsr4 = preset;
+    }
+    else if (wantFsr3 && availFsr3)
+    {
+        s.upscaleFsr31 = preset;
     }
 }
 
@@ -821,13 +866,30 @@ void ConfigureFallbackDoom3Settings(QrInstance inst)
     s.vignetteIntensity = 0.0f;
     s.filmGrainIntensity = 0.0f;
     s.bloomEnabled = true;
-    s.bloomIntensity = 0.0f; // Keep post halo disabled unless explicitly enabled; preserve bright range
+    s.bloomIntensity = 0.4f;
     s.emissionMapBoost = std::clamp(r_qrayEmissionBoost.GetFloat(), 0.0f, 60.0f);
     s.emissionMaxScreenColor = 2.0f;
     s.truelight = std::clamp(r_qrayTruelight.GetFloat(), 0.0f, 2.0f);
     s.restir = 1.0f;
     s.restirCandidates = 8.0f;
-    s.causticsEnabled = true;
+    s.restirAdaptive = true;
+    s.shadowRays = 1u;
+    s.neeSamples = 1.0f;
+    s.giLevel = 1.0f;
+    s.finalGather = true;
+    s.finalGatherQuality = 1;
+    s.ssdo = false;
+    s.dtalGroups = 0;
+    s.dtalSpacing = 32.0f;
+    s.dtalDebug = 0;
+    s.clouds = false;
+    s.cirrusEnabled = false;
+    s.lightShaftsResolution = 0;
+    s.bloomQuality = 1;
+    s.motionBlurEnabled = true;
+    s.causticsEnabled = false;
+    s.transparencyFroxel = false;
+    s.godRays = false;
     s.gradientCellMeters = 2.0f;
 
     ApplySkyFallbackIfNeeded(s);
@@ -1879,6 +1941,7 @@ void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
         vd ? vd->renderView.vieworg.z : 0.0f,
     };
 
+    g_lastFrameHasActiveLightShafts = false;
     static std::vector<EditorEmissiveLight> s_filteredStatic;
     s_filteredStatic.clear();
     const auto &staticLights = g_runtime.emissiveLights;
@@ -1897,10 +1960,14 @@ void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
             }
             float fade = 1.0f;
             float radiusUnits = 0.0f;
+            float cachedNaturalReachM = 0.0f;
+            bool hasCachedReach = false;
             if (rw && i < g_staticDtalSpatialCache.entries.size())
             {
                 const StaticSpatialEntry &sp = g_staticDtalSpatialCache.entries[i];
                 radiusUnits = sp.radiusUnits;
+                cachedNaturalReachM = sp.naturalReachM;
+                hasCachedReach = sp.hasNaturalReach;
                 if (!ShouldKeepStaticPortalEntry(vd, sp, portalCull))
                 {
                     continue;
@@ -1919,14 +1986,27 @@ void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
                 copy.info.color.data[1] *= fade;
                 copy.info.color.data[2] *= fade;
             }
+            if (copy.info.lightShafts)
+            {
+                g_lastFrameHasActiveLightShafts = true;
+            }
             if (maxReachM > 0.0f)
             {
-                if (radiusUnits <= 0.0f)
+                if (hasCachedReach && fade == 1.0f)
                 {
-                    float dummyCenter[3]{};
-                    ComputeAreaLightCenterAndRadiusUnits(copy.info, dummyCenter, radiusUnits, nullptr);
+                    outReachIds.push_back(copy.info.uniqueID);
+                    outReachMeters.push_back(
+                        ComputeD3CappedLightReachMeters(cachedNaturalReachM, maxReachM));
                 }
-                AppendDtalReachOverride(copy, radiusUnits, maxReachM, outReachIds, outReachMeters);
+                else
+                {
+                    if (radiusUnits <= 0.0f)
+                    {
+                        float dummyCenter[3]{};
+                        ComputeAreaLightCenterAndRadiusUnits(copy.info, dummyCenter, radiusUnits, nullptr);
+                    }
+                    AppendDtalReachOverride(copy, radiusUnits, maxReachM, outReachIds, outReachMeters);
+                }
             }
             s_filteredStatic.push_back(std::move(copy));
             if (stats)
@@ -1936,14 +2016,21 @@ void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
         }
     }
 
-    if (maxReachM > 0.0f && dynLights != nullptr)
+    if (dynLights != nullptr)
     {
         for (const EditorEmissiveLight &dyn : *dynLights)
         {
-            float dummyCenter[3]{};
-            float radiusUnits = 0.0f;
-            ComputeAreaLightCenterAndRadiusUnits(dyn.info, dummyCenter, radiusUnits, nullptr);
-            AppendDtalReachOverride(dyn, radiusUnits, maxReachM, outReachIds, outReachMeters);
+            if (dyn.info.lightShafts)
+            {
+                g_lastFrameHasActiveLightShafts = true;
+            }
+            if (maxReachM > 0.0f)
+            {
+                float dummyCenter[3]{};
+                float radiusUnits = 0.0f;
+                ComputeAreaLightCenterAndRadiusUnits(dyn.info, dummyCenter, radiusUnits, nullptr);
+                AppendDtalReachOverride(dyn, radiusUnits, maxReachM, outReachIds, outReachMeters);
+            }
         }
     }
 
@@ -1952,6 +2039,11 @@ void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
         UploadEditorEmissiveLights(inst, g_runtime.scene, g_runtime.materials,
                                    s_filteredStatic, timeSeconds, dynLights);
     }
+}
+
+bool QrayScene_LastFrameHasActiveLightShafts(void)
+{
+    return g_lastFrameHasActiveLightShafts;
 }
 
 bool QrayScene_CreateSkyCubemap(QrInstance inst)

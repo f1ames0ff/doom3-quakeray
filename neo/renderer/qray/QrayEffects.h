@@ -36,6 +36,7 @@ void QrayEffects_UploadView(const struct viewDef_s *vd, D3CullingStats *stats = 
 void QrayEffects_InvalidateMaterialCache(void);
 void QrayEffects_DestroyGpuResources(void);
 uint32_t QrayEffects_GetLastUploadedEffects(void);
+uint32_t QrayEffects_GetLastUploadedSmokePuffs(void);
 
 // Engine-free inline helpers shared with qray_d3_parity_tests and used by QrayEffects.cpp.
 namespace QrayEffects

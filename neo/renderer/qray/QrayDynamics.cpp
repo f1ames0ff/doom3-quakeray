@@ -177,6 +177,31 @@ struct DynResolvedMatKeyHash
 const D3MaterialLibrary *g_dynMatMetaLib = nullptr;
 std::unordered_map<const idMaterial *, DynMatMetaEntry> g_dynMatMetaCache;
 
+struct EmissiveModelCacheKey
+{
+    const idRenderModel *model = nullptr;
+    const idDeclSkin *skin = nullptr;
+    const idMaterial *customShader = nullptr;
+
+    bool operator==(const EmissiveModelCacheKey &o) const
+    {
+        return model == o.model && skin == o.skin && customShader == o.customShader;
+    }
+};
+
+struct EmissiveModelCacheKeyHash
+{
+    size_t operator()(const EmissiveModelCacheKey &k) const noexcept
+    {
+        size_t h = std::hash<const void *>{}(k.model);
+        h ^= std::hash<const void *>{}(k.skin) * 0x9e3779b9u;
+        h ^= std::hash<const void *>{}(k.customShader) * 0x85ebca6bu;
+        return h;
+    }
+};
+
+std::unordered_map<EmissiveModelCacheKey, bool, EmissiveModelCacheKeyHash> g_dynEmissiveModelCache;
+
 struct DynWorkerScratch
 {
     std::vector<QrVertex> verts;
@@ -1542,6 +1567,8 @@ struct PreparedDynSurfaceTask
     bool emitDynamicDtal = false;
     bool dtalCulled = false;
     bool rigidDtalPrepared = false;
+    bool isVisibleInView = false;
+    float camDistSq = 0.0f;
 };
 
 bool PrepareDynamicSurfaceTask(
@@ -2672,7 +2699,8 @@ void PrepareEntityDeterministicSurfaces(
     std::vector<float> &regsScratch, std::vector<float> &evalRegsPool,
     QrMaterial fallbackMat, float dynDtalFade, int32_t dtalBudgetLimit,
     std::vector<PreparedDynSurfaceTask> &outTasks,
-    std::vector<std::vector<EditorEmissiveLight>> &outDtalChunks)
+    std::vector<std::vector<EditorEmissiveLight>> &outDtalChunks,
+    bool isVisibleInView = false, float camDistSq = 0.0f)
 {
     if (entDef && UploadQrayRagdollEntity(inst, runtime, assets, matLib, entDef, vd,
                                           regsScratch, fallbackMat))
@@ -2778,6 +2806,8 @@ void PrepareEntityDeterministicSurfaces(
                                       dynDtalFade, dtalBudgetLimit, task,
                                       outDtalChunks[taskIdx]))
         {
+            task.isVisibleInView = isVisibleInView;
+            task.camDistSq = camDistSq;
             outTasks.push_back(std::move(task));
         }
     }
@@ -2815,8 +2845,7 @@ void QrayDynamics_PrepareOffscreenDynamicModels(struct viewDef_s *vd)
         const bool isFpv = ShouldPrepareD3FirstPersonViewerEntity(
             entDef->parms.hModel->IsStaticWorldModel(), entDef->parms.allowSurfaceInViewID,
             entDef->parms.suppressSurfaceInViewID, viewId);
-        if (!isFpv && ((entDef->viewCount == tr.viewCount && entDef->dynamicModel != nullptr &&
-                        entDef->parms.callback == nullptr) ||
+        if (!isFpv && ((entDef->viewCount == tr.viewCount && entDef->dynamicModel != nullptr) ||
                        !EntityTouchesConnectedArea(vd, entDef)))
         {
             continue;
@@ -3517,7 +3546,7 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
             PrepareEntityDeterministicSurfaces(
                 inst, runtime, assets, matLib.get(), entDef, vd,
                 getVisibleLookup(entDef), regsScratch, evalRegsPool, fallbackMat, 1.0f,
-                g_dynDtalBudget, preparedTasks, taskDtalChunks);
+                g_dynDtalBudget, preparedTasks, taskDtalChunks, true, 0.0f);
         }
     }
 
@@ -3550,7 +3579,63 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
         ComputeEntityDistAndRadius(entDef, camOrg, dist, radius);
         if (ShouldCullD3SmallDetail(dist, radius, detailCullDist, detailMaxRadius))
         {
-            continue;
+            // Never drop emissive/DTAL light fixture models via small-detail culling when they
+            // are still inside r_qrayDtalCullDist.
+            bool protectAsLight = false;
+            if (!ShouldCullD3Distance(dist, radius, dtalCullDist) &&
+                entDef->parms.hModel && entDef->parms.hModel->IsDynamicModel() == DM_STATIC)
+            {
+                const EmissiveModelCacheKey eKey{
+                    entDef->parms.hModel, entDef->parms.customSkin, entDef->parms.customShader
+                };
+                if (const auto eit = g_dynEmissiveModelCache.find(eKey);
+                    eit != g_dynEmissiveModelCache.end())
+                {
+                    protectAsLight = eit->second;
+                }
+                else
+                {
+                    const int nSurfs = entDef->parms.hModel->NumSurfaces();
+                    for (int si = 0; si < nSurfs; ++si)
+                    {
+                        const modelSurface_t *ms = entDef->parms.hModel->Surface(si);
+                        if (!ms || !ms->shader)
+                        {
+                            continue;
+                        }
+                        const idMaterial *rm = R_RemapShaderBySkin(
+                            ms->shader, entDef->parms.customSkin, entDef->parms.customShader);
+                        if (!rm)
+                        {
+                            continue;
+                        }
+                        const DynMatMetaEntry &meta = GetOrBuildDynMatMeta(matLib.get(), rm);
+                        if (meta.d3Def && !meta.d3Def->IsNonLightDecal() &&
+                            !meta.d3Def->emissiveMap.empty())
+                        {
+                            protectAsLight = true;
+                            break;
+                        }
+                        const int32_t tableIdx = runtime.materials.IndexOf(meta.normName);
+                        if (tableIdx >= 0)
+                        {
+                            const EditorMaterialParams &mp =
+                                runtime.materials.At(static_cast<size_t>(tableIdx));
+                            if (EditorSurfaceUsesDtalLighting(runtime.settings.truelight, mp) &&
+                                mp.lightBrightness > 0.0f)
+                            {
+                                protectAsLight = true;
+                                break;
+                            }
+                        }
+                    }
+                    g_dynEmissiveModelCache.emplace(eKey, protectAsLight);
+                }
+            }
+            if (!protectAsLight)
+            {
+                continue;
+            }
         }
         if (!visLookup && radius < 128.0f &&
             ShouldCullD3Distance(dist, radius, offscreenDist))
@@ -3565,7 +3650,8 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
         PrepareEntityDeterministicSurfaces(
             inst, runtime, assets, matLib.get(), entDef, vd,
             visLookup, regsScratch, evalRegsPool, fallbackMat, dynDtalFade,
-            g_dynDtalBudget, preparedTasks, taskDtalChunks);
+            g_dynDtalBudget, preparedTasks, taskDtalChunks,
+            visLookup != nullptr, dist * dist);
     }
 
     const size_t taskCount = preparedTasks.size();
@@ -3603,7 +3689,7 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
         4u);
     QrayProfiler_EndWait(waitStart);
 
-    // Phase 3 (main thread): aggregate stats & merge dynamic DTAL in deterministic task order.
+    // Phase 3 (main thread): aggregate stats & merge dynamic DTAL prioritized by visibility & distance.
     for (size_t w = 0; w < kMaxDynWorkers; ++w)
     {
         g_lastUploadedSurfaces += g_dynWorkerScratch[w].uploadedSurfaces;
@@ -3612,19 +3698,39 @@ void QrayDynamics_UploadView(const struct viewDef_s *vd, D3CullingStats *stats)
         g_lastRigidCachedSurfaces += g_dynWorkerScratch[w].rigidCachedSurfaces;
     }
 
+    static std::vector<size_t> s_dtalPriorityOrder;
+    s_dtalPriorityOrder.clear();
     taskDtalFades.resize(taskCount);
+    taskDtalChunks.resize(taskCount);
     for (size_t i = 0; i < taskCount; ++i)
     {
         taskDtalFades[i] = preparedTasks[i].dynDtalFade;
+        if (!taskDtalChunks[i].empty() && taskDtalFades[i] > 0.0f)
+        {
+            s_dtalPriorityOrder.push_back(i);
+        }
         if (stats && preparedTasks[i].dtalCulled)
         {
             ++stats->totalDynDtal;
         }
     }
+    std::sort(s_dtalPriorityOrder.begin(), s_dtalPriorityOrder.end(),
+              [&](size_t a, size_t b) {
+                  const PreparedDynSurfaceTask &ta = preparedTasks[a];
+                  const PreparedDynSurfaceTask &tb = preparedTasks[b];
+                  if (ta.isVisibleInView != tb.isVisibleInView)
+                  {
+                      return ta.isVisibleInView;
+                  }
+                  if (ta.camDistSq != tb.camDistSq)
+                  {
+                      return ta.camDistSq < tb.camDistSq;
+                  }
+                  return a < b;
+              });
     const size_t prevCount = g_dynEmissiveLights.size();
-    taskDtalChunks.resize(taskCount);
-    const uint32_t emitted = MergeD3BudgetedChunks(
-        taskDtalChunks, taskDtalFades, g_dynDtalBudget, g_dynEmissiveLights,
+    const uint32_t emitted = MergeD3PrioritizedBudgetedChunks(
+        taskDtalChunks, taskDtalFades, s_dtalPriorityOrder, g_dynDtalBudget, g_dynEmissiveLights,
         [](EditorEmissiveLight &item, float fade) {
             item.info.color.data[0] *= fade;
             item.info.color.data[1] *= fade;
@@ -3656,6 +3762,7 @@ void QrayDynamics_InvalidateMaterialCache(void)
 {
     g_dynResolvedMatCache.clear();
     g_dynMatMetaCache.clear();
+    g_dynEmissiveModelCache.clear();
     g_dynMatMetaLib = nullptr;
 }
 

@@ -1506,8 +1506,13 @@ bool ApplyD3LightingQualityPreset(D3QualityPreset preset, QrayRuntimeBridgeState
     case D3QualityPreset::High:
         state.settings.restirCandidates = 16.0f;
         state.settings.shadowRays = 2u;
-        state.settings.neeSamples = 1.0f;
+        state.settings.neeSamples = 2.0f;
         state.settings.restirAdaptive = true;
+        state.settings.finalGatherQuality = 0;
+        state.settings.ssdo = true;
+        state.settings.lightShaftsResolution = 1;
+        state.settings.motionBlurEnabled = true;
+        state.settings.dtalGroups = 0;
         state.host.secondBounceOverride = -1;
         return true;
     case D3QualityPreset::Balanced:
@@ -1515,13 +1520,29 @@ bool ApplyD3LightingQualityPreset(D3QualityPreset preset, QrayRuntimeBridgeState
         state.settings.shadowRays = 1u;
         state.settings.neeSamples = 1.0f;
         state.settings.restirAdaptive = true;
-        state.host.secondBounceOverride = -1;
+        state.settings.finalGatherQuality = 1;
+        state.settings.ssdo = false;
+        state.settings.lightShaftsResolution = 0;
+        state.settings.transparencyFroxel = false;
+        state.settings.bloomQuality = 1;
+        state.settings.motionBlurEnabled = true;
+        state.settings.causticsEnabled = false;
+        state.settings.dtalGroups = 0;
+        state.host.secondBounceOverride = 0;
         return true;
     case D3QualityPreset::Performance:
         state.settings.restirCandidates = 6.0f;
         state.settings.shadowRays = 1u;
         state.settings.neeSamples = 1.0f;
         state.settings.restirAdaptive = true;
+        state.settings.finalGatherQuality = 1;
+        state.settings.ssdo = false;
+        state.settings.lightShafts = false;
+        state.settings.transparencyFroxel = false;
+        state.settings.bloomQuality = 0;
+        state.settings.motionBlurEnabled = true;
+        state.settings.causticsEnabled = false;
+        state.settings.dtalGroups = 0;
         state.host.secondBounceOverride = 0;
         return true;
     case D3QualityPreset::Custom:

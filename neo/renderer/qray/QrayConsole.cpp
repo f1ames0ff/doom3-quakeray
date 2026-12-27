@@ -239,31 +239,70 @@ void ApplyUpscalerEnumToSettings(QrInstance inst, const char *mode, EditorRender
     const bool availFsr3 =
         qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3) == QR_TRUE;
 
-    if (idStr::Icmp(mode, "fsr4") == 0)
+    int preset = 2;
+    bool wantFsr4 = false;
+    bool wantFsr3 = false;
+
+    if (idStr::Icmp(mode, "fsr4") == 0 || idStr::Icmp(mode, "fsr4_quality") == 0)
     {
-        if (availFsr4)
-        {
-            s.upscaleFsr4 = 2;
-        }
-        else if (availFsr3)
-        {
-            s.upscaleFsr31 = 2;
-        }
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 2;
     }
-    else if (idStr::Icmp(mode, "fsr3") == 0 && availFsr3)
+    else if (idStr::Icmp(mode, "fsr4_balanced") == 0 || idStr::Icmp(mode, "balanced") == 0 ||
+             idStr::Icmp(mode, "auto_balanced") == 0)
     {
-        s.upscaleFsr31 = 2;
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 3;
+    }
+    else if (idStr::Icmp(mode, "fsr4_performance") == 0 || idStr::Icmp(mode, "performance") == 0)
+    {
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 4;
+    }
+    else if (idStr::Icmp(mode, "fsr4_ultra_performance") == 0 ||
+             idStr::Icmp(mode, "ultra_performance") == 0)
+    {
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 5;
+    }
+    else if (idStr::Icmp(mode, "fsr3") == 0 || idStr::Icmp(mode, "fsr3_quality") == 0)
+    {
+        wantFsr3 = true;
+        preset = 2;
+    }
+    else if (idStr::Icmp(mode, "fsr3_balanced") == 0)
+    {
+        wantFsr3 = true;
+        preset = 3;
+    }
+    else if (idStr::Icmp(mode, "fsr3_performance") == 0)
+    {
+        wantFsr3 = true;
+        preset = 4;
+    }
+    else if (idStr::Icmp(mode, "fsr3_ultra_performance") == 0)
+    {
+        wantFsr3 = true;
+        preset = 5;
     }
     else if (idStr::Icmp(mode, "auto") == 0)
     {
-        if (availFsr4)
-        {
-            s.upscaleFsr4 = 2;
-        }
-        else if (availFsr3)
-        {
-            s.upscaleFsr31 = 2;
-        }
+        wantFsr4 = true;
+        wantFsr3 = true;
+        preset = 2;
+    }
+
+    if (wantFsr4 && availFsr4)
+    {
+        s.upscaleFsr4 = preset;
+    }
+    else if (wantFsr3 && availFsr3)
+    {
+        s.upscaleFsr31 = preset;
     }
 }
 
@@ -271,11 +310,31 @@ const char *DeriveUpscalerStringFromSettings(const EditorRenderSettings &s)
 {
     if (s.upscaleFsr4 > 0)
     {
-        return "fsr4";
+        switch (s.upscaleFsr4)
+        {
+        case 3:
+            return "fsr4_balanced";
+        case 4:
+            return "fsr4_performance";
+        case 5:
+            return "fsr4_ultra_performance";
+        default:
+            return "fsr4";
+        }
     }
     if (s.upscaleFsr31 > 0)
     {
-        return "fsr3";
+        switch (s.upscaleFsr31)
+        {
+        case 3:
+            return "fsr3_balanced";
+        case 4:
+            return "fsr3_performance";
+        case 5:
+            return "fsr3_ultra_performance";
+        default:
+            return "fsr3";
+        }
     }
     return "native";
 }
@@ -850,7 +909,76 @@ void Cmd_QrayConfig_f(const idCmdArgs &args)
         return;
     }
 
-    common->Printf("Usage: qray_config <reload|diff|save [relpath]>\n");
+    if (sub == "defaults")
+    {
+        QrayRuntimeBridgeState state;
+        EditorSceneRuntime &rt = QrayScene_GetRuntime();
+        state.settings = EditorRenderSettings{};
+        state.sun = rt.sun;
+        state.host = ReadHostExtrasFromLegacyCvars();
+        if (QrayScene_HasLoadedWorld())
+        {
+            state.settings.skyType = rt.settings.skyType;
+        }
+        state.settings.clouds = false;
+        state.settings.cirrusEnabled = false;
+        state.settings.dtalDebug = 0;
+        state.settings.dtalGroups = 0;
+        state.settings.dtalSpacing = 32.0f;
+        state.settings.ssdo = false;
+        state.host.audioAcoustics = 2;
+        state.settings.truelight = 1.0f;
+        state.settings.emissionMapBoost = 30.0f;
+        state.settings.emissionLightIntensity = 1.0f;
+        state.settings.tonemapType = QR_TONEMAP_MODE_Q2RTX;
+        state.settings.tonemapWhite = 20.0f;
+        state.settings.tonemapChroma = 0.8f;
+        state.settings.autoExposure = true;
+        state.settings.exposureBias = 0.0f;
+        state.settings.bloomEnabled = true;
+        state.settings.bloomIntensity = 0.4f;
+        state.settings.vignetteIntensity = 0.0f;
+        state.settings.filmGrainIntensity = 0.0f;
+        state.settings.chromaticAberration = 0.0f;
+        state.settings.sharpenMode = 2;
+        state.settings.sharpenStrength = 1.0f;
+        state.settings.motionBlurEnabled = true;
+        state.settings.restir = 1.0f;
+        state.settings.giLevel = 1.0f;
+        state.settings.finalGather = true;
+        state.settings.lightShafts = true;
+        state.settings.volumeType = 0;
+        state.settings.godRays = false;
+        ApplyD3LightingQualityPreset(D3QualityPreset::Balanced, state);
+        QrInstance inst = QrayBackend_GetInstance();
+        ApplyUpscalerEnumToSettings(inst, "fsr4_balanced", state.settings);
+        const bool dtalChanged = (rt.settings.dtalGroups != state.settings.dtalGroups ||
+                                  std::fabs(rt.settings.dtalSpacing - state.settings.dtalSpacing) > 1e-3f);
+        rt.settings = state.settings;
+        rt.sun = state.sun;
+        g_secondBounceOverride = state.host.secondBounceOverride;
+        if (idCVar *qp = FindCvar("r_qrayQualityPreset"))
+        {
+            qp->SetString("balanced");
+            qp->ClearModified();
+        }
+        if (idCVar *cull = FindCvar("r_qrayDtalCullDist"))
+        {
+            cull->SetFloat(1004.0f);
+            cull->ClearModified();
+        }
+        SetLegacyCvarQuietString("r_qrayUpscaler", DeriveUpscalerStringFromSettings(state.settings));
+        SyncAllQrayCvarsFromState(state);
+        PushStateToLegacyCvars(state, true);
+        if (dtalChanged)
+        {
+            QrayScene_RebuildDtalAndLights(true);
+        }
+        common->Printf("qray_config defaults: restored 4K FSR4 Balanced defaults (restir=8, shadowRays=1, fgQuality=1, dtalGroups=0, dtalSpacing=32, dtalCull=1004, motionBlur=1, ssdo=0, audioAcoustics=2).\n");
+        return;
+    }
+
+    common->Printf("Usage: qray_config <reload|defaults|diff|save [relpath]>\n");
 }
 
 void HandleQrayMatList(const EditorSceneRuntime &rt, const char *filter)
@@ -1106,6 +1234,7 @@ void ArgCompletion_GroupNames(const idCmdArgs &args, void (*callback)(const char
 void ArgCompletion_ConfigSub(const idCmdArgs &args, void (*callback)(const char *s))
 {
     callback(va("%s reload", args.Argv(0)));
+    callback(va("%s defaults", args.Argv(0)));
     callback(va("%s diff", args.Argv(0)));
     callback(va("%s save", args.Argv(0)));
 }
@@ -1127,7 +1256,7 @@ void RegisterAllGroupCommands()
                           "reset QuakeRay settings (all, defaults, <group>, or <cvar>)",
                           ArgCompletion_GroupNames);
     cmdSystem->AddCommand("qray_config", Cmd_QrayConfig_f, CMD_FL_RENDERER,
-                          "manage QuakeRay config.cfg (reload|diff|save)",
+                          "manage QuakeRay config.cfg (reload|defaults|diff|save)",
                           ArgCompletion_ConfigSub);
     cmdSystem->AddCommand("qray_mat", Cmd_QrayMat_f, CMD_FL_RENDERER,
                           "inspect or live-edit QuakeRay material overrides");
@@ -1165,7 +1294,7 @@ void RegisterAllGroupCommands()
 } // namespace
 
 idCVar r_qrayQualityPreset(
-    "r_qrayQualityPreset", "custom", CVAR_RENDERER | CVAR_ARCHIVE,
+    "r_qrayQualityPreset", "balanced", CVAR_RENDERER | CVAR_ARCHIVE,
     "Runtime lighting quality preset: high, balanced, performance, custom (never modifies level YAML)");
 
 void QrayConsole_Init(void)
@@ -1226,6 +1355,7 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
 
     bool dummyDtal = false;
     bool dummyStatic = false;
+    bool upscalerOverridden = false;
     if (applyPreLoadOverrides)
     {
         const auto &reg = GetQrayParamRegistry();
@@ -1238,6 +1368,12 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
                 {
                     QrayScene_SetMinLuminanceLiveOverride(true);
                 }
+                if (std::strcmp(reg[ov.first].cvarName, "qray_upscale_fsr4") == 0 ||
+                    std::strcmp(reg[ov.first].cvarName, "qray_upscale_fsr31") == 0 ||
+                    std::strcmp(reg[ov.first].cvarName, "qray_upscale_dlss") == 0)
+                {
+                    upscalerOverridden = true;
+                }
             }
         }
         QrInstance inst = QrayBackend_GetInstance();
@@ -1248,6 +1384,10 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
                 c->SetString(lov.second.c_str());
                 c->SetModified();
                 ApplyLegacyCvarChange(lov.first.c_str(), inst, state, dummyDtal, dummyStatic);
+                if (lov.first == "r_qrayUpscaler")
+                {
+                    upscalerOverridden = true;
+                }
             }
         }
         runtime.settings = state.settings;
@@ -1259,6 +1399,15 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
         activePreset != D3QualityPreset::Custom)
     {
         ApplyD3LightingQualityPreset(activePreset, state);
+        if (!upscalerOverridden &&
+            (activePreset == D3QualityPreset::Balanced ||
+             activePreset == D3QualityPreset::Performance))
+        {
+            if (QrInstance inst = QrayBackend_GetInstance())
+            {
+                ApplyUpscalerEnumToSettings(inst, r_qrayUpscaler.GetString(), state.settings);
+            }
+        }
         runtime.settings = state.settings;
         runtime.sun = state.sun;
         r_qrayQualityPreset.ClearModified();
@@ -1267,7 +1416,9 @@ void QrayConsole_SyncCvarsFromRuntime(EditorSceneRuntime &runtime, bool applyPre
     g_debugDrawFlags = state.host.debugDrawFlags;
     g_secondBounceOverride = state.host.secondBounceOverride;
 
-    const bool syncLegacyUpscaler = QrayScene_HasAuthoredConfig();
+    const bool syncLegacyUpscaler =
+        QrayScene_HasAuthoredConfig() && activePreset == D3QualityPreset::Custom &&
+        !upscalerOverridden;
     SyncAllQrayCvarsFromState(state);
     PushStateToLegacyCvars(state, syncLegacyUpscaler);
 }
@@ -1305,20 +1456,27 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
             r_qrayQualityPreset.SetString("custom");
             r_qrayQualityPreset.ClearModified();
         }
-        else if (preset != D3QualityPreset::Custom &&
-                 ApplyD3LightingQualityPreset(preset, state))
+        else if (preset != D3QualityPreset::Custom)
         {
-            anyChanged = true;
-            presetAppliedThisFrame = true;
-            r_qrayQualityPreset.SetString(D3QualityPresetToString(preset));
-            r_qrayQualityPreset.ClearModified();
-            if (common)
+            const int32_t prevDtalGroups = state.settings.dtalGroups;
+            if (ApplyD3LightingQualityPreset(preset, state))
             {
-                common->Printf("QuakeRay: lighting quality preset '%s' applied (candidates=%.0f shadowRays=%u secondBounce=%d)\n",
-                               D3QualityPresetToString(preset),
-                               state.settings.restirCandidates,
-                               state.settings.shadowRays,
-                               state.host.secondBounceOverride);
+                anyChanged = true;
+                presetAppliedThisFrame = true;
+                if (state.settings.dtalGroups != prevDtalGroups)
+                {
+                    needDtalRebuild = true;
+                }
+                r_qrayQualityPreset.SetString(D3QualityPresetToString(preset));
+                r_qrayQualityPreset.ClearModified();
+                if (common)
+                {
+                    common->Printf("QuakeRay: lighting quality preset '%s' applied (candidates=%.0f shadowRays=%u secondBounce=%d)\n",
+                                   D3QualityPresetToString(preset),
+                                   state.settings.restirCandidates,
+                                   state.settings.shadowRays,
+                                   state.host.secondBounceOverride);
+                }
             }
         }
     }

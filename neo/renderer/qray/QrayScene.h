@@ -83,6 +83,7 @@ void QrayScene_UploadEmissiveLights(QrInstance inst, const struct viewDef_s *vd,
                                     std::vector<uint64_t> &outReachIds,
                                     std::vector<float> &outReachMeters,
                                     D3CullingStats *stats = nullptr);
+bool QrayScene_LastFrameHasActiveLightShafts(void);
 size_t QrayScene_GetBakedStaticEntityCount(void);
 void QrayScene_SetMinLuminanceLiveOverride(bool active);
 const char *QrayScene_GetLoadedProcPath(void);

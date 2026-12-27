@@ -452,6 +452,47 @@ inline uint32_t MergeD3BudgetedChunks(const std::vector<std::vector<Item>> &chun
     return totalEmitted;
 }
 
+template <typename Item, typename FadeFn>
+inline uint32_t MergeD3PrioritizedBudgetedChunks(const std::vector<std::vector<Item>> &chunks,
+                                                   const std::vector<float> &fades,
+                                                   const std::vector<size_t> &order,
+                                                   int32_t &budgetRemaining,
+                                                   std::vector<Item> &outItems,
+                                                   FadeFn &&applyFade)
+{
+    uint32_t totalEmitted = 0u;
+    for (size_t i : order)
+    {
+        if (i >= chunks.size())
+        {
+            continue;
+        }
+        const std::vector<Item> &chunk = chunks[i];
+        if (chunk.empty() || budgetRemaining <= 0)
+        {
+            continue;
+        }
+        const float fade = (i < fades.size()) ? fades[i] : 1.0f;
+        if (fade <= 0.0f)
+        {
+            continue;
+        }
+        const size_t take = std::min(chunk.size(), static_cast<size_t>(budgetRemaining));
+        const size_t base = outItems.size();
+        outItems.insert(outItems.end(), chunk.begin(), chunk.begin() + static_cast<ptrdiff_t>(take));
+        budgetRemaining -= static_cast<int32_t>(take);
+        totalEmitted += static_cast<uint32_t>(take);
+        if (fade < 1.0f)
+        {
+            for (size_t k = 0; k < take; ++k)
+            {
+                applyFade(outItems[base + k], fade);
+            }
+        }
+    }
+    return totalEmitted;
+}
+
 /// RAII guard pairing qrUploadLanePush/qrUploadLanePop on a pooled worker task.
 /// Must be scope-bound on the worker thread before returning to the pool (docs/concurrency.md §5.1).
 class D3ScopedUploadLane

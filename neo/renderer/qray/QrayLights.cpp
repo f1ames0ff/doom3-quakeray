@@ -377,7 +377,8 @@ void ProcessPreparedD3LightTask(QrInstance inst, const PreparedD3LightTask &task
         {
             ++scratch.keptLights;
             scratch.reachIds.push_back(task.uniqueID);
-            scratch.reachMeters.push_back(maxRMeters * 1.15f);
+            scratch.reachMeters.push_back(
+                task.isProtected ? (maxRMeters * 1.15f) : std::min(maxRMeters * 1.15f, 16.0f));
             ConsiderD3FpvShadowIgnoreLight(scratch.fpvShadowIgnore, task.isFirstPersonViewLight,
                                            false, c0 + c1 + c2, task.uniqueID);
         }
@@ -425,7 +426,8 @@ void ProcessPreparedD3LightTask(QrInstance inst, const PreparedD3LightTask &task
     {
         ++scratch.keptLights;
         scratch.reachIds.push_back(task.uniqueID);
-        scratch.reachMeters.push_back(reachM * 1.15f);
+        scratch.reachMeters.push_back(
+            task.isProtected ? (reachM * 1.15f) : std::min(reachM * 1.15f, 18.0f));
         ConsiderD3FpvShadowIgnoreLight(scratch.fpvShadowIgnore, task.isFirstPersonViewLight, true,
                                        c0 + c1 + c2, task.uniqueID);
     }
@@ -565,12 +567,22 @@ void QrayLights_UploadView(const struct viewDef_s *vd,
                                        input.fogDistanceUnits, input.softface);
                 if (ComputeDoom3FogBounds(lightDef, input.minsUnits, input.maxsUnits))
                 {
-                    input.sortKey = (lightDef->index >= 0)
-                        ? static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index))
-                        : (0x8000000000000000ull |
-                           (reinterpret_cast<uintptr_t>(lightDef) & 0x00FFFFFFFFFFFFFFull));
-                    input.valid = true;
-                    fogInputs.push_back(input);
+                    // Skip fog volumes outside volumetricFar so distant fog rooms do not keep
+                    // volumetric froxels active indoors.
+                    const float volFarQu = std::max(1000.0f, QrayScene_GetRuntime().settings.volumeFar);
+                    const idVec3 &cOrg = vd->renderView.vieworg;
+                    const float dx = std::max({ input.minsUnits[0] - cOrg.x, 0.0f, cOrg.x - input.maxsUnits[0] });
+                    const float dy = std::max({ input.minsUnits[1] - cOrg.y, 0.0f, cOrg.y - input.maxsUnits[1] });
+                    const float dz = std::max({ input.minsUnits[2] - cOrg.z, 0.0f, cOrg.z - input.maxsUnits[2] });
+                    if ((dx * dx + dy * dy + dz * dz) <= volFarQu * volFarQu)
+                    {
+                        input.sortKey = (lightDef->index >= 0)
+                            ? static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index))
+                            : (0x8000000000000000ull |
+                               (reinterpret_cast<uintptr_t>(lightDef) & 0x00FFFFFFFFFFFFFFull));
+                        input.valid = true;
+                        fogInputs.push_back(input);
+                    }
                 }
             }
             continue;
