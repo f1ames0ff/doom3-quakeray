@@ -423,3 +423,15 @@ void idSliderWindow::RunNamedEvent( const char* eventName ) {
 		}
 	}
 }
+
+void idSliderWindow::RebindSlider( const char *newCvar, float newLow, float newHigh, float newStep ) {
+	cvarStr = idWinStr();
+	cvar_init = false;
+	cvar = NULL;
+	if ( newCvar && newCvar[0] ) {
+		cvarStr.Set( newCvar );
+	}
+	SetRange( newLow, newHigh, newStep );
+	InitCvar();
+	UpdateCvar( true, true );
+}

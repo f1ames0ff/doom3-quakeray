@@ -82,6 +82,7 @@ std::mutex g_probeRequestMutex;
 float g_pendingProbeOrigin[3] = {};
 D3LatestJobWorker g_audioProbeWorker;
 std::atomic<bool> g_pendingEfxReset{false};
+std::atomic<bool> g_pendingDeviceReset{false};
 
 // Cached BVH acceleration over static EditorScene::surfaces. Built once under exclusive lock;
 // read-only probes from the background room worker and occlusion queries share a read lock.
@@ -513,6 +514,7 @@ void QrayAudio_Shutdown(void)
     g_occlusionBudget = 0;
     g_listenerUnderwaterFrame = false;
     g_pendingEfxReset.store(false, std::memory_order_release);
+    g_pendingDeviceReset.store(false, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> lock(g_efxMutex);
@@ -876,11 +878,18 @@ bool QrayAudio_ApplyVoiceAcoustic(const QrayAudioVoiceParams &p)
 
 bool QrayAudio_ShouldResetDevice(void)
 {
-    return s_qrayAudio.IsModified() || s_qrayHrtfProfile.IsModified();
+    return g_pendingDeviceReset.load(std::memory_order_acquire) ||
+           s_qrayAudio.IsModified() || s_qrayHrtfProfile.IsModified();
+}
+
+void QrayAudio_RequestDeviceReset(void)
+{
+    g_pendingDeviceReset.store(true, std::memory_order_release);
 }
 
 void QrayAudio_ClearResetModified(void)
 {
+    g_pendingDeviceReset.store(false, std::memory_order_release);
     s_qrayAudio.ClearModified();
     s_qrayHrtfProfile.ClearModified();
 }

@@ -103,6 +103,37 @@ void idChoiceWindow::RunNamedEvent( const char* eventName ) {
 	}
 }
 
+void idChoiceWindow::RebindChoice( const char *newCvar, const char *newChoices, const char *newValues, int newChoiceType, bool newLiveUpdate, bool clearOnAction ) {
+	cvarStr = idWinStr();
+	choicesStr = idWinStr();
+	choiceVals = idWinStr();
+	choices.Clear();
+	values.Clear();
+	latchedChoices.Clear();
+	latchedVals.Clear();
+	updateStr.Clear();
+	choiceType = newChoiceType;
+	liveUpdate = newLiveUpdate;
+	cvar = NULL;
+	if ( clearOnAction ) {
+		delete scripts[ ON_ACTION ];
+		scripts[ ON_ACTION ] = NULL;
+	}
+	if ( newCvar && newCvar[0] ) {
+		cvarStr.Set( newCvar );
+	}
+	if ( newChoices && newChoices[0] ) {
+		choicesStr.Set( newChoices );
+	}
+	if ( newValues && newValues[0] ) {
+		choiceVals.Set( newValues );
+	}
+	UpdateChoicesAndVals();
+	InitVars();
+	UpdateVars( true, true );
+	UpdateChoice();
+}
+
 void idChoiceWindow::UpdateVars( bool read, bool force ) {
 	if ( force || liveUpdate ) {
 		if ( cvar && cvarStr.NeedsUpdate() ) {

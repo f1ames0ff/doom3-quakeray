@@ -48,6 +48,7 @@ public:
 	virtual idWinVar	*GetWinVarByName(const char *_name, bool winLookup = false, drawWin_t** owner = NULL);
 
 	void				RunNamedEvent( const char* eventName );
+	void				RebindChoice( const char *newCvar, const char *newChoices, const char *newValues, int newChoiceType, bool newLiveUpdate = true, bool clearOnAction = false );
 
 private:
 	virtual bool		ParseInternalVar(const char *name, idParser *src);

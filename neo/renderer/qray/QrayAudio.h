@@ -54,6 +54,7 @@ struct QrayAudioVoiceParams
 
 bool QrayAudio_ApplyVoiceAcoustic(const QrayAudioVoiceParams &params);
 bool QrayAudio_ShouldResetDevice(void);
+void QrayAudio_RequestDeviceReset(void);
 void QrayAudio_ClearResetModified(void);
 bool QrayAudio_IsLoudnessNormEnabled(void);
 float QrayAudio_ComputeNormGainInt16(const short *samples, int numFrames, int numChannels, int sampleRate);

@@ -4405,3 +4405,37 @@ bool idWindow::UpdateFromDictionary ( idDict& dict ) {
 
 	return true;
 }
+
+/*
+================
+idWindow::AppendParsedWindow
+================
+*/
+bool idWindow::AppendParsedWindow( const char *guiSnippet ) {
+	if ( !guiSnippet || !guiSnippet[0] ) {
+		return false;
+	}
+	idParser src( guiSnippet, static_cast<int>( strlen( guiSnippet ) ), "<QrayMenuPatch>",
+	              LEXFL_NOFATALERRORS | LEXFL_NOSTRINGCONCAT | LEXFL_ALLOWMULTICHARLITERALS | LEXFL_ALLOWBACKSLASHSTRINGCONCAT );
+	idToken token;
+	if ( !src.ReadToken( &token ) || idStr::Icmp( token, "windowDef" ) != 0 ) {
+		return false;
+	}
+	idWindow *win = new idWindow( dc, gui );
+	SaveExpressionParseState();
+	const bool parsed = win->Parse( &src, true );
+	RestoreExpressionParseState();
+	if ( !parsed ) {
+		delete win;
+		return false;
+	}
+	win->SetParent( this );
+	AddChild( win );
+	SetFocus( win, false );
+	drawWin_t dwt;
+	dwt.simp = NULL;
+	dwt.win = win;
+	drawWindows.Append( dwt );
+	win->FixupParms();
+	return true;
+}

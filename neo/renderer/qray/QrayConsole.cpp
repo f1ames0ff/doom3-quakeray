@@ -4,6 +4,7 @@
 #include "framework/CVarSystem.h"
 #include "framework/FileSystem.h"
 #include "renderer/qray/D3QrayParamRegistry.h"
+#include "renderer/qray/QrayAudio.h"
 #include "renderer/qray/QrayBackend.h"
 #include "renderer/qray/QrayConsole.h"
 #include "renderer/qray/QrayPhysics.h"
@@ -225,10 +226,56 @@ const char *TonemapModeToString(int32_t mode)
     }
 }
 
+void UpsertPreLoadOverride(size_t idx, const char *val)
+{
+    const std::string valueStr = val ? val : "";
+    for (auto &ov : g_preLoadOverrides)
+    {
+        if (ov.first == idx)
+        {
+            ov.second = valueStr;
+            return;
+        }
+    }
+    g_preLoadOverrides.emplace_back(idx, valueStr);
+}
+
+void UpsertPreLoadLegacyOverride(const char *name, const char *val)
+{
+    if (!name || !name[0])
+    {
+        return;
+    }
+    const std::string key(name);
+    const std::string valueStr = val ? val : "";
+    for (auto &ov : g_preLoadLegacyOverrides)
+    {
+        if (ov.first == key)
+        {
+            ov.second = valueStr;
+            return;
+        }
+    }
+    g_preLoadLegacyOverrides.emplace_back(key, valueStr);
+}
+
+void RemovePresetParamPreLoadOverrides()
+{
+    const auto &reg = GetQrayParamRegistry();
+    g_preLoadOverrides.erase(
+        std::remove_if(g_preLoadOverrides.begin(), g_preLoadOverrides.end(),
+                       [&reg](const std::pair<size_t, std::string> &ov) {
+                           return ov.first < reg.size() &&
+                                  IsD3QualityPresetParamName(reg[ov.first].cvarName);
+                       }),
+        g_preLoadOverrides.end());
+}
+
 void ApplyUpscalerEnumToSettings(QrInstance inst, const char *mode, EditorRenderSettings &s)
 {
     s.upscaleFsr4 = 0;
     s.upscaleFsr31 = 0;
+    s.upscaleDlss = 0;
     s.renderScale = 100.0f;
     if (!inst || !mode)
     {
@@ -238,36 +285,48 @@ void ApplyUpscalerEnumToSettings(QrInstance inst, const char *mode, EditorRender
         qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
     const bool availFsr3 =
         qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3) == QR_TRUE;
+    const bool availDlss =
+        qrIsRenderUpscaleTechniqueAvailable(inst, QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS) == QR_TRUE;
 
     int preset = 2;
+    int dlssPreset = 1;
     bool wantFsr4 = false;
     bool wantFsr3 = false;
+    bool wantDlss = false;
 
     if (idStr::Icmp(mode, "fsr4") == 0 || idStr::Icmp(mode, "fsr4_quality") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 2;
+        dlssPreset = 1;
     }
     else if (idStr::Icmp(mode, "fsr4_balanced") == 0 || idStr::Icmp(mode, "balanced") == 0 ||
              idStr::Icmp(mode, "auto_balanced") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 3;
+        dlssPreset = 2;
     }
     else if (idStr::Icmp(mode, "fsr4_performance") == 0 || idStr::Icmp(mode, "performance") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 4;
+        dlssPreset = 3;
     }
     else if (idStr::Icmp(mode, "fsr4_ultra_performance") == 0 ||
              idStr::Icmp(mode, "ultra_performance") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 5;
+        dlssPreset = 4;
     }
     else if (idStr::Icmp(mode, "fsr3") == 0 || idStr::Icmp(mode, "fsr3_quality") == 0)
     {
@@ -289,11 +348,33 @@ void ApplyUpscalerEnumToSettings(QrInstance inst, const char *mode, EditorRender
         wantFsr3 = true;
         preset = 5;
     }
+    else if (idStr::Icmp(mode, "dlss") == 0 || idStr::Icmp(mode, "dlss_quality") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 1;
+    }
+    else if (idStr::Icmp(mode, "dlss_balanced") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 2;
+    }
+    else if (idStr::Icmp(mode, "dlss_performance") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 3;
+    }
+    else if (idStr::Icmp(mode, "dlss_ultra_performance") == 0)
+    {
+        wantDlss = true;
+        dlssPreset = 4;
+    }
     else if (idStr::Icmp(mode, "auto") == 0)
     {
         wantFsr4 = true;
         wantFsr3 = true;
+        wantDlss = true;
         preset = 2;
+        dlssPreset = 1;
     }
 
     if (wantFsr4 && availFsr4)
@@ -303,6 +384,10 @@ void ApplyUpscalerEnumToSettings(QrInstance inst, const char *mode, EditorRender
     else if (wantFsr3 && availFsr3)
     {
         s.upscaleFsr31 = preset;
+    }
+    else if (wantDlss && availDlss)
+    {
+        s.upscaleDlss = dlssPreset;
     }
 }
 
@@ -334,6 +419,20 @@ const char *DeriveUpscalerStringFromSettings(const EditorRenderSettings &s)
             return "fsr3_ultra_performance";
         default:
             return "fsr3";
+        }
+    }
+    if (s.upscaleDlss > 0)
+    {
+        switch (s.upscaleDlss)
+        {
+        case 2:
+            return "dlss_balanced";
+        case 3:
+            return "dlss_performance";
+        case 4:
+            return "dlss_ultra_performance";
+        default:
+            return "dlss";
         }
     }
     return "native";
@@ -484,10 +583,12 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
     else if (std::strcmp(legacyName, "s_qrayAudio") == 0)
     {
         state.host.audioEnable = c->GetBool();
+        QrayAudio_RequestDeviceReset();
     }
     else if (std::strcmp(legacyName, "s_qrayHrtfProfile") == 0)
     {
         state.host.audioHrtf = c->GetString();
+        QrayAudio_RequestDeviceReset();
     }
     else if (std::strcmp(legacyName, "s_qrayAcousticsMode") == 0)
     {
@@ -834,6 +935,8 @@ void Cmd_QrayConfig_f(const idCmdArgs &args)
             common->Printf("qray_config reload: no world loaded\n");
             return;
         }
+        g_preLoadOverrides.clear();
+        g_preLoadLegacyOverrides.clear();
         QrayScene_ReloadConfigAndSkyFromDisk();
         common->Printf("qray_config: reloaded config & sky for '%s'\n",
                        QrayScene_GetLoadedProcPath());
@@ -911,6 +1014,8 @@ void Cmd_QrayConfig_f(const idCmdArgs &args)
 
     if (sub == "defaults")
     {
+        g_preLoadOverrides.clear();
+        g_preLoadLegacyOverrides.clear();
         QrayRuntimeBridgeState state;
         EditorSceneRuntime &rt = QrayScene_GetRuntime();
         state.settings = EditorRenderSettings{};
@@ -1463,6 +1568,7 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
             {
                 anyChanged = true;
                 presetAppliedThisFrame = true;
+                RemovePresetParamPreLoadOverrides();
                 if (state.settings.dtalGroups != prevDtalGroups)
                 {
                     needDtalRebuild = true;
@@ -1486,6 +1592,10 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
         if (ApplyLegacyCvarChange(legacyName, inst, state, needDtalRebuild, needStaticRebuild))
         {
             anyChanged = true;
+            if (idCVar *lc = FindCvar(legacyName))
+            {
+                UpsertPreLoadLegacyOverride(legacyName, lc->GetString());
+            }
             if (std::strcmp(legacyName, "r_qrayUpscaler") == 0)
             {
                 upscalerChanged = true;
@@ -1505,11 +1615,17 @@ void QrayConsole_SyncModifiedCvarsToRuntime(EditorSceneRuntime &runtime, QrInsta
         if (desc.parseAndApply && desc.parseAndApply(c->GetString(), state))
         {
             anyChanged = true;
+            UpsertPreLoadOverride(i, c->GetString());
             needDtalRebuild = needDtalRebuild || desc.needsDtalRebuild;
             needStaticRebuild = needStaticRebuild || desc.needsStaticRebuild;
             if (std::strcmp(desc.cvarName, "qray_min_luminance") == 0)
             {
                 QrayScene_SetMinLuminanceLiveOverride(true);
+            }
+            if (std::strcmp(desc.cvarName, "qray_audio_enable") == 0 ||
+                std::strcmp(desc.cvarName, "qray_audio_hrtf") == 0)
+            {
+                QrayAudio_RequestDeviceReset();
             }
             if (std::strcmp(desc.cvarName, "qray_upscale_fsr4") == 0 ||
                 std::strcmp(desc.cvarName, "qray_upscale_fsr31") == 0 ||

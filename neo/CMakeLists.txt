@@ -805,7 +805,6 @@ set(src_framework
 	framework/DeclPDA.cpp
 	framework/DeclSkin.cpp
 	framework/DeclTable.cpp
-	framework/Dhewm3SettingsMenu.cpp
 	framework/EditField.cpp
 	framework/EventLoop.cpp
 	framework/File.cpp
@@ -1007,11 +1006,8 @@ set(src_imgui ${src_imgui}
 	libs/imgui/imgui_tables.cpp
 	libs/imgui/imgui_widgets.cpp
 	
-	libs/imgui/imgui_demo.cpp
-	
 	sys/sys_imgui.h
 	sys/sys_imgui.cpp
-	sys/imgui_savestyle.cpp
 )
 else()
 set(src_imgui sys/sys_imgui.h)
@@ -1661,6 +1657,9 @@ endif()
 			D3_QUAKERAY=1
 			QR_STATIC
 			QR_USE_SURFACE_XLIB
+		)
+		target_sources(${DHEWM3BINARY} PRIVATE
+			"${CMAKE_CURRENT_SOURCE_DIR}/ui/QrayMainMenu.cpp"
 		)
 		target_include_directories(${DHEWM3BINARY} PRIVATE "${QUAKERAY_SDK_DIR}/Include")
 		target_link_libraries(${DHEWM3BINARY}
