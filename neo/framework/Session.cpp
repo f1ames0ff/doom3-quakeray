@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/Game.h"
 #include "framework/EventLoop.h"
 #include "renderer/ModelManager.h"
+#include "renderer/RenderInterpolation.h"
 
 #include "framework/Session_local.h"
 #include "sound/snd_local.h"
@@ -432,8 +433,22 @@ void idSessionLocal::Stop() {
 	insideUpdateScreen = false;
 	insideExecuteMapChange = false;
 
+	R_InterpResetAll();
+	UsercmdGen_ResetSubTicMouse();
+
 	// drop all guis
 	SetGUI( NULL, NULL );
+}
+
+bool idSessionLocal::AllowUnlockedFPS() const {
+	return !readDemo && !writeDemo && !aviCaptureMode &&
+		   ( com_fixedTic.GetInteger() == 0 ) &&
+		   ( cmdDemoFile == NULL ) &&
+		   !idAsyncNetwork::IsActive();
+}
+
+bool idSessionLocal::IsMenuOrPaused() const {
+	return !mapSpawned || ( guiActive != NULL );
 }
 
 /*
@@ -1768,6 +1783,8 @@ void idSessionLocal::ExecuteMapChange( bool noFadeWipe ) {
 	StartWipe( "wipe2Material" );
 
 	usercmdGen->Clear();
+	R_InterpResetAll();
+	UsercmdGen_ResetSubTicMouse();
 
 	// start saving commands for possible writeCmdDemo usage
 	logIndex = 0;
@@ -2746,36 +2763,41 @@ void idSessionLocal::Frame() {
 		latchedTicNumber = com_ticNumber;
 	}
 
-	// se how many tics we should have before continuing
-	int	minTic = latchedTicNumber + 1;
-	if ( com_minTics.GetInteger() > 1 ) {
-		minTic = lastGameTic + com_minTics.GetInteger();
-	}
+	const bool unlockedActive = Com_IsUnlockedFPSActive();
+	if ( unlockedActive ) {
+		latchedTicNumber = com_ticNumber;
+	} else {
+		// se how many tics we should have before continuing
+		int	minTic = latchedTicNumber + 1;
+		if ( com_minTics.GetInteger() > 1 ) {
+			minTic = lastGameTic + com_minTics.GetInteger();
+		}
 
-	if ( readDemo ) {
-		if ( !timeDemo && numDemoFrames != 1 ) {
-			minTic = lastDemoTic + USERCMD_PER_DEMO_FRAME;
-		} else {
-			// timedemos and demoshots will run as fast as they can, other demos
-			// will not run more than 30 hz
+		if ( readDemo ) {
+			if ( !timeDemo && numDemoFrames != 1 ) {
+				minTic = lastDemoTic + USERCMD_PER_DEMO_FRAME;
+			} else {
+				// timedemos and demoshots will run as fast as they can, other demos
+				// will not run more than 30 hz
+				minTic = latchedTicNumber;
+			}
+		} else if ( writeDemo ) {
+			minTic = lastGameTic + USERCMD_PER_DEMO_FRAME;		// demos are recorded at 30 hz
+		}
+
+		// fixedTic lets us run a forced number of usercmd each frame without timing
+		if ( com_fixedTic.GetInteger() ) {
 			minTic = latchedTicNumber;
 		}
-	} else if ( writeDemo ) {
-		minTic = lastGameTic + USERCMD_PER_DEMO_FRAME;		// demos are recorded at 30 hz
-	}
 
-	// fixedTic lets us run a forced number of usercmd each frame without timing
-	if ( com_fixedTic.GetInteger() ) {
-		minTic = latchedTicNumber;
-	}
-
-	while( 1 ) {
-		latchedTicNumber = com_ticNumber;
-		if ( latchedTicNumber >= minTic ) {
-			break;
+		while( 1 ) {
+			latchedTicNumber = com_ticNumber;
+			if ( latchedTicNumber >= minTic ) {
+				break;
+			}
+			D3P_ScopedCPUSample(WaitForNextFrameTime);
+			Com_WaitForNextTicStart();
 		}
-		D3P_ScopedCPUSample(WaitForNextFrameTime);
-		Com_WaitForNextTicStart();
 	}
 
 	if ( authEmitTimeout ) {
@@ -2819,13 +2841,17 @@ void idSessionLocal::Frame() {
 	}
 
 	if ( !mapSpawned ) {
+		com_renderPaused = true;
 		return;
 	}
 
 	if ( guiActive ) {
 		lastGameTic = latchedTicNumber;
+		com_renderPaused = true;
 		return;
 	}
+
+	com_renderPaused = cvarSystem->GetCVarBool( "g_stopTime" );
 
 	// in message box / GUIFrame, idSessionLocal::Frame is used for GUI interactivity
 	// but we early exit to avoid running game frames
@@ -2889,9 +2915,17 @@ void idSessionLocal::Frame() {
 	}
 
 	int	gameTicsToRun = latchedTicNumber - lastGameTic;
+	com_gameTicsRanThisFrame = gameTicsToRun;
 	int i;
 	for ( i = 0 ; i < gameTicsToRun ; i++ ) {
+		if ( unlockedActive ) {
+			UsercmdGen_BeginTicMouseConsume();
+			R_InterpBeginGameTic( lastGameTic + 1 );
+		}
 		RunGameTic();
+		if ( unlockedActive && mapSpawned ) {
+			R_InterpEndGameTic( lastGameTic, ( i + 1 ) < gameTicsToRun );
+		}
 		if ( !mapSpawned ) {
 			// exited game play
 			break;

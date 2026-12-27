@@ -59,6 +59,9 @@ idCVar r_qrayNoTextures("r_qrayNoTextures", "0", CVAR_RENDERER,
                         "render QuakeRay lighting with flat white albedo (gray mode)");
 idCVar r_qrayLegacyCopyRender("r_qrayLegacyCopyRender", "0", CVAR_RENDERER | CVAR_ARCHIVE,
                               "allow legacy RC_COPY_RENDER framebuffer readbacks (0=disabled, use native RT post-effects)");
+idCVar r_qrayPresentMode("r_qrayPresentMode", "-1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER,
+                         "QuakeRay present mode: -1=auto from r_swapInterval, 0=mailbox, 1=vsync, 2=adaptive, 3=immediate",
+                         -1, 3);
 
 namespace
 {
@@ -528,28 +531,70 @@ bool BeginQrayFrame()
     }
 
     QrStartFrameInfo startInfo{};
-    const bool wantVsync = (r_swapInterval.GetInteger() != 0);
-    startInfo.presentMode = wantVsync ? QR_PRESENT_MODE_VSYNC : QR_PRESENT_MODE_IMMEDIATE;
-    startInfo.maxFrameLatency = wantVsync ? 1u : 0u;
+    const int explicitMode = r_qrayPresentMode.GetInteger();
+    if (explicitMode >= 0)
+    {
+        switch (explicitMode)
+        {
+        case 0:
+            startInfo.presentMode = QR_PRESENT_MODE_MAILBOX;
+            break;
+        case 1:
+            startInfo.presentMode = QR_PRESENT_MODE_VSYNC;
+            break;
+        case 2:
+            startInfo.presentMode = QR_PRESENT_MODE_ADAPTIVE;
+            break;
+        default:
+            startInfo.presentMode = QR_PRESENT_MODE_IMMEDIATE;
+            break;
+        }
+    }
+    else
+    {
+        const int swapInterval = r_swapInterval.GetInteger();
+        if (swapInterval > 0)
+        {
+            startInfo.presentMode = QR_PRESENT_MODE_VSYNC;
+        }
+        else if (swapInterval < 0)
+        {
+            startInfo.presentMode = QR_PRESENT_MODE_MAILBOX;
+        }
+        else
+        {
+            startInfo.presentMode = QR_PRESENT_MODE_IMMEDIATE;
+        }
+    }
+    startInfo.maxFrameLatency = (startInfo.presentMode == QR_PRESENT_MODE_VSYNC) ? 1u : 0u;
     startInfo.requestShaderReload = QR_FALSE;
     startInfo.wantFullscreenExclusive = QR_FALSE;
     startInfo.hasFocus = QR_TRUE;
 
+    const QrPresentMode requestedMode = startInfo.presentMode;
     const double waitToken = QrayProfiler_BeginWait();
     QrResult res = qrStartFrame(g_instance, &startInfo);
+    if (res == QR_FEATURE_UNAVAILABLE &&
+        (startInfo.presentMode == QR_PRESENT_MODE_MAILBOX ||
+         startInfo.presentMode == QR_PRESENT_MODE_ADAPTIVE))
+    {
+        startInfo.presentMode = QR_PRESENT_MODE_IMMEDIATE;
+        startInfo.maxFrameLatency = 0u;
+        res = qrStartFrame(g_instance, &startInfo);
+    }
     if (res == QR_FEATURE_UNAVAILABLE && startInfo.presentMode != QR_PRESENT_MODE_VSYNC)
     {
-        if (!g_presentFallbackLogged)
-        {
-            common->Warning("QuakeRay: presentMode=%d unavailable, falling back to VSYNC\n",
-                            static_cast<int>(startInfo.presentMode));
-            g_presentFallbackLogged = true;
-        }
         startInfo.presentMode = QR_PRESENT_MODE_VSYNC;
         startInfo.maxFrameLatency = 1u;
         res = qrStartFrame(g_instance, &startInfo);
     }
     QrayProfiler_EndWait(waitToken);
+    if (res == QR_SUCCESS && startInfo.presentMode != requestedMode && !g_presentFallbackLogged)
+    {
+        common->Warning("QuakeRay: presentMode=%d unavailable, falling back to %d\n",
+                        static_cast<int>(requestedMode), static_cast<int>(startInfo.presentMode));
+        g_presentFallbackLogged = true;
+    }
 
     if (res != QR_SUCCESS)
     {
@@ -677,7 +722,9 @@ void EndQrayFrameUiOnly()
                                 QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
     drawInfo.disableRayTracedGeometry = QR_FALSE;
     drawInfo.disableRasterization = QR_FALSE;
-    drawInfo.currentTime = static_cast<double>(Sys_Milliseconds()) * 0.001;
+    drawInfo.currentTime = (com_renderTimeSec > 0.0)
+                               ? com_renderTimeSec
+                               : static_cast<double>(Sys_Milliseconds()) * 0.001;
     drawInfo.disableEyeAdaptation = g_frameParams.disableEyeAdaptation;
     drawInfo.forceAntiFirefly = g_frameParams.antifirefly;
     drawInfo.pRenderResolutionParams = &g_frameParams.resolution;
@@ -897,7 +944,9 @@ void EndQrayFrameWorld3D()
                                 QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
     drawInfo.disableRayTracedGeometry = QR_FALSE;
     drawInfo.disableRasterization = QR_FALSE;
-    drawInfo.currentTime = static_cast<double>(g_main3DView.floatTime);
+    drawInfo.currentTime = (com_renderTimeSec > 0.0)
+                               ? com_renderTimeSec
+                               : static_cast<double>(g_main3DView.floatTime);
     drawInfo.renderUiOnly = QR_FALSE;
     drawInfo.enableCpuProfiling = QrayProfiler_IsFrameCaptured() ? QR_TRUE : QR_FALSE;
 
@@ -1769,12 +1818,16 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                     const float rayEnvelopeQu = ComputeD3SceneRayEnvelopeUnits(
                         runtime.scene.boundsMin, runtime.scene.boundsMax, hasSceneBounds,
                         g_main3DView.origin, kEditorUnitsPerMeter);
+                    const bool unlockedActive = Com_IsUnlockedFPSActive();
                     const int currentViewId = vd->renderView.viewID;
                     const bool viewIdChanged = (currentViewId != g_prevViewId);
-                    const float frameDt =
-                        (!viewIdChanged && g_prevFrameTime >= 0.0f && vd->floatTime >= g_prevFrameTime)
-                            ? std::clamp(vd->floatTime - g_prevFrameTime, 0.001f, 0.05f)
-                            : (1.0f / 60.0f);
+                    const float frameDt = unlockedActive
+                        ? (com_renderPaused
+                               ? 0.0f
+                               : static_cast<float>(std::clamp(com_renderDtSec, 0.0001, 0.05)))
+                        : ((!viewIdChanged && g_prevFrameTime >= 0.0f && vd->floatTime >= g_prevFrameTime)
+                               ? std::clamp(vd->floatTime - g_prevFrameTime, 0.001f, 0.05f)
+                               : (1.0f / 60.0f));
                     g_prevFrameTime = vd->floatTime;
                     g_prevViewId = currentViewId;
 
@@ -1800,7 +1853,7 @@ void QrayBackend_ExecuteBackEndCommands(const void *rawCmds)
                                                      QrayBackend_GetWhiteMaterial());
                     const auto t1 = std::chrono::steady_clock::now();
 
-                    QrayPhysics_StepAndUpload(frameDt);
+                    QrayPhysics_StepAndUpload(frameDt, unlockedActive && com_renderPaused);
                     const auto t2 = std::chrono::steady_clock::now();
 
                     QrayDynamics_UploadView(vd, &g_lastCullingStats);

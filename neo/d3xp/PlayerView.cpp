@@ -540,7 +540,8 @@ void idPlayerView::SingleView( idUserInterface *hud, const renderView_t *view ) 
 				continue;
 			}
 
-			blob->y += blob->driftAmount;
+			const float elapsedTics = static_cast<float>( gameLocal.slow.time - blob->startFadeTime ) / static_cast<float>( USERCMD_MSEC );
+			const float drawY = blob->y + blob->driftAmount * elapsedTics;
 
 			float	fade = (float)( blob->finishTime - gameLocal.slow.time ) / ( blob->finishTime - blob->startFadeTime );
 			if ( fade > 1.0f ) {
@@ -548,7 +549,7 @@ void idPlayerView::SingleView( idUserInterface *hud, const renderView_t *view ) 
 			}
 			if ( fade ) {
 				renderSystem->SetColor4( 1,1,1,fade );
-				renderSystem->DrawStretchPic( blob->x, blob->y, blob->w, blob->h,blob->s1, blob->t1, blob->s2, blob->t2, blob->material );
+				renderSystem->DrawStretchPic( blob->x, drawY, blob->w, blob->h,blob->s1, blob->t1, blob->s2, blob->t2, blob->material );
 			}
 		}
 		player->DrawHUD( hud );

@@ -31,6 +31,9 @@ If you have questions concerning this license or the applicable additional terms
 
 #include <cstdint>
 
+#include "idlib/containers/List.h"
+#include "idlib/geometry/JointTransform.h"
+
 class idScreenRect; // yay for include recursion
 
 #include "renderer/Image.h"
@@ -238,6 +241,28 @@ public:
 	idInteraction *			lastInteraction;
 
 	struct doublePortal_s *	foggedPortals;
+
+	struct InterpLightPose {
+		idVec3				origin;
+		idVec3				lightRadius;
+		idVec3				lightCenter;
+		idVec3				target;
+		idVec3				right;
+		idVec3				up;
+		idVec3				start;
+		idVec3				end;
+		idMat3				axis;
+		bool				pointLight;
+		bool				parallel;
+	};
+	InterpLightPose			interpPrev;
+	InterpLightPose			interpCurr;
+	bool					interpPoseValid;
+	bool					interpHasPrev;
+	bool					interpApplied;
+	bool					interpMoved;
+	int						interpPrevTic;
+	int						interpCurrTic;
 };
 
 
@@ -294,6 +319,27 @@ public:
 	idInteraction *			lastInteraction;
 
 	bool					needsPortalSky;
+
+	idVec3					interpPrevOrigin;
+	idVec3					interpCurrOrigin;
+	idMat3					interpPrevAxis;
+	idMat3					interpCurrAxis;
+	bool					interpPoseValid;
+	bool					interpHasPrev;
+	bool					interpApplied;
+	int						interpPrevTic;
+	int						interpCurrTic;
+	idRenderModel *			interpLastModel;
+	idList<idJointMat>		interpPrevJoints;
+	idList<idJointMat>		interpCurrJoints;
+	idList<idJointMat>		interpBlendedJoints;
+	int						interpPrevJointsTic;
+	int						interpJointsTic;
+	bool					interpJointsDiffer;
+	bool					interpDynamicModelIsBlended;
+	bool					interpDynamicModelDirty;
+	int						interpBlendedFrameCount;
+	float					interpBlendedAlpha;
 };
 
 

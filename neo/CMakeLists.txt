@@ -746,6 +746,7 @@ set(src_renderer
 	renderer/Model_prt.cpp
 	renderer/Model_sprite.cpp
 	renderer/RenderEntity.cpp
+	renderer/RenderInterpolation.cpp
 	renderer/RenderSystem.cpp
 	renderer/RenderSystem_init.cpp
 	renderer/RenderWorld.cpp

@@ -82,7 +82,18 @@ extern int			time_frontend;			// renderer frontend time
 extern int			time_backend;			// renderer backend time
 
 extern int			com_frameTime;			// time for the current frame in milliseconds
+extern int			com_prevFrameTime;		// previous tic time in milliseconds
 extern volatile int	com_ticNumber;			// 60 hz tics, incremented by async function
+extern double		com_renderInterpAlpha;	// [0, 1] interpolation factor between prev and curr tic
+extern double		com_renderTimeSec;		// strictly monotonic render clock in seconds
+extern double		com_renderDtSec;		// actual elapsed render frame dt in seconds
+extern bool			com_renderPaused;		// true while gameplay simulation is paused
+extern int			com_gameTicsRanThisFrame;
+extern idCVar		com_unlockFPS;
+extern idCVar		com_maxFPS;
+extern idCVar		com_menuMaxFPS;
+bool				Com_IsUnlockedFPSActive( void );
+void				Com_ResetRenderClock( void );
 extern int			com_editors;			// current active editor(s)
 extern bool			com_editorActive;		// true if an editor has focus
 

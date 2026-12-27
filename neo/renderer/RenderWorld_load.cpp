@@ -29,6 +29,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "sys/platform.h"
 #include "framework/Session.h"
 #include "renderer/ModelManager.h"
+#include "renderer/RenderInterpolation.h"
 #include "renderer/RenderWorld_local.h"
 
 #include "renderer/tr_local.h"
@@ -477,6 +478,8 @@ void idRenderWorldLocal::FreeDefs() {
 			entityDefs[i] = NULL;
 		}
 	}
+
+	R_InterpResetWorld( this );
 }
 
 /*

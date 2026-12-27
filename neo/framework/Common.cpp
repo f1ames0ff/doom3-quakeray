@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #endif
 
 #include "sys/platform.h"
+#include "renderer/qray/D3RenderInterpCore.h"
 #include "idlib/containers/HashTable.h"
 #include "idlib/LangDict.h"
 #include "idlib/MapFile.h"
@@ -47,10 +48,12 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/Game.h"
 #include "framework/KeyInput.h"
 #include "framework/EventLoop.h"
+#include "framework/UsercmdGen.h"
 #include "renderer/Image.h"
 #include "renderer/Model.h"
 #include "renderer/ModelManager.h"
 #include "renderer/RenderSystem.h"
+#include "renderer/RenderInterpolation.h"
 #include "renderer/tr_local.h" // to get swapinterval and refreshrate
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayPhysics.h"
@@ -120,6 +123,10 @@ idCVar com_dbgServerAdr( "com_dbgServerAdr", "localhost", CVAR_SYSTEM | CVAR_ARC
 
 idCVar com_product_lang_ext( "com_product_lang_ext", "1", CVAR_INTEGER | CVAR_SYSTEM | CVAR_ARCHIVE, "Extension to use when creating language files." );
 
+idCVar com_unlockFPS( "com_unlockFPS", "1", CVAR_SYSTEM | CVAR_BOOL | CVAR_ARCHIVE, "decouple render rate from 60 Hz game tics with sub-tic interpolation" );
+idCVar com_maxFPS( "com_maxFPS", "0", CVAR_SYSTEM | CVAR_INTEGER | CVAR_ARCHIVE, "max render FPS when com_unlockFPS is enabled (0 = uncapped)", 0, 1000 );
+idCVar com_menuMaxFPS( "com_menuMaxFPS", "120", CVAR_SYSTEM | CVAR_INTEGER | CVAR_ARCHIVE, "max render FPS in menus/pause when com_unlockFPS is enabled (0 = use com_maxFPS)", 0, 1000 );
+
 // in the high-fps branch, the next three values will be set based on com_gameHz
 // here (in the old 60fps-only code) they're const and just to reduce difference to the other branch
 //const int    com_gameHzVal = 60;
@@ -135,8 +142,14 @@ int				time_frontend;			// renderSystem frontend time
 int				time_backend;			// renderSystem backend time
 
 int				com_frameTime;			// time (since start) for the current frame in milliseconds
+int				com_prevFrameTime;		// previous tic time in milliseconds
 int				com_frameNumber;		// variable frame number
 volatile int	com_ticNumber;			// 60 hz tics
+double			com_renderInterpAlpha = 1.0;
+double			com_renderTimeSec = 0.0;
+double			com_renderDtSec = 1.0 / 60.0;
+bool			com_renderPaused = false;
+int				com_gameTicsRanThisFrame = 0;
 int				com_editors;			// currently opened editor(s)
 bool			com_editorActive;		//  true if an editor has focus
 
@@ -268,6 +281,25 @@ idCommonLocal	commonLocal;
 idCommon *		common = &commonLocal;
 
 static double nextTicTime = 0.0;
+static int s_lastTicNumForFrameTime = 0;
+static D3FixedTicClock s_renderClock;
+static bool s_wasUnlockedFPSActive = false;
+static bool s_wasMenuOrPaused = true;
+
+bool Com_IsUnlockedFPSActive( void ) {
+#ifdef ID_DEDICATED
+	return false;
+#else
+	return com_unlockFPS.GetBool() &&
+		   ( com_editors == 0 ) &&
+		   !idAsyncNetwork::IsActive() &&
+		   sessLocal.AllowUnlockedFPS();
+#endif
+}
+
+void Com_ResetRenderClock( void ) {
+	s_renderClock.initialized = false;
+}
 
 // DG: updates the tic number based on the (real) time expired since it has last been updated
 void Com_UpdateTicNumber() {
@@ -301,17 +333,16 @@ void Com_UpdateTicNumber() {
 // DG: updates com_frameTime based on the current tic number (which is also updated if necessary)
 //     and com_preciseFrameLengthMS
 void Com_UpdateFrameTime() {
-	static int lastTicNum = 0;
-
 	Com_UpdateTicNumber();
 
 	int ticNum = com_ticNumber;
-	int ticDiff = ticNum - lastTicNum;
+	int ticDiff = ticNum - s_lastTicNumForFrameTime;
 
+	com_prevFrameTime = com_frameTime;
 	com_preciseFrameTimeMS += ticDiff * com_preciseFrameLengthMS;
 	com_frameTime = idMath::Rint( com_preciseFrameTimeMS );
 
-	lastTicNum = ticNum;
+	s_lastTicNumForFrameTime = ticNum;
 }
 
 // DG: waits until com_ticNumber should be increased and then calls Com_UpdateFrameTime() to make that happen
@@ -2507,9 +2538,24 @@ void idCommonLocal::Frame( void ) {
 #ifdef D3_QUAKERAY
 		QrayProfiler_FrameBegin();
 #endif
-		// DG: update tic number here for ticNumAtStart (used below to decide whether to sleep before next frame)
-		Com_UpdateTicNumber();
+		const double frameStartMs = Sys_MillisecondsPrecise();
+		const bool unlockedActive = Com_IsUnlockedFPSActive();
+		if ( unlockedActive != s_wasUnlockedFPSActive ) {
+			s_wasUnlockedFPSActive = unlockedActive;
+			R_InterpResetAll();
+			s_renderClock.Reset( frameStartMs );
+			nextTicTime = frameStartMs + com_preciseFrameLengthMS;
+			s_lastTicNumForFrameTime = com_ticNumber;
+			com_renderInterpAlpha = 1.0;
+			UsercmdGen_ResetSubTicMouse();
+		}
+
 		int ticNumAtStart = com_ticNumber;
+		if ( !unlockedActive ) {
+			// DG: update tic number here for ticNumAtStart (used below to decide whether to sleep before next frame)
+			Com_UpdateTicNumber();
+			ticNumAtStart = com_ticNumber;
+		}
 
 		// pump all the events
 		Sys_GenerateEvents();
@@ -2535,7 +2581,42 @@ void idCommonLocal::Frame( void ) {
 		// DG: prepare new ImGui frame - I guess this is a good place, as all new events should be available?
 		D3::ImGuiHooks::NewFrame();
 
-		Com_UpdateFrameTime(); // DG: put updating com_frameTime into a function
+		const double simNowMs = Sys_MillisecondsPrecise();
+		const bool isMenuOrPaused = sessLocal.IsMenuOrPaused();
+		if ( unlockedActive && s_wasMenuOrPaused && !isMenuOrPaused ) {
+			R_InterpResetAll();
+			s_renderClock.Reset( simNowMs );
+			UsercmdGen_ResetSubTicMouse();
+		}
+		s_wasMenuOrPaused = isMenuOrPaused;
+		const double sleepBaseMs = ( ( simNowMs - frameStartMs ) > 50.0 ) ? simNowMs : frameStartMs;
+
+		if ( unlockedActive ) {
+			int ticsThisFrame = 0;
+			s_renderClock.Step( simNowMs, com_timescale.GetFloat(), true, ticsThisFrame );
+			if ( ticsThisFrame > 0 ) {
+				com_ticNumber += ticsThisFrame;
+				com_prevFrameTime = com_frameTime;
+				com_preciseFrameTimeMS += ticsThisFrame * com_preciseFrameLengthMS;
+				com_frameTime = idMath::Rint( com_preciseFrameTimeMS );
+				s_lastTicNumForFrameTime = com_ticNumber;
+			}
+			com_renderInterpAlpha = s_renderClock.alpha;
+			com_renderTimeSec = s_renderClock.monotonicRenderTimeSec;
+			com_renderDtSec = s_renderClock.renderDtSec;
+			com_gameTicsRanThisFrame = ticsThisFrame;
+			if ( !isMenuOrPaused ) {
+				UsercmdGen_PollSubTicMouse();
+			}
+		} else {
+			Com_UpdateFrameTime(); // DG: put updating com_frameTime into a function
+			s_renderClock.StepWallClockOnly( simNowMs );
+			com_renderInterpAlpha = 1.0;
+			com_renderTimeSec = s_renderClock.monotonicRenderTimeSec;
+			com_renderDtSec = s_renderClock.renderDtSec;
+			com_renderPaused = false;
+			com_gameTicsRanThisFrame = 1;
+		}
 
 		idAsyncNetwork::RunFrame();
 
@@ -2579,7 +2660,15 @@ void idCommonLocal::Frame( void ) {
 		if ( com_editors == 0 )
 #endif
 		{
-			if ( com_timescale.GetFloat() == 1.0f && GLimp_GetSwapInterval() != 0
+			if ( unlockedActive ) {
+				int capFps = com_maxFPS.GetInteger();
+				if ( sessLocal.IsMenuOrPaused() && com_menuMaxFPS.GetInteger() > 0 ) {
+					capFps = ( capFps > 0 ) ? Min( capFps, com_menuMaxFPS.GetInteger() ) : com_menuMaxFPS.GetInteger();
+				}
+				if ( capFps > 0 ) {
+					Sys_SleepUntilPrecise( sleepBaseMs + 1000.0 / static_cast<double>( capFps ) );
+				}
+			} else if ( com_timescale.GetFloat() == 1.0f && GLimp_GetSwapInterval() != 0
 				&& fabsf(60.0f - GLimp_GetDisplayRefresh()) < 1.0f ) {
 				// if we're using vsync and the display is running at about 60Hz, start next tic
 				// immediately so our internal tic time and vsync don't drift apart

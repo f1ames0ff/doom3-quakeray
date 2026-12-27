@@ -2722,6 +2722,12 @@ gameReturn_t idGameLocal::RunFrame(const usercmd_t* clientCmds) {
 
 		if ( player ) {
 			player->Think();
+			view = player->GetRenderView();
+			if ( view ) {
+				renderView_t syncedView = *view;
+				syncedView.viewaxis = syncedView.viewaxis * player->playerView.ShakeAxis();
+				gameRenderWorld->SetRenderView( &syncedView );
+			}
 		}
 	} else do {
 		// update the game time
@@ -2879,6 +2885,15 @@ gameReturn_t idGameLocal::RunFrame(const usercmd_t* clientCmds) {
 
 		// free the player pvs
 		FreePlayerPVS();
+
+		if ( player ) {
+			view = player->GetRenderView();
+			if ( view ) {
+				renderView_t syncedView = *view;
+				syncedView.viewaxis = syncedView.viewaxis * player->playerView.ShakeAxis();
+				gameRenderWorld->SetRenderView( &syncedView );
+			}
+		}
 
 		// do multiplayer related stuff
 		if ( isMultiplayer ) {

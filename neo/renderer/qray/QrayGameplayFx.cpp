@@ -1302,7 +1302,7 @@ void UpdateParticleModelEmitters(const struct viewDef_s *vd, EditorSceneRuntime 
     {
         return;
     }
-    const float viewTimeSec = static_cast<float>(vd->renderView.time) * 0.001f;
+    const float viewTimeSec = vd->floatTime;
     const idVec3 &camOrg = vd->renderView.vieworg;
     const float cullDist = std::max(0.0f, r_qrayEffectCullDist.GetFloat());
     constexpr float kMaxPrtVolumetricDistSq = 800.0f * 800.0f;

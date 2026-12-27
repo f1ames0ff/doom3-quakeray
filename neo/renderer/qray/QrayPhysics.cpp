@@ -2984,7 +2984,7 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
         return;
     }
 
-    const float dt = std::clamp(dtSec, 0.001f, 0.05f);
+    const float dt = std::clamp(dtSec, 0.00025f, 0.05f);
     UpdateLiquidAndClusterEnvironment();
     QR_PhysicsCore_Step(dt);
 
