@@ -1002,6 +1002,17 @@ void idMoveableItem::Think( void ) {
 
 /*
 ================
+idMoveableItem::UpdateQrayTrigger
+================
+*/
+void idMoveableItem::UpdateQrayTrigger( void ) {
+	if ( trigger ) {
+		trigger->Link( gameLocal.clip, this, 0, GetPhysics()->GetOrigin(), mat3_identity );
+	}
+}
+
+/*
+================
 idMoveableItem::Pickup
 ================
 */

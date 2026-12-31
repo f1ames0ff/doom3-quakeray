@@ -41,6 +41,8 @@
 
 idCVar r_qrayPhysics("r_qrayPhysics", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
                      "enable QuakeRay Jolt physics core & dismemberment bridge");
+idCVar r_qrayPhysicsObjects("r_qrayPhysicsObjects", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+                            "Enable Jolt rigid-body physics for Doom 3 level objects");
 idCVar r_qrayDismember("r_qrayDismember", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
                        "enable QuakeRay progressive dismemberment and limb severing");
 idCVar r_qrayDismemberPath("r_qrayDismemberPath", "", CVAR_RENDERER | CVAR_ARCHIVE,
@@ -74,7 +76,9 @@ namespace
 bool g_initialized = false;
 bool g_cmdRegistered = false;
 bool g_drawCollisionBoxes = false;
+bool g_gameDrivenStepping = false;
 size_t g_worldTris = 0;
+std::unordered_map<uint32_t, std::array<float, 3>> g_activeRigidHandles;
 
 struct RigSurfaceMeta
 {
@@ -1873,7 +1877,8 @@ int Bridge_GetRagdollBoneTransform(int entnum, const char *boneName, float outMa
 }
 
 int Bridge_ApplyExplosion(const float posQu[3], float radiusQu, float damage, int weaponClass,
-                          int hasQuad, int allowDismember, qrayGameExplosionResult_t *out)
+                          int hasQuad, int allowDismember, int affectRigidBodies,
+                          qrayGameExplosionResult_t *out)
 {
     if (out)
     {
@@ -1892,6 +1897,7 @@ int Bridge_ApplyExplosion(const float posQu[3], float radiusQu, float damage, in
     desc.weapon_class = (weaponClass != QRAY_WPN_UNKNOWN) ? weaponClass : QRAY_WPN_EXPLOSIVE;
     desc.has_quad = hasQuad ? 1 : 0;
     desc.allow_dismember = dismemberOk ? 1 : 0;
+    desc.affect_rigid_bodies = affectRigidBodies ? 1 : 0;
 
     int retiredEnts[QRAY_MAX_RETIRED_ENTS]{};
     float severPosQu[QRAY_MAX_SEVER_POS][3]{};
@@ -2028,6 +2034,13 @@ void Bridge_SyncKinematicBrushes(const qrayGameBrush_t *brushes, int count, floa
         }
         std::copy_n(b.origin, 3, k.origin_qu);
         std::copy_n(b.anglesDeg, 3, k.angles_deg);
+        k.user_tag = b.entnum;
+        k.is_static = b.isStatic ? 1 : 0;
+        if (b.hasAxis != 0)
+        {
+            k.has_quat = 1;
+            QrayD3AxisToQuatXYZW(b.axis, k.quat_xyzw);
+        }
         sync.push_back(k);
     }
     QR_PhysicsCore_SyncKinematicBrushes(sync.data(), static_cast<uint32_t>(sync.size()),
@@ -2042,7 +2055,7 @@ int Bridge_HasActiveBodies(void)
     }
     qr_physics_stats_t st{};
     QR_PhysicsCore_GetStats(&st);
-    return (st.active_ragdolls != 0u || st.active_chunks != 0u) ? 1 : 0;
+    return (st.active_ragdolls != 0u || st.active_chunks != 0u || st.active_rigid_bodies != 0u) ? 1 : 0;
 }
 
 int Bridge_HasKinematicBrush(uint64_t key)
@@ -2223,6 +2236,18 @@ void UpdateLiquidAndClusterEnvironment(void)
             }
         }
     }
+    for (auto &kv : g_activeRigidHandles)
+    {
+        qr_rigid_body_state_t rs{};
+        if (QR_PhysicsCore_GetRigidBodyState(kv.first, &rs) != 0)
+        {
+            std::copy_n(rs.pos_qu, 3, kv.second.data());
+            if (rs.is_active != 0 && rs.is_kinematic == 0)
+            {
+                QR_PhysicsCore_SetRigidBodyLiquid(kv.first, QrayPointInLiquid(rs.pos_qu) ? 1 : 0);
+            }
+        }
+    }
     uint32_t promoted = 0u;
     uint32_t pending = 0u;
     uint64_t mutGen = 0ull;
@@ -2231,6 +2256,262 @@ void UpdateLiquidAndClusterEnvironment(void)
     {
         QR_PhysicsCore_PromoteFrozenChunksToStatic();
     }
+}
+
+int Bridge_IsRigidBodiesEnabled(void)
+{
+    return (g_initialized && r_qrayPhysics.GetBool() && r_qrayPhysicsObjects.GetBool()) ? 1 : 0;
+}
+
+uint32_t Bridge_CreateRigidBody(const qrayGameRigidBodyDesc_t *in, float *outMassKg)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !r_qrayPhysicsObjects.GetBool() || !in)
+    {
+        return 0u;
+    }
+    const bool isDebris = (in->flags & QRAY_RIGID_FLAG_DEBRIS) != 0u;
+    const float massKg = QrayComputeRigidBodyMassKg(in->d3Mass, isDebris);
+    float friction = 0.65f, restitution = 0.05f, linDamp = 0.05f, angDamp = 0.1f;
+    QrayMapRigidBodyMaterial(in->contactFriction, in->bouncyness, in->linearFriction, in->angularFriction,
+                             in->isBarrel != 0, friction, restitution, linDamp, angDamp);
+
+    qr_rigid_body_desc_t d{};
+    d.user_tag = in->entnum;
+    d.shape_type = static_cast<qr_rigid_shape_type_t>(in->shapeType);
+    d.flags = in->flags;
+    std::copy_n(in->origin, 3, d.pos_qu);
+    QrayD3AxisToQuatXYZW(in->axis, d.quat_xyzw);
+    std::copy_n(in->halfExtents, 3, d.half_extents_qu);
+    std::copy_n(in->localOffset, 3, d.local_offset_qu);
+    d.radius_qu = in->radius;
+    d.half_height_qu = in->halfHeight;
+    d.cylinder_axis = in->cylinderAxis;
+    d.hull_points_local_qu = in->hullPointsLocal;
+    d.num_hull_points = in->numHullPoints > 0 ? static_cast<uint32_t>(in->numHullPoints) : 0u;
+    d.mass_kg = massKg;
+    d.friction = friction;
+    d.restitution = restitution;
+    d.linear_damping = linDamp;
+    d.angular_damping = angDamp;
+    d.gravity_factor = in->gravityFactor;
+    std::copy_n(in->linearVelocity, 3, d.lin_vel_qu);
+    std::copy_n(in->angularVelocity, 3, d.ang_vel_rad);
+
+    const uint32_t handle = QR_PhysicsCore_CreateRigidBody(&d);
+    if (handle != 0u)
+    {
+        g_activeRigidHandles[handle] = { in->origin[0], in->origin[1], in->origin[2] };
+        if (outMassKg)
+        {
+            *outMassKg = massKg;
+        }
+    }
+    return handle;
+}
+
+void Bridge_DestroyRigidBody(uint32_t handle)
+{
+    g_activeRigidHandles.erase(handle);
+    if (g_initialized && handle != 0u)
+    {
+        QR_PhysicsCore_DestroyRigidBody(handle);
+    }
+}
+
+void Bridge_ClearRigidBodies(void)
+{
+    g_activeRigidHandles.clear();
+    if (g_initialized)
+    {
+        QR_PhysicsCore_ClearRigidBodies();
+    }
+}
+
+void Bridge_SetRigidBodyPose(uint32_t handle, const float origin[3], const float axis[9], int wake)
+{
+    if (!g_initialized || handle == 0u || !origin)
+    {
+        return;
+    }
+    float quat[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    QrayD3AxisToQuatXYZW(axis, quat);
+    QR_PhysicsCore_SetRigidBodyPose(handle, origin, quat, wake);
+    auto it = g_activeRigidHandles.find(handle);
+    if (it != g_activeRigidHandles.end())
+    {
+        std::copy_n(origin, 3, it->second.data());
+    }
+}
+
+void Bridge_MoveRigidBodyKinematic(uint32_t handle, const float origin[3], const float axis[9], float dt)
+{
+    if (!g_initialized || handle == 0u || !origin)
+    {
+        return;
+    }
+    float quat[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    QrayD3AxisToQuatXYZW(axis, quat);
+    QR_PhysicsCore_MoveRigidBodyKinematic(handle, origin, quat, std::clamp(dt, 0.0005f, 0.05f));
+    auto it = g_activeRigidHandles.find(handle);
+    if (it != g_activeRigidHandles.end())
+    {
+        std::copy_n(origin, 3, it->second.data());
+    }
+}
+
+void Bridge_SetRigidBodyVelocity(uint32_t handle, const float linVel[3], const float angVel[3], int wake)
+{
+    if (!g_initialized || handle == 0u)
+    {
+        return;
+    }
+    QR_PhysicsCore_SetRigidBodyVelocity(handle, linVel, angVel, wake);
+}
+
+void Bridge_SetRigidBodyMotion(uint32_t handle, int isKinematic)
+{
+    if (!g_initialized || handle == 0u)
+    {
+        return;
+    }
+    QR_PhysicsCore_SetRigidBodyMotion(handle, isKinematic);
+}
+
+void Bridge_SetRigidBodyGravityFactor(uint32_t handle, float gravityFactor)
+{
+    if (!g_initialized || handle == 0u)
+    {
+        return;
+    }
+    QR_PhysicsCore_SetRigidBodyGravityFactor(handle, gravityFactor);
+}
+
+void Bridge_SetRigidBodyCollisionEnabled(uint32_t handle, int enabled)
+{
+    if (!g_initialized || handle == 0u)
+    {
+        return;
+    }
+    QR_PhysicsCore_SetRigidBodyCollisionEnabled(handle, enabled);
+}
+
+void Bridge_SetRigidBodySleeping(uint32_t handle, int sleeping)
+{
+    if (!g_initialized || handle == 0u)
+    {
+        return;
+    }
+    QR_PhysicsCore_SetRigidBodySleeping(handle, sleeping);
+}
+
+void Bridge_ApplyRigidBodyImpulse(uint32_t handle, const float impulseNs[3], const float worldPoint[3])
+{
+    if (!g_initialized || handle == 0u || !impulseNs)
+    {
+        return;
+    }
+    QR_PhysicsCore_ApplyRigidBodyImpulse(handle, impulseNs, worldPoint);
+}
+
+void Bridge_ApplyRigidBodyForce(uint32_t handle, const float forceN[3], const float worldPoint[3])
+{
+    if (!g_initialized || handle == 0u || !forceN)
+    {
+        return;
+    }
+    QR_PhysicsCore_ApplyRigidBodyForce(handle, forceN, worldPoint);
+}
+
+int Bridge_GetRigidBodyState(uint32_t handle, qrayGameRigidBodyState_t *outState)
+{
+    if (!g_initialized || handle == 0u || !outState)
+    {
+        return 0;
+    }
+    qr_rigid_body_state_t rs{};
+    if (QR_PhysicsCore_GetRigidBodyState(handle, &rs) == 0)
+    {
+        return 0;
+    }
+    std::copy_n(rs.pos_qu, 3, outState->origin);
+    QrayQuatXYZWToD3Axis(rs.quat_xyzw, outState->axis);
+    std::copy_n(rs.lin_vel_qu, 3, outState->linearVelocity);
+    std::copy_n(rs.ang_vel_rad, 3, outState->angularVelocity);
+    outState->isActive = rs.is_active;
+    outState->isKinematic = rs.is_kinematic;
+    outState->hasGroundContact = rs.has_ground_contact;
+    return 1;
+}
+
+int Bridge_PopRigidBodyContact(qrayGameRigidBodyContact_t *outContact)
+{
+    if (!g_initialized)
+    {
+        return 0;
+    }
+    qr_rigid_body_contact_t c{};
+    if (QR_PhysicsCore_PopRigidBodyContact(&c) == 0)
+    {
+        return 0;
+    }
+    if (outContact)
+    {
+        outContact->handle = c.handle;
+        outContact->entnum = c.user_tag;
+        outContact->otherEntnum = c.other_user_tag;
+        outContact->otherIsRigidBody = c.other_is_rigid_body;
+        outContact->otherIsKinematic = c.other_is_kinematic;
+        std::copy_n(c.contact_pos_qu, 3, outContact->contactPos);
+        std::copy_n(c.normal_into_body, 3, outContact->normalIntoBody);
+        outContact->closingSpeed = c.closing_speed_qu;
+    }
+    return 1;
+}
+
+void Bridge_SyncKinematicActors(const qrayGameKinematicActor_t *actors, int count, float dt)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || !r_qrayPhysicsObjects.GetBool() ||
+        count < 0 || (count > 0 && !actors))
+    {
+        return;
+    }
+    static std::vector<qr_kinematic_actor_sync_t> sync;
+    sync.clear();
+    sync.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i)
+    {
+        qr_kinematic_actor_sync_t a{};
+        a.actor_key = actors[i].actorKey;
+        a.user_tag = actors[i].entnum;
+        a.is_player = actors[i].isPlayer ? 1 : 0;
+        std::copy_n(actors[i].center, 3, a.center_qu);
+        std::copy_n(actors[i].halfExtents, 3, a.half_extents_qu);
+        sync.push_back(a);
+    }
+    QR_PhysicsCore_SyncKinematicActors(sync.data(), static_cast<uint32_t>(sync.size()),
+                                       std::clamp(dt, 0.0005f, 0.05f));
+}
+
+void Bridge_StepSimulation(float dtSec)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool() || dtSec <= 0.0f)
+    {
+        return;
+    }
+    g_gameDrivenStepping = true;
+    UpdateLiquidAndClusterEnvironment();
+    QR_PhysicsCore_StepFixed(std::clamp(dtSec, 0.0005f, 0.05f));
+}
+
+void Bridge_OnMapReset(void)
+{
+    g_activeRigidHandles.clear();
+    g_gameDrivenStepping = false;
+}
+
+int Bridge_IsBakedStaticModel(const char *modelName, const float origin[3], const float axis[9])
+{
+    return QrayScene_IsBakedStaticModel(modelName, origin, axis) ? 1 : 0;
 }
 
 const qrayGamePhysics_t g_gameBridge = {
@@ -2251,6 +2532,25 @@ const qrayGamePhysics_t g_gameBridge = {
     &Bridge_IsRagdollPartSevered,
     &Bridge_IsDeathAnimName,
     &Bridge_SyncLiquidVolumes,
+    &Bridge_IsRigidBodiesEnabled,
+    &Bridge_CreateRigidBody,
+    &Bridge_DestroyRigidBody,
+    &Bridge_ClearRigidBodies,
+    &Bridge_SetRigidBodyPose,
+    &Bridge_MoveRigidBodyKinematic,
+    &Bridge_SetRigidBodyVelocity,
+    &Bridge_SetRigidBodyMotion,
+    &Bridge_SetRigidBodyGravityFactor,
+    &Bridge_SetRigidBodyCollisionEnabled,
+    &Bridge_SetRigidBodySleeping,
+    &Bridge_ApplyRigidBodyImpulse,
+    &Bridge_ApplyRigidBodyForce,
+    &Bridge_GetRigidBodyState,
+    &Bridge_PopRigidBodyContact,
+    &Bridge_SyncKinematicActors,
+    &Bridge_StepSimulation,
+    &Bridge_OnMapReset,
+    &Bridge_IsBakedStaticModel,
 };
 
 void Cmd_QrayPhysicsStats_f(const idCmdArgs &)
@@ -2267,10 +2567,11 @@ void Cmd_QrayPhysicsStats_f(const idCmdArgs &)
 
     qr_physics_stats_t st{};
     QR_PhysicsCore_GetStats(&st);
-    common->Printf("QuakeRay Physics: enabled=%d worldTris=%zu ragdolls=%u(awake=%u,sleep=%u) kinematic=%u chunks=%u(dyn=%u,sleep=%u)\n",
-                   r_qrayPhysics.GetBool() ? 1 : 0, g_worldTris,
+    common->Printf("QuakeRay Physics: enabled=%d objects=%d worldTris=%zu ragdolls=%u(awake=%u,sleep=%u) kinematic=%u chunks=%u(dyn=%u,sleep=%u) rigid=%u(awake=%u,sleep=%u)\n",
+                   r_qrayPhysics.GetBool() ? 1 : 0, r_qrayPhysicsObjects.GetBool() ? 1 : 0, g_worldTris,
                    st.active_ragdolls, st.awake_ragdolls, st.sleeping_ragdolls,
-                   st.kinematic_brushes, st.active_chunks, st.dynamic_chunks, st.sleeping_chunks);
+                   st.kinematic_brushes, st.active_chunks, st.dynamic_chunks, st.sleeping_chunks,
+                   st.active_rigid_bodies, st.awake_rigid_bodies, st.sleeping_rigid_bodies);
 }
 
 void Cmd_QrayPhysicsClearRagdolls_f(const idCmdArgs &)
@@ -2543,6 +2844,8 @@ void QrayPhysics_Shutdown(void)
     }
     ShutdownPhysicsAudioEmitters();
     g_activeRagdolls.clear();
+    g_activeRigidHandles.clear();
+    g_gameDrivenStepping = false;
     g_entitySkinOverrides.clear();
     g_nextEntitySkinToken = 1;
     g_chunkViews.clear();
@@ -2567,6 +2870,8 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
     }
     ShutdownPhysicsAudioEmitters();
     g_activeRagdolls.clear();
+    g_activeRigidHandles.clear();
+    g_gameDrivenStepping = false;
     g_chunkViews.clear();
     g_entitySkinOverrides.clear();
     g_nextEntitySkinToken = 1;
@@ -2659,6 +2964,8 @@ void QrayPhysics_OnWorldFreed(void)
     }
     ShutdownPhysicsAudioEmitters();
     g_activeRagdolls.clear();
+    g_activeRigidHandles.clear();
+    g_gameDrivenStepping = false;
     g_entitySkinOverrides.clear();
     g_nextEntitySkinToken = 1;
     g_chunkViews.clear();
@@ -2762,6 +3069,12 @@ uint32_t DebugColliderColor(const qr_physics_debug_collider_t &c)
         return sleeping ? 0xFF4070AAu : 0xFF40A0FFu; // orange-amber
     case QR_PHYS_DEBUG_CAT_KINEMATIC_BRUSH:
         return 0xFFFFFF40u; // cyan
+    case QR_PHYS_DEBUG_CAT_RIGID_BODY:
+        return sleeping ? 0xFF8080A0u : 0xFFFF80FFu; // magenta (awake) / muted (sleep)
+    case QR_PHYS_DEBUG_CAT_RIGID_DEBRIS:
+        return sleeping ? 0xFF606080u : 0xFF80FFFFu; // yellow (awake)
+    case QR_PHYS_DEBUG_CAT_KINEMATIC_ACTOR:
+        return 0xFFFFC040u; // sky blue
     default:
         return 0xFFE0E0E0u;
     }
@@ -2934,6 +3247,8 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
         if (g_wasPhysicsEnabled)
         {
             g_activeRagdolls.clear();
+            g_activeRigidHandles.clear();
+            g_gameDrivenStepping = false;
             g_chunkViews.clear();
             g_pendingCrushedForGame.clear();
             g_entitySkinOverrides.clear();
@@ -2959,7 +3274,7 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
 
     qr_physics_stats_t st{};
     QR_PhysicsCore_GetStats(&st);
-    if (st.active_ragdolls == 0u && st.active_chunks == 0u)
+    if (st.active_ragdolls == 0u && st.active_chunks == 0u && st.active_rigid_bodies == 0u)
     {
         g_activeRagdolls.clear();
         g_chunkViews.clear();
@@ -2985,8 +3300,11 @@ void QrayPhysics_StepAndUpload(float dtSec, bool paused)
     }
 
     const float dt = std::clamp(dtSec, 0.00025f, 0.05f);
-    UpdateLiquidAndClusterEnvironment();
-    QR_PhysicsCore_Step(dt);
+    if (!g_gameDrivenStepping)
+    {
+        UpdateLiquidAndClusterEnvironment();
+        QR_PhysicsCore_Step(dt);
+    }
 
     qr_ragdoll_crush_t crush{};
     while (QR_PhysicsCore_PopCrushedRagdoll(&crush))

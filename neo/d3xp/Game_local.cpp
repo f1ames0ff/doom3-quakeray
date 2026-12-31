@@ -47,6 +47,8 @@ If you have questions concerning this license or the applicable additional terms
 #include "Player.h"
 #include "WorldSpawn.h"
 #include "Misc.h"
+#include "BrittleFracture.h"
+#include "physics/Physics_RigidBody.h"
 #include "Mover.h"
 #include "Trigger.h"
 
@@ -2486,7 +2488,8 @@ ragdolls and gore chunks collide with them and can be crushed between them and t
 ================
 */
 struct qrayBrushMesh_t {
-	const idRenderModel *	model;
+	const idRenderModel *	model = NULL;
+	int						bakedCheck = -1;
 	std::vector<float>		verts;
 	std::vector<uint32_t>	indices;
 };
@@ -2497,11 +2500,51 @@ struct qrayBrushXform_t {
 static std::unordered_map<int, qrayBrushMesh_t> qrayBrushMeshes;
 static std::unordered_map<int, qrayBrushXform_t> qrayPrevBrushXforms;
 static bool qrayHadBrushes = false;
+static bool qrayHadActors = false;
 
 static void QrayClearBrushState( void ) {
+	idPhysics_RigidBody::QrayClearAllBodies();
 	qrayBrushMeshes.clear();
 	qrayPrevBrushXforms.clear();
 	qrayHadBrushes = false;
+	qrayHadActors = false;
+	if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->OnMapReset ) {
+		qrayGamePhysics->OnMapReset();
+	}
+}
+
+static bool QrayBuildBoxBrushMesh( const idBounds &b, qrayBrushMesh_t &out ) {
+	out.model = NULL;
+	out.verts.clear();
+	out.indices.clear();
+	if ( b.IsCleared() ) {
+		return false;
+	}
+	const float x0 = b[0].x, y0 = b[0].y, z0 = b[0].z;
+	const float x1 = b[1].x, y1 = b[1].y, z1 = b[1].z;
+	const float corners[8][3] = {
+		{ x0, y0, z0 }, { x1, y0, z0 }, { x1, y1, z0 }, { x0, y1, z0 },
+		{ x0, y0, z1 }, { x1, y0, z1 }, { x1, y1, z1 }, { x0, y1, z1 },
+	};
+	out.verts.reserve( 24 );
+	for ( int i = 0; i < 8; i++ ) {
+		out.verts.push_back( corners[i][0] );
+		out.verts.push_back( corners[i][1] );
+		out.verts.push_back( corners[i][2] );
+	}
+	static const uint32_t kFaces[12][3] = {
+		{ 0, 2, 1 }, { 0, 3, 2 }, { 4, 5, 6 }, { 4, 6, 7 },
+		{ 0, 1, 5 }, { 0, 5, 4 }, { 3, 7, 6 }, { 3, 6, 2 },
+		{ 0, 4, 7 }, { 0, 7, 3 }, { 1, 2, 6 }, { 1, 6, 5 },
+	};
+	out.indices.reserve( 36 );
+	for ( int i = 0; i < 12; i++ ) {
+		out.indices.push_back( kFaces[i][0] );
+		out.indices.push_back( kFaces[i][1] );
+		out.indices.push_back( kFaces[i][2] );
+	}
+	return true;
 }
 
 void Game_HideQrayRetiredEntities( const int *retiredEnts, int retiredCount ) {
@@ -2624,40 +2667,77 @@ static void QraySyncKinematicBrushes( float dt ) {
 				liquidBoxes.push_back( box );
 			}
 		}
-		if ( !ent->IsType( idMover::Type ) && !ent->IsType( idMover_Binary::Type ) &&
-			 !ent->IsType( idMover_Periodic::Type ) ) {
+		const bool isMover = ent->IsType( idMover::Type ) || ent->IsType( idMover_Binary::Type ) ||
+							 ent->IsType( idMover_Periodic::Type );
+		const bool isStaticEnt = ent->IsType( idStaticEntity::Type );
+		const bool isDamagable = ent->IsType( idDamagable::Type );
+		const bool isIntactFracture = ent->IsType( idBrittleFracture::Type ) &&
+									  !static_cast<idBrittleFracture *>( ent )->IsBroken();
+		if ( !isMover && !isStaticEnt && !isDamagable && !isIntactFracture ) {
+			continue;
+		}
+		if ( !( contents & CONTENTS_SOLID ) ) {
 			continue;
 		}
 		const renderEntity_t *re = ent->GetRenderEntity();
-		if ( !re || !re->hModel || !( contents & CONTENTS_SOLID ) ) {
+		if ( isMover && ( !re || !re->hModel ) ) {
 			continue;
 		}
+
+		const idVec3 &origin = ent->GetPhysics()->GetOrigin();
+		const idMat3 &axisMat = ent->GetPhysics()->GetAxis();
+		const idAngles angles = axisMat.ToAngles();
+		const float axis9[9] = {
+			axisMat[0].x, axisMat[0].y, axisMat[0].z,
+			axisMat[1].x, axisMat[1].y, axisMat[1].z,
+			axisMat[2].x, axisMat[2].y, axisMat[2].z,
+		};
+
 		qrayBrushMesh_t &mesh = qrayBrushMeshes[ ent->entityNumber ];
-		const bool modelChanged = ( mesh.model != re->hModel );
+		if ( isStaticEnt && re && re->hModel && !re->customSkin && !re->customShader &&
+			 qrayGamePhysics->IsBakedStaticModel ) {
+			if ( mesh.bakedCheck == -1 || mesh.model != re->hModel ) {
+				const float orgArr[3] = { origin.x, origin.y, origin.z };
+				mesh.bakedCheck = qrayGamePhysics->IsBakedStaticModel( re->hModel->Name(), orgArr, axis9 ) ? 1 : 0;
+			}
+			if ( mesh.bakedCheck == 1 ) {
+				continue;
+			}
+		}
+
+		const bool modelChanged = ( !isIntactFracture && re && re->hModel && mesh.model != re->hModel ) ||
+								  ( mesh.indices.size() < 3 );
 		if ( modelChanged ) {
-			QrayBuildBrushMesh( re->hModel, mesh );
+			if ( !isIntactFracture && re && re->hModel ) {
+				QrayBuildBrushMesh( re->hModel, mesh );
+			}
+			if ( mesh.indices.size() < 3 ) {
+				QrayBuildBoxBrushMesh( ent->GetPhysics()->GetBounds(), mesh );
+			}
 		}
 		if ( mesh.indices.size() < 3 ) {
 			continue;
 		}
-		const idVec3 &origin = ent->GetPhysics()->GetOrigin();
-		const idAngles angles = ent->GetPhysics()->GetAxis().ToAngles();
+
+		const bool isStatic = !isMover && ( isIntactFracture || ent->GetBindMaster() == NULL );
 		const uint64_t brushKey = 0x4400000000000000ull | static_cast<uint64_t>( ent->entityNumber );
 		const bool alreadyInSdk = !modelChanged && qrayGamePhysics->HasKinematicBrush &&
 								  qrayGamePhysics->HasKinematicBrush( brushKey ) != 0;
 
-		const auto prevIt = qrayPrevBrushXforms.find( ent->entityNumber );
-		if ( prevIt != qrayPrevBrushXforms.end() && qrayGamePhysics->WakeRagdollsInBox ) {
-			const bool moved = ( origin - prevIt->second.origin ).LengthSqr() > 1e-4f ||
-							   !prevIt->second.angles.Compare( angles, 0.05f );
-			if ( moved ) {
-				const idBounds wb = ent->GetPhysics()->GetAbsBounds().Expand( 32.0f );
-				const float mins[3] = { wb[0].x, wb[0].y, wb[0].z };
-				const float maxs[3] = { wb[1].x, wb[1].y, wb[1].z };
-				qrayGamePhysics->WakeRagdollsInBox( mins, maxs );
+		if ( !isStatic ) {
+			const auto prevIt = qrayPrevBrushXforms.find( ent->entityNumber );
+			if ( prevIt != qrayPrevBrushXforms.end() && qrayGamePhysics->WakeRagdollsInBox ) {
+				const bool moved = ( origin - prevIt->second.origin ).LengthSqr() > 1e-4f ||
+								   !prevIt->second.angles.Compare( angles, 0.05f );
+				if ( moved ) {
+					const idBounds wb = ent->GetPhysics()->GetAbsBounds().Expand( 32.0f );
+					const float mins[3] = { wb[0].x, wb[0].y, wb[0].z };
+					const float maxs[3] = { wb[1].x, wb[1].y, wb[1].z };
+					qrayGamePhysics->WakeRagdollsInBox( mins, maxs );
+				}
 			}
+			qrayPrevBrushXforms[ ent->entityNumber ] = { origin, angles };
 		}
-		qrayPrevBrushXforms[ ent->entityNumber ] = { origin, angles };
 
 		qrayGameBrush_t brush;
 		memset( &brush, 0, sizeof( brush ) );
@@ -2674,6 +2754,10 @@ static void QraySyncKinematicBrushes( float dt ) {
 		brush.anglesDeg[0] = angles.pitch;
 		brush.anglesDeg[1] = angles.yaw;
 		brush.anglesDeg[2] = angles.roll;
+		brush.entnum = ent->entityNumber;
+		brush.isStatic = isStatic ? 1 : 0;
+		brush.hasAxis = 1;
+		memcpy( brush.axis, axis9, sizeof( axis9 ) );
 		brushes.push_back( brush );
 	}
 	qrayGamePhysics->SyncKinematicBrushes( brushes.data(), static_cast<int>( brushes.size() ), dt );
@@ -2681,6 +2765,60 @@ static void QraySyncKinematicBrushes( float dt ) {
 	if ( qrayGamePhysics->SyncLiquidVolumes ) {
 		qrayGamePhysics->SyncLiquidVolumes( liquidBoxes.data(), static_cast<int>( liquidBoxes.size() ) );
 	}
+}
+
+static void QraySyncKinematicActors( float dt ) {
+	if ( !qrayGamePhysics || qrayGamePhysics->version != QRAY_GAME_PHYSICS_API_VERSION ||
+		 !qrayGamePhysics->SyncKinematicActors || !qrayGamePhysics->HasActiveBodies ) {
+		return;
+	}
+	if ( !qrayGamePhysics->HasActiveBodies() ) {
+		if ( qrayHadActors ) {
+			qrayGamePhysics->SyncKinematicActors( NULL, 0, dt );
+			qrayHadActors = false;
+		}
+		return;
+	}
+	static std::vector<qrayGameKinematicActor_t> actors;
+	actors.clear();
+	for ( int i = 0; i < gameLocal.num_entities; i++ ) {
+		idEntity *ent = gameLocal.entities[i];
+		if ( !ent || ent->IsHidden() || !ent->GetPhysics() ) {
+			continue;
+		}
+		const bool isPlayer = ent->IsType( idPlayer::Type );
+		const bool isAI = ent->IsType( idAI::Type );
+		if ( !isPlayer && !isAI ) {
+			continue;
+		}
+		if ( ent->health <= 0 ) {
+			continue;
+		}
+		const int contents = ent->GetPhysics()->GetContents();
+		if ( ( contents & ( CONTENTS_BODY | CONTENTS_SOLID ) ) == 0 ) {
+			continue;
+		}
+		const idBounds &wb = ent->GetPhysics()->GetAbsBounds();
+		if ( wb.IsCleared() ) {
+			continue;
+		}
+		const idVec3 center = wb.GetCenter();
+		const idVec3 halfExt = ( wb[1] - wb[0] ) * 0.5f;
+		qrayGameKinematicActor_t a;
+		memset( &a, 0, sizeof( a ) );
+		a.actorKey = 0x5500000000000000ull | static_cast<uint64_t>( ent->entityNumber );
+		a.entnum = ent->entityNumber;
+		a.isPlayer = isPlayer ? 1 : 0;
+		a.center[0] = center.x;
+		a.center[1] = center.y;
+		a.center[2] = center.z;
+		a.halfExtents[0] = halfExt.x;
+		a.halfExtents[1] = halfExt.y;
+		a.halfExtents[2] = halfExt.z;
+		actors.push_back( a );
+	}
+	qrayGamePhysics->SyncKinematicActors( actors.data(), static_cast<int>( actors.size() ), dt );
+	qrayHadActors = !actors.empty();
 }
 
 /*
@@ -2872,8 +3010,16 @@ gameReturn_t idGameLocal::RunFrame(const usercmd_t* clientCmds) {
 
 		timer_events.Stop();
 
-		// mirror doors/lifts into the Jolt physics world
-		QraySyncKinematicBrushes( msec * 0.001f );
+		// mirror doors/lifts/props and step the Jolt physics world once per game tick
+		const float qrayDt = msec * 0.001f;
+		idPhysics_RigidBody::QrayPrepareStepAll( qrayDt );
+		QraySyncKinematicBrushes( qrayDt );
+		QraySyncKinematicActors( qrayDt );
+		if ( qrayDt > 0.0f && qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+			 qrayGamePhysics->StepSimulation ) {
+			qrayGamePhysics->StepSimulation( qrayDt );
+		}
+		idPhysics_RigidBody::QraySyncAllFromJolt();
 		if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
 			 qrayGamePhysics->PopCrushedRagdoll ) {
 			int crushedEnt = -1;
@@ -4290,7 +4436,7 @@ void idGameLocal::RadiusDamage( const idVec3 &origin, idEntity *inflictor, idEnt
 		qrayGameExplosionResult_t expRes;
 		memset( &expRes, 0, sizeof( expRes ) );
 		qrayGamePhysics->ApplyExplosion( qrayOrigin, static_cast<float>( radius ), static_cast<float>( damage ) * dmgPower,
-										 weaponClass, hasQuad, allowDismember, &expRes );
+										 weaponClass, hasQuad, allowDismember, 0, &expRes );
 		if ( expRes.retiredCount > 0 ) {
 			Game_HideQrayRetiredEntities( expRes.retiredEnts, expRes.retiredCount );
 		}
@@ -4397,10 +4543,17 @@ void idGameLocal::RadiusPushClipModel( const idVec3 &origin, const float push, c
 
 	trm = clipModel->GetTraceModel();
 	if ( !trm || 1 ) {
-		impulse = clipModel->GetAbsBounds().GetCenter() - origin;
+		const idBounds &ab = clipModel->GetAbsBounds();
+		impulse = ab.GetCenter() - origin;
 		impulse.Normalize();
 		impulse.z += 1.0f;
-		clipModel->GetEntity()->ApplyImpulse( world, clipModel->GetId(), clipModel->GetOrigin(), push * impulse );
+		idVec3 pushPoint = clipModel->GetOrigin();
+		if ( clipModel->GetEntity()->GetPhysics() &&
+			 clipModel->GetEntity()->GetPhysics()->IsType( idPhysics_RigidBody::Type ) ) {
+			pushPoint = ab.GetCenter();
+			pushPoint.z += 0.25f * ( ab[1].z - ab[0].z ) * 0.5f;
+		}
+		clipModel->GetEntity()->ApplyImpulse( world, clipModel->GetId(), pushPoint, push * impulse );
 		return;
 	}
 

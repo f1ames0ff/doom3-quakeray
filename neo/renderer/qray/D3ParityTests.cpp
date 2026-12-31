@@ -7619,6 +7619,100 @@ textures/common/nodraw_mat { nodraw }
                "PHYS-RIG: QrayCanonicalizeD3BoneName maps Doom 3 joints to canonical SDK names");
     }
 
+    // --- PHYS-OBJ: Axis/Quat conversion, mass/material clamping, & SDK rigid-body parity ---
+    {
+        auto checkAxisRoundTrip = [&](const float a[9], const char *label) {
+            float q[4]{};
+            float outA[9]{};
+            QrayD3AxisToQuatXYZW(a, q);
+            QrayQuatXYZWToD3Axis(q, outA);
+            float maxErr = 0.0f;
+            for (int k = 0; k < 9; ++k)
+            {
+                maxErr = std::max(maxErr, std::fabs(a[k] - outA[k]));
+            }
+            Expect(maxErr < 1.0e-4f, label);
+        };
+        const float idAxis[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        const float yaw90[9] = { 0, 1, 0, -1, 0, 0, 0, 0, 1 };
+        const float pitch90[9] = { 0, 0, -1, 0, 1, 0, 1, 0, 0 };
+        const float roll180[9] = { 1, 0, 0, 0, -1, 0, 0, 0, -1 };
+        checkAxisRoundTrip(idAxis, "PHYS-OBJ: identity axis <-> quat round-trip");
+        checkAxisRoundTrip(yaw90, "PHYS-OBJ: +90 deg yaw axis <-> quat round-trip");
+        checkAxisRoundTrip(pitch90, "PHYS-OBJ: +90 deg pitch axis <-> quat round-trip");
+        checkAxisRoundTrip(roll180, "PHYS-OBJ: 180 deg roll axis <-> quat round-trip");
+
+        // Verify local * axis matches R * local convention (+90 deg yaw: local +X -> world +Y).
+        float qYaw[4]{};
+        QrayD3AxisToQuatXYZW(yaw90, qYaw);
+        Expect(std::fabs(qYaw[2] - 0.70710678f) < 1.0e-4f && std::fabs(qYaw[3] - 0.70710678f) < 1.0e-4f,
+               "PHYS-OBJ: +90 deg yaw axis produces standard +Z quaternion");
+
+        Expect(std::fabs(QrayComputeRigidBodyMassKg(0.1f, false) - 0.5f) < 1.0e-4f &&
+                   std::fabs(QrayComputeRigidBodyMassKg(10000.0f, false) - 300.0f) < 1.0e-4f &&
+                   std::fabs(QrayComputeRigidBodyMassKg(0.1f, true) - 0.3f) < 1.0e-4f &&
+                   std::fabs(QrayComputeRigidBodyMassKg(500.0f, true) - 25.0f) < 1.0e-4f &&
+                   std::fabs(QrayComputeRigidBodyMassKg(40.0f, false) - 15.0f) < 1.0e-4f,
+               "PHYS-OBJ: mass conversion and debris/object clamping match spec");
+
+        float fr = 0.f, re = 0.f, ld = 0.f, ad = 0.f;
+        QrayMapRigidBodyMaterial(0.5f, 0.2f, 0.5f, 0.8f, false, fr, re, ld, ad);
+        float bFr = 0.f, bRe = 0.f, bLd = 0.f, bAd = 0.f;
+        QrayMapRigidBodyMaterial(0.5f, 0.2f, 0.5f, 0.8f, true, bFr, bRe, bLd, bAd);
+        Expect(fr >= 0.35f && fr <= 0.95f && re >= 0.02f && re <= 0.55f &&
+                   ld >= 0.04f && ld <= 0.40f && ad >= 0.08f && ad <= 0.60f &&
+                   std::fabs(bAd - 0.08f) < 1.0e-4f,
+               "PHYS-OBJ: material clamping and barrel low angular damping");
+
+        // Exercise SDK rigid body drop/sleep, cylinder roll, and actor push vs player standing atop.
+        const float floorV[] = { -512.f, -512.f, 0.f, 512.f, -512.f, 0.f, 512.f, 512.f, 0.f, -512.f, 512.f, 0.f };
+        const uint32_t floorI[] = { 0u, 1u, 2u, 0u, 2u, 3u };
+        const qr_mesh_desc_t objFloor = { floorV, 4u, floorI, 6u };
+        QR_PhysicsCore_SetWorldMesh(&objFloor);
+
+        qr_rigid_body_desc_t bd{};
+        bd.user_tag = 801;
+        bd.shape_type = QR_RIGID_SHAPE_BOX;
+        bd.pos_qu[0] = -100.f; bd.pos_qu[2] = 64.f;
+        bd.quat_xyzw[3] = 1.0f;
+        bd.half_extents_qu[0] = 12.f; bd.half_extents_qu[1] = 12.f; bd.half_extents_qu[2] = 12.f;
+        bd.mass_kg = QrayComputeRigidBodyMassKg(40.f, false);
+        bd.friction = fr; bd.restitution = re; bd.linear_damping = ld; bd.angular_damping = ad;
+        bd.gravity_factor = 1066.0f / 800.0f;
+        const uint32_t boxH = QR_PhysicsCore_CreateRigidBody(&bd);
+
+        qr_rigid_body_desc_t cd = bd;
+        cd.user_tag = 802;
+        cd.shape_type = QR_RIGID_SHAPE_CYLINDER;
+        cd.pos_qu[0] = 0.f; cd.pos_qu[2] = 20.f;
+        cd.radius_qu = 12.f; cd.half_height_qu = 20.f; cd.cylinder_axis = 2;
+        cd.angular_damping = bAd;
+        const uint32_t cylH = QR_PhysicsCore_CreateRigidBody(&cd);
+
+        for (int f = 0; f < 180; ++f)
+        {
+            QR_PhysicsCore_StepFixed(1.0f / 60.0f);
+        }
+        qr_rigid_body_state_t bs{};
+        QR_PhysicsCore_GetRigidBodyState(boxH, &bs);
+        Expect(boxH != 0u && cylH != 0u && bs.is_active == 0 && bs.has_ground_contact == 1 &&
+                   bs.pos_qu[2] >= 11.f && bs.pos_qu[2] <= 13.f,
+               "PHYS-OBJ: rigid box settles and sleeps with Doom 3 gravity factor");
+
+        const float latImp[3] = { 160.f, 0.f, 0.f };
+        const float impPt[3] = { 0.f, 0.f, 36.f };
+        QR_PhysicsCore_ApplyRigidBodyImpulse(cylH, latImp, impPt);
+        for (int f = 0; f < 90; ++f)
+        {
+            QR_PhysicsCore_StepFixed(1.0f / 60.0f);
+        }
+        qr_rigid_body_state_t cs{};
+        QR_PhysicsCore_GetRigidBodyState(cylH, &cs);
+        Expect(cs.pos_qu[0] > 25.f, "PHYS-OBJ: cylinder barrel rolls cleanly under lateral impulse");
+
+        QR_PhysicsCore_ClearRigidBodies();
+    }
+
     QR_PhysicsCore_SetWorldMesh(nullptr);
     QR_PhysicsCore_Shutdown();
 }
