@@ -1,6 +1,7 @@
 #include "D3Proc.h"
 
 #include "Assets.h"
+#include "D3Decl.h"
 #include "D3ImageDecoder.h"
 #include "D3Material.h"
 #include "D3Model.h"
@@ -1612,11 +1613,76 @@ void ResolveDoom3LightTransform(const MapEntity &ent, float outBasePos[3], float
     }
 }
 
+std::string DictGetStr(const std::unordered_map<std::string, std::string> &dict, const char *key)
+{
+    const auto it = dict.find(key);
+    return it != dict.end() ? it->second : std::string();
+}
+
+bool ContainsInsensitiveProc(const std::string &hay, const char *needle)
+{
+    return ToLowerAscii(hay).find(needle) != std::string::npos;
+}
+
+bool IsDynamicD3LightEntity(const MapEntity &ent,
+                            const std::unordered_map<std::string, std::string> &resolvedDict,
+                            const std::unordered_set<std::string> &targetedNames,
+                            const std::unordered_set<std::string> &scriptNames)
+{
+    if (!ent.Get("bind").empty())
+    {
+        return true;
+    }
+    const std::string healthStr = DictGetStr(resolvedDict, "health");
+    if (!healthStr.empty() && std::atoi(healthStr.c_str()) > 0)
+    {
+        return true;
+    }
+    if (!DictGetStr(resolvedDict, "broken").empty())
+    {
+        return true;
+    }
+    const std::string sShader = DictGetStr(resolvedDict, "s_shader");
+    if (!sShader.empty())
+    {
+        return true;
+    }
+    const std::string tex = ent.Get("texture");
+    if (ContainsInsensitiveProc(tex, "flicker") || ContainsInsensitiveProc(tex, "strobe") ||
+        ContainsInsensitiveProc(tex, "pulse") || ContainsInsensitiveProc(tex, "breakable") ||
+        ContainsInsensitiveProc(sShader, "flicker") || ContainsInsensitiveProc(sShader, "strobe") ||
+        ContainsInsensitiveProc(sShader, "pulse") || ContainsInsensitiveProc(sShader, "breakable"))
+    {
+        return true;
+    }
+    const std::string nm = ToLowerAscii(ent.Get("name"));
+    return !nm.empty() && (targetedNames.count(nm) != 0u || scriptNames.count(nm) != 0u);
+}
+
+std::unordered_map<std::string, std::string> ResolveMapEntityDict(
+    const MapEntity &ent, const std::shared_ptr<const D3DeclLibrary> &declLib)
+{
+    if (!declLib)
+    {
+        return ent.kv;
+    }
+    std::vector<std::pair<std::string, std::string>> pairs;
+    pairs.reserve(ent.kv.size());
+    for (const auto &kv : ent.kv)
+    {
+        pairs.emplace_back(kv.first, kv.second);
+    }
+    return declLib->ResolveEntityDict(ent.Get("classname"), pairs);
+}
+
 void AppendLightFromEntity(const MapEntity &ent, const EditorScene &scene,
                            const std::shared_ptr<const D3MaterialLibrary> &matLib,
+                           const std::shared_ptr<const D3DeclLibrary> &declLib,
+                           const std::unordered_set<std::string> &targetedNames,
+                           const std::unordered_set<std::string> &scriptNames,
                            std::vector<EditorLight> &outLights)
 {
-    if (ent.Get("start_off") == "1" || ent.Get("cinematic") == "1" || ent.Get("parallel") == "1")
+    if (ent.Get("start_off") == "1" || ent.Get("hide") == "1" || ent.Get("parallel") == "1")
     {
         return;
     }
@@ -1657,8 +1723,13 @@ void AppendLightFromEntity(const MapEntity &ent, const EditorScene &scene,
         return;
     }
 
+    const std::unordered_map<std::string, std::string> resolvedDict =
+        ResolveMapEntityDict(ent, declLib);
+
     EditorLight light;
     light.className = "light";
+    light.entityName = ent.Get("name");
+    light.dynamicEntity = IsDynamicD3LightEntity(ent, resolvedDict, targetedNames, scriptNames);
 
     float rot[3][3]{};
     bool hasRot = false;
@@ -1768,13 +1839,17 @@ bool IsDoom3MapLightEntity(const MapEntity &ent)
 
 void AppendLightsFromEntities(const std::vector<MapEntity> &entities, const EditorScene &scene,
                               const std::shared_ptr<const D3MaterialLibrary> &matLib,
+                              const std::shared_ptr<const D3DeclLibrary> &declLib,
+                              const std::unordered_set<std::string> &targetedNames,
+                              const std::unordered_set<std::string> &scriptNames,
                               std::vector<EditorLight> &outLights)
 {
     for (const MapEntity &ent : entities)
     {
         if (IsDoom3MapLightEntity(ent))
         {
-            AppendLightFromEntity(ent, scene, matLib, outLights);
+            AppendLightFromEntity(ent, scene, matLib, declLib, targetedNames, scriptNames,
+                                  outLights);
         }
     }
 }
@@ -2344,25 +2419,204 @@ bool IsImmutableD3FuncStatic(const MapEntity &ent,
     return true;
 }
 
-bool ShouldBakeMapEntity(const MapEntity &ent, bool includeAllInlineSubmodels,
-                       const std::unordered_set<std::string> &targetedNames,
-                       const std::unordered_set<std::string> &scriptNames)
+struct D3ResolvedEntityVisual
 {
-    if (!includeAllInlineSubmodels)
+    std::string className;
+    std::string entityName;
+    std::string modelKey;      // raw model key (for namedSubmodels lookup)
+    std::string modelPath;     // resolved mesh path (.lwo/.ase/.md5mesh) or inline submodel key
+    std::string skinName;
+    std::string animName;
+    std::string bindTarget;
+    std::string bindJoint;
+    bool isInlineProc = false;
+    bool isExternalModel = false;
+    bool isMd5Mesh = false;
+    bool isVisual = false;
+    bool isLightEntity = false;
+    bool isDynamic = false;
+    bool isBakeableStatic = false;
+    float origin[3] = { 0.0f, 0.0f, 0.0f };
+    float d3Rot[3][3] = { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } };
+    EditorEntityCategory category = EditorEntityCategory::Environment;
+    std::unordered_map<std::string, std::string> dict;
+};
+
+std::string PickPreferredD3AnimAlias(const D3ModelDecl &decl)
+{
+    if (decl.anims.empty())
     {
-        return IsImmutableD3FuncStatic(ent, targetedNames, scriptNames);
+        return {};
     }
-    const std::string cls = ToLowerAscii(ent.Get("classname"));
-    if (cls == "worldspawn" || cls == "light" ||
-        StartsWithInsensitive(cls, "trigger_") || StartsWithInsensitive(cls, "info_"))
+    for (const D3ModelAnimDecl &a : decl.anims)
     {
-        return false;
+        if (ToLowerAscii(a.alias) == "af_pose")
+        {
+            return a.alias;
+        }
     }
-    if (ent.Get("hide") == "1" || ent.Get("start_off") == "1" || ent.Get("model").empty())
+    for (const D3ModelAnimDecl &a : decl.anims)
     {
-        return false;
+        if (ToLowerAscii(a.alias) == "idle")
+        {
+            return a.alias;
+        }
     }
-    return true;
+    return decl.anims[0].alias;
+}
+
+void CopyTransposedD3Rot(const float d3Rot[3][3], float outColRot[3][3])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            outColRot[r][c] = d3Rot[c][r];
+        }
+    }
+}
+
+bool IsD3EditorIgnoredEntityClass(const std::string &cls)
+{
+    return cls == "worldspawn" || cls == "func_emitter" || cls == "func_fx" ||
+           cls == "func_smoke" || StartsWithInsensitive(cls, "trigger_") ||
+           StartsWithInsensitive(cls, "info_");
+}
+
+D3ResolvedEntityVisual ResolveD3EntityVisual(
+    const MapEntity &ent,
+    const std::unordered_map<std::string, const ProcModel *> &namedSubmodels,
+    const std::shared_ptr<const D3DeclLibrary> &declLib,
+    const std::shared_ptr<const D3MaterialLibrary> &matLib,
+    const std::unordered_set<std::string> &targetedNames,
+    const std::unordered_set<std::string> &scriptNames)
+{
+    D3ResolvedEntityVisual res;
+    res.className = ent.Get("classname");
+    const std::string cls = ToLowerAscii(res.className);
+    res.entityName = ent.Get("name");
+    res.bindTarget = ent.Get("bind");
+    res.bindJoint = ent.Get("bindtojoint");
+    res.isLightEntity = IsDoom3MapLightEntity(ent);
+    res.dict = ResolveMapEntityDict(ent, declLib);
+    res.category = ClassifyD3EntityCategory(res.className, res.dict);
+    ParseVec3String(ent.Get("origin"), res.origin);
+    ParseDoom3RotationOrAngle(ent, res.d3Rot);
+
+    if (IsD3EditorIgnoredEntityClass(cls) || ent.Get("hide") == "1" || ent.Get("start_off") == "1")
+    {
+        return res;
+    }
+
+    const std::string entModel = ent.Get("model");
+    const std::string dictModel = DictGetStr(res.dict, "model");
+    res.modelKey = !entModel.empty() ? entModel : dictModel;
+    res.skinName = ent.Get("skin");
+
+    if (declLib && !res.modelKey.empty())
+    {
+        D3ModelDecl modelDecl;
+        if (declLib->ResolveModelDecl(res.modelKey, modelDecl))
+        {
+            if (!modelDecl.mesh.empty())
+            {
+                res.modelPath = modelDecl.mesh;
+            }
+            if (res.skinName.empty() && !modelDecl.skin.empty())
+            {
+                res.skinName = modelDecl.skin;
+            }
+            res.animName = PickPreferredD3AnimAlias(modelDecl);
+        }
+    }
+    if (res.modelPath.empty() && !res.modelKey.empty())
+    {
+        res.modelPath = NormalizeEditorAssetPath(res.modelKey);
+    }
+
+    if (!res.modelKey.empty())
+    {
+        const auto subIt = namedSubmodels.find(ToLowerAscii(res.modelKey));
+        if (subIt != namedSubmodels.end())
+        {
+            bool hasVisible = false;
+            for (const ProcSurface &ps : subIt->second->surfaces)
+            {
+                const D3MaterialDef def = matLib ? matLib->ResolveOrImplicit(ps.materialName)
+                                                 : D3MaterialDef{ ps.materialName, ps.materialName };
+                if (!def.IsHelperNoDraw())
+                {
+                    hasVisible = true;
+                    break;
+                }
+            }
+            if (hasVisible)
+            {
+                res.isInlineProc = true;
+                res.isVisual = true;
+            }
+        }
+    }
+    if (!res.isVisual && !res.modelPath.empty())
+    {
+        const std::string normLower = ToLowerAscii(res.modelPath);
+        if (EndsWithInsensitive(normLower, ".md5mesh"))
+        {
+            res.isExternalModel = true;
+            res.isMd5Mesh = true;
+            res.isVisual = true;
+        }
+        else if (EndsWithInsensitive(normLower, ".lwo") || EndsWithInsensitive(normLower, ".ase"))
+        {
+            res.isExternalModel = true;
+            res.isVisual = true;
+        }
+    }
+
+    if (!res.isVisual)
+    {
+        return res;
+    }
+
+    const std::string nm = ToLowerAscii(res.entityName);
+    const bool isTargetedOrScripted =
+        !nm.empty() && (targetedNames.count(nm) != 0u || scriptNames.count(nm) != 0u);
+    const std::string healthStr = DictGetStr(res.dict, "health");
+    const bool isBreakable =
+        (!healthStr.empty() && std::atoi(healthStr.c_str()) > 0) ||
+        !DictGetStr(res.dict, "broken").empty();
+    const bool isDynamicLight =
+        res.isLightEntity && IsDynamicD3LightEntity(ent, res.dict, targetedNames, scriptNames);
+
+    const bool isStaticClass = (cls == "func_static") || res.isLightEntity;
+    const bool hasInlineMerged = (ent.Get("inline") == "1");
+    res.isBakeableStatic = isStaticClass && !hasInlineMerged && !res.isMd5Mesh &&
+                           res.bindTarget.empty() && !isTargetedOrScripted && !isBreakable &&
+                           !isDynamicLight && !HasEntityShaderParmKey(ent) &&
+                           ent.Get("gui").empty() && ent.Get("gui2").empty() &&
+                           ent.Get("gui3").empty();
+    res.isDynamic = !res.isBakeableStatic;
+    return res;
+}
+
+bool IsD3EntityClassDynamicOnlyForExternal(const std::string &clsLower)
+{
+    return StartsWithInsensitive(clsLower, "moveable_") ||
+           StartsWithInsensitive(clsLower, "item_") ||
+           StartsWithInsensitive(clsLower, "ammo_") ||
+           StartsWithInsensitive(clsLower, "weapon_") ||
+           StartsWithInsensitive(clsLower, "powerup_") ||
+           StartsWithInsensitive(clsLower, "monster_") ||
+           StartsWithInsensitive(clsLower, "char_") ||
+           StartsWithInsensitive(clsLower, "npc_") ||
+           StartsWithInsensitive(clsLower, "env_ragdoll") ||
+           clsLower == "func_fracture";
+}
+
+bool IsD3EditorBakedExternalClass(const std::string &clsLower)
+{
+    return clsLower == "func_static" || clsLower == "func_mover" || clsLower == "func_door" ||
+           clsLower == "func_rotating" || clsLower == "func_plat";
 }
 
 const D3ParsedModel &GetCachedExternalD3Model(
@@ -2388,48 +2642,90 @@ void BakeStaticMapEntities(
     const std::unordered_map<std::string, const ProcModel *> &namedSubmodels,
     const EditorSceneLoadOptions &options, const std::string &sourceName,
     bool includeAllInline, SceneBuilder *builder,
-    std::vector<D3BakedStaticEntity> *outBaked)
+    std::vector<D3BakedStaticEntity> *outBaked,
+    const std::shared_ptr<const D3DeclLibrary> &declLib = nullptr,
+    std::vector<D3ResolvedEntityVisual> *outResolved = nullptr,
+    std::vector<uint8_t> *outBakedFlags = nullptr,
+    const std::shared_ptr<const D3MaterialLibrary> &matLib = nullptr)
 {
-    std::unordered_set<std::string> targetedNames;
-    std::unordered_set<std::string> scriptNames;
-    if (!includeAllInline)
+    const std::unordered_set<std::string> targetedNames = CollectTargetedEntityNames(entities);
+    const std::unordered_set<std::string> scriptNames =
+        CollectScriptReferencedEntityNames(sourceName, entities, options);
+
+    if (outResolved != nullptr)
     {
-        targetedNames = CollectTargetedEntityNames(entities);
-        scriptNames = CollectScriptReferencedEntityNames(sourceName, entities, options);
+        outResolved->clear();
+        outResolved->reserve(entities.size());
+    }
+    if (outBakedFlags != nullptr)
+    {
+        outBakedFlags->assign(entities.size(), 0u);
     }
 
     std::unordered_map<std::string, D3ParsedModel> cachedModels;
     std::vector<QrVertex> scratchVerts;
-    for (const MapEntity &ent : entities)
+    for (size_t entIdx = 0u; entIdx < entities.size(); ++entIdx)
     {
-        if (!ShouldBakeMapEntity(ent, includeAllInline, targetedNames, scriptNames))
+        const MapEntity &ent = entities[entIdx];
+        if (!includeAllInline)
         {
-            continue;
-        }
+            if (!IsImmutableD3FuncStatic(ent, targetedNames, scriptNames))
+            {
+                continue;
+            }
+            const std::string modelKey = ent.Get("model");
+            float origin[3]{};
+            ParseVec3String(ent.Get("origin"), origin);
+            float rot[3][3]{};
+            ParseDoom3RotationOrAngle(ent, rot);
 
-        const std::string modelKey = ent.Get("model");
-        float origin[3]{};
-        ParseVec3String(ent.Get("origin"), origin);
-        float rot[3][3]{};
-        ParseDoom3RotationOrAngle(ent, rot);
-
-        const auto subIt = namedSubmodels.find(ToLowerAscii(modelKey));
-        if (subIt != namedSubmodels.end())
-        {
+            const auto subIt = namedSubmodels.find(ToLowerAscii(modelKey));
+            if (subIt != namedSubmodels.end())
+            {
+                if (builder)
+                {
+                    for (const ProcSurface &surf : subIt->second->surfaces)
+                    {
+                        PopulateProcGeometryFromVerts(surf, scratchVerts);
+                        builder->AppendTriangles(surf.materialName, scratchVerts.data(),
+                                                 scratchVerts.size(), surf.indices.data(),
+                                                 surf.indices.size(), origin, rot, true, true, -1);
+                    }
+                }
+                if (outBaked && !subIt->second->surfaces.empty())
+                {
+                    D3BakedStaticEntity baked;
+                    baked.normalizedModel = NormalizeEditorAssetPath(modelKey);
+                    std::memcpy(baked.origin, origin, sizeof(origin));
+                    std::memcpy(baked.rot, rot, sizeof(rot));
+                    outBaked->push_back(std::move(baked));
+                }
+                continue;
+            }
+            if (ent.Get("inline") == "1" || !options.assets)
+            {
+                continue;
+            }
+            const std::string normModel = NormalizeEditorAssetPath(modelKey);
+            if (!EndsWithInsensitive(normModel, ".lwo") && !EndsWithInsensitive(normModel, ".ase"))
+            {
+                continue;
+            }
+            const D3ParsedModel &placedModel =
+                GetCachedExternalD3Model(options.assets, normModel, cachedModels);
             if (builder)
             {
-                for (const ProcSurface &surf : subIt->second->surfaces)
+                for (const D3ParsedModelSection &sec : placedModel.sections)
                 {
-                    PopulateProcGeometryFromVerts(surf, scratchVerts);
-                    builder->AppendTriangles(surf.materialName, scratchVerts.data(),
-                                             scratchVerts.size(), surf.indices.data(),
-                                             surf.indices.size(), origin, rot, true, true, -1);
+                    builder->AppendTriangles(sec.materialName, sec.vertices.data(),
+                                             sec.vertices.size(), sec.indices.data(),
+                                             sec.indices.size(), origin, rot, true, false, -1);
                 }
             }
-            if (outBaked && !subIt->second->surfaces.empty())
+            if (outBaked && !placedModel.sections.empty())
             {
                 D3BakedStaticEntity baked;
-                baked.normalizedModel = NormalizeEditorAssetPath(modelKey);
+                baked.normalizedModel = normModel;
                 std::memcpy(baked.origin, origin, sizeof(origin));
                 std::memcpy(baked.rot, rot, sizeof(rot));
                 outBaked->push_back(std::move(baked));
@@ -2437,36 +2733,266 @@ void BakeStaticMapEntities(
             continue;
         }
 
-        // External .lwo / .ase static prop (skip if "inline" == "1" because dmap merged it into _area*)
-        if (ent.Get("inline") == "1" || !options.assets)
+        D3ResolvedEntityVisual vis =
+            ResolveD3EntityVisual(ent, namedSubmodels, declLib, matLib, targetedNames, scriptNames);
+        if (outResolved != nullptr)
+        {
+            outResolved->push_back(std::move(vis));
+        }
+    }
+
+    if (!includeAllInline || outResolved == nullptr)
+    {
+        return;
+    }
+
+    std::unordered_map<std::string, size_t> nameToIdx;
+    nameToIdx.reserve(entities.size());
+    for (size_t i = 0u; i < entities.size(); ++i)
+    {
+        const std::string nm = ToLowerAscii(entities[i].Get("name"));
+        if (!nm.empty())
+        {
+            nameToIdx.emplace(nm, i);
+        }
+    }
+
+    auto hasDynamicBindAncestor = [&](size_t startIdx) -> bool {
+        size_t cur = startIdx;
+        std::unordered_set<size_t> visited;
+        while (visited.insert(cur).second)
+        {
+            const D3ResolvedEntityVisual &rv = (*outResolved)[cur];
+            const std::string clsLower = ToLowerAscii(rv.className);
+            if (rv.isMd5Mesh || IsD3EntityClassDynamicOnlyForExternal(clsLower))
+            {
+                return true;
+            }
+            if (rv.isLightEntity && !rv.isBakeableStatic)
+            {
+                return true;
+            }
+            const std::string bindName = ToLowerAscii(rv.bindTarget);
+            if (bindName.empty())
+            {
+                break;
+            }
+            const auto it = nameToIdx.find(bindName);
+            if (it == nameToIdx.end())
+            {
+                break;
+            }
+            cur = it->second;
+        }
+        return false;
+    };
+
+    for (size_t entIdx = 0u; entIdx < entities.size(); ++entIdx)
+    {
+        const MapEntity &ent = entities[entIdx];
+        const D3ResolvedEntityVisual &vis = (*outResolved)[entIdx];
+        if (!vis.isVisual || builder == nullptr)
         {
             continue;
         }
-        const std::string normModel = NormalizeEditorAssetPath(modelKey);
-        if (!EndsWithInsensitive(normModel, ".lwo") && !EndsWithInsensitive(normModel, ".ase"))
+        if (vis.isInlineProc)
+        {
+            const auto subIt = namedSubmodels.find(ToLowerAscii(vis.modelKey));
+            if (subIt != namedSubmodels.end())
+            {
+                for (const ProcSurface &surf : subIt->second->surfaces)
+                {
+                    const std::string matName =
+                        (declLib && !vis.skinName.empty())
+                            ? declLib->RemapSkinMaterial(vis.skinName, surf.materialName)
+                            : surf.materialName;
+                    PopulateProcGeometryFromVerts(surf, scratchVerts);
+                    builder->AppendTriangles(matName, scratchVerts.data(), scratchVerts.size(),
+                                             surf.indices.data(), surf.indices.size(), vis.origin,
+                                             vis.d3Rot, true, true, -1);
+                }
+                if (outBakedFlags != nullptr)
+                {
+                    (*outBakedFlags)[entIdx] = 1u;
+                }
+            }
+            continue;
+        }
+
+        if (!vis.isExternalModel || vis.isMd5Mesh || options.assets == nullptr ||
+            ent.Get("inline") == "1")
+        {
+            continue;
+        }
+        const std::string clsLower = ToLowerAscii(vis.className);
+        const bool eligibleClass =
+            IsD3EditorBakedExternalClass(clsLower) || (vis.isLightEntity && vis.isBakeableStatic);
+        if (!eligibleClass || hasDynamicBindAncestor(entIdx))
         {
             continue;
         }
 
         const D3ParsedModel &placedModel =
-            GetCachedExternalD3Model(options.assets, normModel, cachedModels);
-        if (builder)
+            GetCachedExternalD3Model(options.assets, vis.modelPath, cachedModels);
+        for (const D3ParsedModelSection &sec : placedModel.sections)
         {
-            for (const D3ParsedModelSection &sec : placedModel.sections)
+            const std::string matName =
+                (declLib && !vis.skinName.empty())
+                    ? declLib->RemapSkinMaterial(vis.skinName, sec.materialName)
+                    : sec.materialName;
+            builder->AppendTriangles(matName, sec.vertices.data(), sec.vertices.size(),
+                                     sec.indices.data(), sec.indices.size(), vis.origin,
+                                     vis.d3Rot, true, false, -1);
+        }
+        if (outBakedFlags != nullptr && !placedModel.sections.empty())
+        {
+            (*outBakedFlags)[entIdx] = 1u;
+        }
+    }
+}
+
+void BuildD3LevelEntities(const std::vector<MapEntity> &entities,
+                          const std::vector<D3ResolvedEntityVisual> &resolved,
+                          const std::vector<uint8_t> &bakedFlags,
+                          EditorScene &scene)
+{
+    scene.levelEntities.clear();
+    if (entities.size() != resolved.size())
+    {
+        return;
+    }
+
+    std::unordered_map<std::string, size_t> indexByName;
+    indexByName.reserve(entities.size());
+    for (size_t i = 0u; i < entities.size(); ++i)
+    {
+        const std::string nm = ToLowerAscii(entities[i].Get("name"));
+        if (!nm.empty())
+        {
+            indexByName.emplace(nm, i);
+        }
+    }
+
+    // Walk bind links transitively to find the highest visual ancestor (e.g. skip func_mover
+    // roots like swinglight_mover that carry no visible mesh).
+    auto findRootVisual = [&](size_t startIdx) -> size_t {
+        size_t bestVisual = startIdx;
+        size_t cur = startIdx;
+        std::unordered_set<size_t> visited;
+        while (visited.insert(cur).second)
+        {
+            const std::string bindName = ToLowerAscii(entities[cur].Get("bind"));
+            if (bindName.empty())
             {
-                builder->AppendTriangles(sec.materialName, sec.vertices.data(), sec.vertices.size(),
-                                         sec.indices.data(), sec.indices.size(), origin, rot, true,
-                                         false, -1);
+                break;
+            }
+            const auto it = indexByName.find(bindName);
+            if (it == indexByName.end())
+            {
+                break;
+            }
+            cur = it->second;
+            if (resolved[cur].isVisual)
+            {
+                bestVisual = cur;
             }
         }
-        if (outBaked && !placedModel.sections.empty())
+        return bestVisual;
+    };
+
+    std::unordered_map<size_t, size_t> groupIndexByRoot;
+    std::vector<size_t> rootOrder;
+    std::vector<std::vector<size_t>> groupMembers;
+
+    for (size_t i = 0u; i < resolved.size(); ++i)
+    {
+        if (!resolved[i].isVisual)
         {
-            D3BakedStaticEntity baked;
-            baked.normalizedModel = normModel;
-            std::memcpy(baked.origin, origin, sizeof(origin));
-            std::memcpy(baked.rot, rot, sizeof(rot));
-            outBaked->push_back(std::move(baked));
+            continue;
         }
+        const size_t rootIdx = findRootVisual(i);
+        auto it = groupIndexByRoot.find(rootIdx);
+        if (it == groupIndexByRoot.end())
+        {
+            const size_t gIdx = rootOrder.size();
+            groupIndexByRoot.emplace(rootIdx, gIdx);
+            rootOrder.push_back(rootIdx);
+            groupMembers.emplace_back();
+            groupMembers.back().push_back(rootIdx);
+            if (i != rootIdx)
+            {
+                groupMembers.back().push_back(i);
+            }
+        }
+        else if (i != rootIdx)
+        {
+            groupMembers[it->second].push_back(i);
+        }
+    }
+
+    scene.levelEntities.reserve(rootOrder.size());
+    for (size_t g = 0u; g < rootOrder.size(); ++g)
+    {
+        const size_t rootIdx = rootOrder[g];
+        const D3ResolvedEntityVisual &rootVis = resolved[rootIdx];
+        const std::vector<size_t> &members = groupMembers[g];
+
+        // Check if any ancestor above root is non-visual (like swinglight_mover) -> still dynamic.
+        const bool boundToNonVisualParent = !rootVis.bindTarget.empty();
+        bool anyDynamic = rootVis.isDynamic || boundToNonVisualParent || (members.size() > 1u);
+        for (size_t mIdx : members)
+        {
+            if (resolved[mIdx].isDynamic || bakedFlags[mIdx] == 0u)
+            {
+                anyDynamic = true;
+            }
+        }
+
+        EditorLevelEntity outEnt;
+        outEnt.name = !rootVis.entityName.empty() ? rootVis.entityName : rootVis.className;
+        outEnt.className = rootVis.className;
+        outEnt.category = rootVis.category;
+        outEnt.isDynamic = anyDynamic;
+        outEnt.bakedIntoWorld = !anyDynamic && (bakedFlags[rootIdx] != 0u);
+        std::memcpy(outEnt.origin, rootVis.origin, sizeof(outEnt.origin));
+        CopyTransposedD3Rot(rootVis.d3Rot, outEnt.rotation);
+        if (rootVis.isLightEntity)
+        {
+            outEnt.linkedLightEntityName = rootVis.entityName;
+        }
+
+        outEnt.parts.reserve(members.size());
+        for (size_t mIdx : members)
+        {
+            const D3ResolvedEntityVisual &mv = resolved[mIdx];
+            EditorLevelEntityPart part;
+            part.name = !mv.entityName.empty() ? mv.entityName : mv.className;
+            part.modelPath = mv.isExternalModel ? mv.modelPath : std::string();
+            part.skinName = mv.skinName;
+            part.animName = mv.animName;
+            part.bindJoint = mv.bindJoint;
+            if (mv.isLightEntity)
+            {
+                part.linkedLightEntityName = mv.entityName;
+                if (outEnt.linkedLightEntityName.empty())
+                {
+                    outEnt.linkedLightEntityName = mv.entityName;
+                }
+            }
+            std::memcpy(part.origin, mv.origin, sizeof(part.origin));
+            CopyTransposedD3Rot(mv.d3Rot, part.rotation);
+            part.scale = 1.0f;
+            part.hasAuthoredNormals = true;
+            part.hidden = (anyDynamic && bakedFlags[mIdx] != 0u) || mv.isInlineProc;
+            outEnt.parts.push_back(std::move(part));
+        }
+
+        // Prefer LightFixture category if an assembly carries any bound light entity part.
+        if (!outEnt.linkedLightEntityName.empty())
+        {
+            outEnt.category = EditorEntityCategory::LightFixture;
+        }
+        scene.levelEntities.push_back(std::move(outEnt));
     }
 }
 
@@ -2649,15 +3175,29 @@ bool LoadD3ProcSceneMemory(const std::vector<uint8_t> &bytes, const std::string 
             }
         }
 
+        const std::shared_ptr<const D3DeclLibrary> declLib = GetCachedD3DeclLibrary(options.assets);
+        std::vector<D3ResolvedEntityVisual> resolvedEntities;
+        std::vector<uint8_t> bakedFlags;
         BakeStaticMapEntities(entities, namedSubmodels, options, sourceName,
-                              options.includeInlineSubmodels, &builder, nullptr);
+                              options.includeInlineSubmodels, &builder, nullptr, declLib,
+                              options.includeInlineSubmodels ? &resolvedEntities : nullptr,
+                              options.includeInlineSubmodels ? &bakedFlags : nullptr, matLib);
+        if (options.includeInlineSubmodels)
+        {
+            BuildD3LevelEntities(entities, resolvedEntities, bakedFlags, scene);
+        }
 
         AppendD3FxMarkers(entities, scene);
 
         // Strict Pitfall 3/4 compliance: populate scene.lights ONLY when parseBspLights == true
         if (options.parseBspLights)
         {
-            AppendLightsFromEntities(entities, scene, matLib, scene.lights);
+            const std::unordered_set<std::string> targetedNames =
+                CollectTargetedEntityNames(entities);
+            const std::unordered_set<std::string> scriptNames =
+                CollectScriptReferencedEntityNames(sourceName, entities, options);
+            AppendLightsFromEntities(entities, scene, matLib, declLib, targetedNames, scriptNames,
+                                     scene.lights);
             scene.bspLights = scene.lights;
             scene.bspLightsExtracted = true;
             scene.bspLightsMultiplayer = options.multiplayer;
@@ -2702,8 +3242,82 @@ bool ExtractD3ProcLightsMemory(const std::vector<uint8_t> &bytes, const std::str
     }
 
     const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(options.assets);
+    const std::shared_ptr<const D3DeclLibrary> declLib = GetCachedD3DeclLibrary(options.assets);
     const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
-    AppendLightsFromEntities(entities, scene, matLib, outLights);
+    const std::unordered_set<std::string> targetedNames = CollectTargetedEntityNames(entities);
+    const std::unordered_set<std::string> scriptNames =
+        CollectScriptReferencedEntityNames(sourceName, entities, options);
+    AppendLightsFromEntities(entities, scene, matLib, declLib, targetedNames, scriptNames,
+                             outLights);
+    return true;
+}
+
+bool ExtractD3MapLightSpawnDescsMemory(const std::vector<uint8_t> &bytes,
+                                      const std::string &sourceName,
+                                      const EditorSceneLoadOptions &options,
+                                      std::vector<D3MapLightSpawnDesc> &outDescs)
+{
+    outDescs.clear();
+    if (!IsDoom3ProcMemory(bytes))
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> mapBytes;
+    if (!LoadCompanionMapBytes(sourceName, options, mapBytes))
+    {
+        return true;
+    }
+
+    const std::shared_ptr<const D3DeclLibrary> declLib = GetCachedD3DeclLibrary(options.assets);
+    const std::vector<MapEntity> entities = ParseCompanionMapEntities(mapBytes);
+    const std::unordered_set<std::string> targetedNames = CollectTargetedEntityNames(entities);
+    const std::unordered_set<std::string> scriptNames =
+        CollectScriptReferencedEntityNames(sourceName, entities, options);
+
+    for (const MapEntity &ent : entities)
+    {
+        if (!IsDoom3MapLightEntity(ent) || ent.Get("parallel") == "1")
+        {
+            continue;
+        }
+        D3MapLightSpawnDesc desc;
+        desc.entityName = ent.Get("name");
+        desc.className = ent.Get("classname");
+        desc.startOff = (ent.Get("start_off") == "1");
+        desc.hidden = (ent.Get("hide") == "1");
+
+        bool hasRot = false;
+        ResolveDoom3LightTransform(ent, desc.origin, desc.spawnRot, hasRot, desc.offset,
+                                   desc.hasOffset);
+
+        float tint[3] = { 1.0f, 1.0f, 1.0f };
+        if (ent.Has("_color"))
+        {
+            ParseVec3String(ent.Get("_color"), tint, 1.0f, 1.0f, 1.0f);
+        }
+        desc.colorPeak = std::max({ tint[0], tint[1], tint[2], 0.0f });
+
+        float radiusVec[3]{};
+        const std::string radiusStr = ent.Get("light_radius");
+        if (!radiusStr.empty())
+        {
+            ParseVec3String(radiusStr, radiusVec, 300.0f, 300.0f, 300.0f);
+        }
+        else
+        {
+            const float r = ent.Has("light") ? std::strtof(ent.Get("light").c_str(), nullptr) : 300.0f;
+            radiusVec[0] = radiusVec[1] = radiusVec[2] = (r > 0.0f ? r : 300.0f);
+        }
+        desc.radiusAvg = std::max(
+            16.0f, (std::fabs(radiusVec[0]) + std::fabs(radiusVec[1]) + std::fabs(radiusVec[2])) /
+                       3.0f);
+
+        const std::unordered_map<std::string, std::string> resolvedDict =
+            ResolveMapEntityDict(ent, declLib);
+        desc.dynamicEntity = IsDynamicD3LightEntity(ent, resolvedDict, targetedNames, scriptNames);
+        outDescs.push_back(std::move(desc));
+    }
     return true;
 }
 
@@ -3806,7 +4420,7 @@ bool ExtractD3ProcFogVolumesMemory(const std::vector<uint8_t> &bytes,
         {
             continue;
         }
-        if (ent.Get("start_off") == "1" || ent.Get("cinematic") == "1" || ent.Get("parallel") == "1")
+        if (ent.Get("start_off") == "1" || ent.Get("hide") == "1" || ent.Get("parallel") == "1")
         {
             continue;
         }

@@ -274,6 +274,7 @@ if(QUAKERAY)
 	set(QR_BUILD_PHYSICS ON CACHE BOOL "" FORCE)
 	set(QR_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 	set(QR_EDITOR_ADAPTER_SOURCES
+		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Decl.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3EditorAdapter.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ImageDecoder.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Material.cpp"
@@ -1457,6 +1458,7 @@ endif()
 
 	if(QUAKERAY)
 		add_library(d3_qray_adapter STATIC
+			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Decl.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3EditorAdapter.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3ImageDecoder.cpp"
 			"${CMAKE_CURRENT_SOURCE_DIR}/renderer/qray/D3Material.cpp"

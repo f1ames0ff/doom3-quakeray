@@ -1,6 +1,7 @@
 #include "D3Model.h"
 
 #include "Assets.h"
+#include "D3Decl.h"
 #include "D3Material.h"
 #include "QrayPhysicsPure.h"
 #include <qray/rig.h>
@@ -2020,28 +2021,212 @@ bool CanLoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource
     return assets.Exists(norm);
 }
 
-bool LoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource &assets,
-                        EditorPreviewModel &outModel, std::string &outError)
+namespace
 {
-    D3ParsedModel parsed;
-    if (!LoadD3ModelFromAssets(&assets, modelPath, parsed, outError))
+
+void MulJointMat12(const float parent[12], const float child[12], float out[12])
+{
+    for (int r = 0; r < 3; ++r)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            out[r * 4 + c] = parent[r * 4 + 0] * child[0 * 4 + c] +
+                             parent[r * 4 + 1] * child[1 * 4 + c] +
+                             parent[r * 4 + 2] * child[2 * 4 + c];
+        }
+        out[r * 4 + 3] = parent[r * 4 + 0] * child[0 * 4 + 3] +
+                         parent[r * 4 + 1] * child[1 * 4 + 3] +
+                         parent[r * 4 + 2] * child[2 * 4 + 3] +
+                         parent[r * 4 + 3];
+    }
+}
+
+void CopyJointPoseFromMd5Joints(const std::vector<D3Md5Joint> &joints,
+                                std::vector<EditorPreviewModelJointPose> &outPoses)
+{
+    outPoses.clear();
+    outPoses.reserve(joints.size());
+    for (const D3Md5Joint &j : joints)
+    {
+        EditorPreviewModelJointPose jp;
+        jp.name = j.name;
+        jp.origin[0] = j.bindMat12[3];
+        jp.origin[1] = j.bindMat12[7];
+        jp.origin[2] = j.bindMat12[11];
+        for (int r = 0; r < 3; ++r)
+        {
+            for (int c = 0; c < 3; ++c)
+            {
+                jp.rotation[r][c] = j.bindMat12[r * 4 + c];
+            }
+        }
+        outPoses.push_back(std::move(jp));
+    }
+}
+
+bool ParseMd5HierarchyBlock(AseLexer &lex, std::vector<D3Md5AnimJoint> &outHierarchy)
+{
+    if (!ExpectToken(lex, "{"))
     {
         return false;
     }
+    outHierarchy.clear();
+    std::string tok;
+    while (lex.NextToken(tok))
+    {
+        if (tok == "}")
+        {
+            return true;
+        }
+        D3Md5AnimJoint j;
+        j.name = tok;
+        j.parent = lex.NextInt(-1);
+        j.flags = static_cast<uint32_t>(std::max(0, lex.NextInt(0)));
+        j.startIndex = static_cast<uint32_t>(std::max(0, lex.NextInt(0)));
+        outHierarchy.push_back(std::move(j));
+    }
+    return false;
+}
 
-    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
+bool ParseMd5BaseframeBlock(AseLexer &lex, std::vector<D3Md5AnimJoint> &hierarchy)
+{
+    if (!ExpectToken(lex, "{"))
+    {
+        return false;
+    }
+    size_t idx = 0u;
+    std::string tok;
+    while (lex.NextToken(tok))
+    {
+        if (tok == "}")
+        {
+            return true;
+        }
+        if (tok != "(")
+        {
+            continue;
+        }
+        const float tx = lex.NextFloat(0.0f);
+        const float ty = lex.NextFloat(0.0f);
+        const float tz = lex.NextFloat(0.0f);
+        if (!ExpectToken(lex, ")") || !ExpectToken(lex, "("))
+        {
+            return false;
+        }
+        const float qx = lex.NextFloat(0.0f);
+        const float qy = lex.NextFloat(0.0f);
+        const float qz = lex.NextFloat(0.0f);
+        if (!ExpectToken(lex, ")"))
+        {
+            return false;
+        }
+        if (idx < hierarchy.size())
+        {
+            hierarchy[idx].basePos[0] = tx;
+            hierarchy[idx].basePos[1] = ty;
+            hierarchy[idx].basePos[2] = tz;
+            hierarchy[idx].baseQuat[0] = qx;
+            hierarchy[idx].baseQuat[1] = qy;
+            hierarchy[idx].baseQuat[2] = qz;
+        }
+        ++idx;
+    }
+    return false;
+}
 
-    outModel = EditorPreviewModel{};
-    outModel.path = parsed.path;
+bool SkipMd5AnimBlock(AseLexer &lex)
+{
+    if (!ExpectToken(lex, "{"))
+    {
+        return false;
+    }
+    int depth = 1;
+    std::string tok;
+    while (depth > 0 && lex.NextToken(tok))
+    {
+        if (tok == "{")
+        {
+            ++depth;
+        }
+        else if (tok == "}")
+        {
+            --depth;
+        }
+    }
+    return depth == 0;
+}
 
-    EditorPreviewModelFrame frame;
-    frame.name = "frame0";
+void EvaluateMd5AnimFrame(const D3Md5Anim &anim, size_t frameIdx,
+                          std::vector<D3Md5Joint> &outJoints)
+{
+    const size_t n = anim.hierarchy.size();
+    outJoints.resize(n);
+    const std::vector<float> &comp = anim.frames[frameIdx];
+    for (size_t i = 0u; i < n; ++i)
+    {
+        const D3Md5AnimJoint &hj = anim.hierarchy[i];
+        float pos[3] = { hj.basePos[0], hj.basePos[1], hj.basePos[2] };
+        float qxyz[3] = { hj.baseQuat[0], hj.baseQuat[1], hj.baseQuat[2] };
+        size_t offset = hj.startIndex;
+        if ((hj.flags & 1u) != 0u && offset < comp.size()) { pos[0] = comp[offset++]; }
+        if ((hj.flags & 2u) != 0u && offset < comp.size()) { pos[1] = comp[offset++]; }
+        if ((hj.flags & 4u) != 0u && offset < comp.size()) { pos[2] = comp[offset++]; }
+        if ((hj.flags & 8u) != 0u && offset < comp.size()) { qxyz[0] = comp[offset++]; }
+        if ((hj.flags & 16u) != 0u && offset < comp.size()) { qxyz[1] = comp[offset++]; }
+        if ((hj.flags & 32u) != 0u && offset < comp.size()) { qxyz[2] = comp[offset++]; }
 
+        D3Md5Joint localJoint;
+        localJoint.name = hj.name;
+        localJoint.parent = hj.parent;
+        ComputeMd5BindMat(pos, qxyz, localJoint);
+
+        D3Md5Joint &dst = outJoints[i];
+        dst.name = hj.name;
+        dst.parent = hj.parent;
+        if (hj.parent >= 0 && static_cast<size_t>(hj.parent) < i)
+        {
+            MulJointMat12(outJoints[static_cast<size_t>(hj.parent)].bindMat12,
+                          localJoint.bindMat12, dst.bindMat12);
+        }
+        else
+        {
+            std::memcpy(dst.bindMat12, localJoint.bindMat12, sizeof(dst.bindMat12));
+        }
+    }
+}
+
+void PopulatePreviewSectionOverlay(const EditorAssetSource &assets, const D3MaterialDef &matDef,
+                                   const EditorTexture *cachedTex,
+                                   EditorPreviewModelSection &outSec)
+{
+    if (!matDef.IsOverlayOnly())
+    {
+        return;
+    }
+    outSec.usesOverlay = true;
+    outSec.baseStageIndex = 0u;
+    if (cachedTex != nullptr && !cachedTex->shaderStages.empty())
+    {
+        outSec.stages = cachedTex->shaderStages;
+    }
+    else
+    {
+        outSec.stages.push_back(BuildD3OverlayStage(&assets, matDef, cachedTex));
+    }
+}
+
+bool BuildPreviewFrameFromParsedModel(const D3ParsedModel &parsed,
+                                      const EditorAssetSource &assets,
+                                      const std::shared_ptr<const D3MaterialLibrary> &matLib,
+                                      std::unordered_map<std::string, size_t> &texIndexByMat,
+                                      EditorPreviewModel &outModel,
+                                      EditorPreviewModelFrame &outFrame,
+                                      std::unordered_set<std::string> &outUniqueMats)
+{
     float boundsMin[3] = { 1e30f, 1e30f, 1e30f };
     float boundsMax[3] = { -1e30f, -1e30f, -1e30f };
     bool anyVert = false;
 
-    std::unordered_set<std::string> uploadedMaterials;
     for (const D3ParsedModelSection &sec : parsed.sections)
     {
         if (sec.vertices.empty() || sec.indices.empty())
@@ -2072,10 +2257,10 @@ bool LoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource &a
             AppendTwoSidedBackfaces(outSec.vertices, outSec.indices);
         }
 
-        const uint32_t baseVert = static_cast<uint32_t>(frame.vertices.size());
+        const uint32_t baseVert = static_cast<uint32_t>(outFrame.vertices.size());
         for (const QrVertex &v : outSec.vertices)
         {
-            frame.vertices.push_back(v);
+            outFrame.vertices.push_back(v);
             anyVert = true;
             for (int a = 0; a < 3; ++a)
             {
@@ -2085,35 +2270,442 @@ bool LoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource &a
         }
         for (uint32_t idx : outSec.indices)
         {
-            frame.indices.push_back(baseVert + idx);
+            outFrame.indices.push_back(baseVert + idx);
         }
 
-        if (uploadedMaterials.insert(matDef.name).second)
+        const EditorTexture *cachedTex = nullptr;
+        auto texIt = texIndexByMat.find(matDef.name);
+        if (texIt == texIndexByMat.end())
         {
             EditorTexture tex;
             BuildD3EditorTexture(&assets, matDef, tex);
+            const size_t newIdx = outModel.surfaceTextures.size();
             outModel.surfaceTextures.push_back(std::move(tex));
+            texIt = texIndexByMat.emplace(matDef.name, newIdx).first;
         }
-
-        frame.sections.push_back(std::move(outSec));
+        cachedTex = &outModel.surfaceTextures[texIt->second];
+        PopulatePreviewSectionOverlay(assets, matDef, cachedTex, outSec);
+        outUniqueMats.insert(matDef.name);
+        outFrame.sections.push_back(std::move(outSec));
     }
 
-    if (!anyVert || frame.sections.empty())
+    if (!anyVert || outFrame.sections.empty())
+    {
+        return false;
+    }
+    for (int a = 0; a < 3; ++a)
+    {
+        outFrame.center[a] = 0.5f * (boundsMin[a] + boundsMax[a]);
+    }
+    const float dx = boundsMax[0] - boundsMin[0];
+    const float dy = boundsMax[1] - boundsMin[1];
+    const float dz = boundsMax[2] - boundsMin[2];
+    outFrame.radius = std::max(1.0f, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
+    return true;
+}
+
+void AppendD3PreviewSkinPresets(const EditorAssetSource &assets,
+                                const std::shared_ptr<const D3MaterialLibrary> &matLib,
+                                const std::shared_ptr<const D3DeclLibrary> &declLib,
+                                const std::unordered_set<std::string> &uniqueMats,
+                                std::unordered_map<std::string, size_t> &texIndexByMat,
+                                EditorPreviewModel &outModel)
+{
+    if (!declLib || outModel.frames.empty())
+    {
+        return;
+    }
+    const std::vector<const D3SkinDecl *> skins =
+        declLib->FindSkinsMatchingMaterials(outModel.path, uniqueMats);
+    if (skins.empty())
+    {
+        return;
+    }
+    EditorPreviewModelSkinPreset defPreset;
+    defPreset.name = "default";
+    outModel.skinPresets.push_back(std::move(defPreset));
+
+    const auto &sections = outModel.frames[0].sections;
+    for (const D3SkinDecl *skin : skins)
+    {
+        EditorPreviewModelSkinPreset preset;
+        preset.name = skin->name;
+        for (const EditorPreviewModelSection &sec : sections)
+        {
+            const std::string remapped =
+                declLib->RemapSkinMaterial(skin->name, sec.materialName);
+            if (remapped.empty())
+            {
+                continue;
+            }
+            const D3MaterialDef remDef = matLib ? matLib->ResolveOrImplicit(remapped)
+                                                : D3MaterialDef{ remapped, remapped };
+            if (remDef.IsHelperNoDraw() || IsDoom3ToolNoDrawMaterialName(remDef.name))
+            {
+                outModel.hiddenMaterials.insert(ToLowerAscii(remDef.name));
+                preset.surfaceMaterials[ToLowerAscii(sec.surfaceName)] = remDef.name;
+                continue;
+            }
+            if (texIndexByMat.find(remDef.name) == texIndexByMat.end())
+            {
+                EditorTexture tex;
+                BuildD3EditorTexture(&assets, remDef, tex);
+                const size_t newIdx = outModel.surfaceTextures.size();
+                outModel.surfaceTextures.push_back(std::move(tex));
+                texIndexByMat.emplace(remDef.name, newIdx);
+            }
+            preset.surfaceMaterials[ToLowerAscii(sec.surfaceName)] = remDef.name;
+        }
+        outModel.skinPresets.push_back(std::move(preset));
+    }
+}
+
+void AppendD3PreviewMd5Animations(const D3ParsedMd5Rig &rig,
+                                  const EditorAssetSource &assets,
+                                  const std::shared_ptr<const D3MaterialLibrary> &matLib,
+                                  const std::shared_ptr<const D3DeclLibrary> &declLib,
+                                  const std::unordered_map<std::string, size_t> &texIndexByMat,
+                                  EditorPreviewModel &outModel)
+{
+    if (!declLib || rig.joints.empty() || rig.meshes.empty())
+    {
+        return;
+    }
+    const std::vector<D3ModelDecl> decls = declLib->FindModelDeclsForMesh(rig.path);
+    if (decls.empty())
+    {
+        return;
+    }
+
+    constexpr size_t kMaxAnimClips = 24u;
+    constexpr size_t kMaxAnimFrames = 120u;
+    std::unordered_set<std::string> seenPaths;
+    std::vector<D3ModelAnimDecl> animList;
+    for (const D3ModelDecl &d : decls)
+    {
+        for (const D3ModelAnimDecl &a : d.anims)
+        {
+            if (animList.size() >= kMaxAnimClips)
+            {
+                break;
+            }
+            if (seenPaths.insert(a.path).second)
+            {
+                animList.push_back(a);
+            }
+        }
+        if (animList.size() >= kMaxAnimClips)
+        {
+            break;
+        }
+    }
+    if (animList.empty())
+    {
+        return;
+    }
+
+    outModel.frames[0].name = "bind_pose";
+    std::vector<D3Md5Joint> poseJoints;
+
+    for (const D3ModelAnimDecl &animDecl : animList)
+    {
+        D3Md5Anim anim;
+        std::string animErr;
+        if (!LoadD3Md5AnimFromAssets(&assets, animDecl.path, anim, animErr) ||
+            anim.frames.empty() || anim.hierarchy.size() != rig.joints.size())
+        {
+            continue;
+        }
+
+        EditorPreviewModelFrame clipFrame;
+        clipFrame.name = animDecl.alias;
+        const float stepSeconds = 1.0f / std::max(1.0f, anim.frameRate);
+        const size_t frameCount = std::min(anim.frames.size(), kMaxAnimFrames);
+        clipFrame.groupPoses.reserve(frameCount);
+
+        for (size_t fi = 0u; fi < frameCount; ++fi)
+        {
+            EvaluateMd5AnimFrame(anim, fi, poseJoints);
+            D3ParsedModel posedModel;
+            posedModel.path = rig.path;
+            for (size_t mi = 0u; mi < rig.meshes.size(); ++mi)
+            {
+                D3Md5Mesh meshCopy = rig.meshes[mi];
+                FinalizeMd5MeshSection(poseJoints, mi, meshCopy, posedModel);
+            }
+
+            EditorPreviewModelGroupPose gp;
+            gp.name = animDecl.alias + "_" + std::to_string(fi);
+            gp.intervalSeconds = stepSeconds;
+            CopyJointPoseFromMd5Joints(poseJoints, gp.joints);
+
+            float boundsMin[3] = { 1e30f, 1e30f, 1e30f };
+            float boundsMax[3] = { -1e30f, -1e30f, -1e30f };
+            bool anyVert = false;
+            for (const D3ParsedModelSection &sec : posedModel.sections)
+            {
+                if (sec.vertices.empty() || sec.indices.empty())
+                {
+                    continue;
+                }
+                const D3MaterialDef matDef =
+                    matLib ? matLib->ResolveOrImplicit(sec.materialName)
+                           : D3MaterialDef{ sec.materialName, sec.materialName };
+                if (matDef.IsHelperNoDraw())
+                {
+                    continue;
+                }
+                EditorPreviewModelSection outSec;
+                outSec.surfaceName = sec.surfaceName;
+                outSec.materialName = matDef.name;
+                outSec.shaderName = matDef.name;
+                outSec.alphaTested = matDef.hasAlphaTest || matDef.IsLitDiffuseCutoutDecal();
+                outSec.twoSided = matDef.twoSided;
+                outSec.isNonTracedOverlay = matDef.IsOverlayOnly();
+                outSec.tracedBase = !outSec.isNonTracedOverlay;
+                outSec.vertices = sec.vertices;
+                outSec.indices = sec.indices;
+                if (matDef.twoSided)
+                {
+                    AppendTwoSidedBackfaces(outSec.vertices, outSec.indices);
+                }
+                const uint32_t baseVert = static_cast<uint32_t>(gp.vertices.size());
+                for (const QrVertex &v : outSec.vertices)
+                {
+                    gp.vertices.push_back(v);
+                    anyVert = true;
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        boundsMin[a] = std::min(boundsMin[a], v.position[a]);
+                        boundsMax[a] = std::max(boundsMax[a], v.position[a]);
+                    }
+                }
+                for (uint32_t idx : outSec.indices)
+                {
+                    gp.indices.push_back(baseVert + idx);
+                }
+                const auto texIt = texIndexByMat.find(matDef.name);
+                const EditorTexture *cachedTex =
+                    (texIt != texIndexByMat.end()) ? &outModel.surfaceTextures[texIt->second]
+                                                   : nullptr;
+                PopulatePreviewSectionOverlay(assets, matDef, cachedTex, outSec);
+                gp.sections.push_back(std::move(outSec));
+            }
+            if (!anyVert || gp.sections.empty())
+            {
+                continue;
+            }
+            for (int a = 0; a < 3; ++a)
+            {
+                gp.center[a] = 0.5f * (boundsMin[a] + boundsMax[a]);
+            }
+            const float dx = boundsMax[0] - boundsMin[0];
+            const float dy = boundsMax[1] - boundsMin[1];
+            const float dz = boundsMax[2] - boundsMin[2];
+            gp.radius = std::max(1.0f, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
+            if (clipFrame.sections.empty())
+            {
+                clipFrame.vertices = gp.vertices;
+                clipFrame.indices = gp.indices;
+                clipFrame.sections = gp.sections;
+                clipFrame.joints = gp.joints;
+                std::memcpy(clipFrame.center, gp.center, sizeof(clipFrame.center));
+                clipFrame.radius = gp.radius;
+            }
+            clipFrame.groupPoses.push_back(std::move(gp));
+        }
+
+        if (!clipFrame.groupPoses.empty())
+        {
+            outModel.frames.push_back(std::move(clipFrame));
+        }
+    }
+}
+
+} // namespace
+
+bool LoadD3Md5AnimMemory(const char *data, size_t size, const std::string &path,
+                         D3Md5Anim &outAnim, std::string &outError)
+{
+    outAnim = D3Md5Anim{};
+    outAnim.path = path;
+    if (data == nullptr || size == 0u)
+    {
+        outError = "MD5Anim buffer is empty";
+        return false;
+    }
+
+    AseLexer lex(data, size, true);
+    std::string tok;
+    if (!lex.NextToken(tok) || tok != "MD5Version")
+    {
+        outError = "Not a Doom 3 .md5anim file";
+        return false;
+    }
+    const int version = lex.NextInt(0);
+    if (version != 10)
+    {
+        outError = "Unsupported MD5Anim version: " + std::to_string(version);
+        return false;
+    }
+
+    int numFrames = 0;
+    while (lex.NextToken(tok))
+    {
+        if (tok == "commandline")
+        {
+            std::string dummy;
+            lex.NextToken(dummy);
+        }
+        else if (tok == "numFrames")
+        {
+            numFrames = std::max(0, lex.NextInt(0));
+            outAnim.frames.resize(static_cast<size_t>(std::min(numFrames, 120)));
+        }
+        else if (tok == "numJoints")
+        {
+            (void)lex.NextInt(0);
+        }
+        else if (tok == "frameRate")
+        {
+            outAnim.frameRate = std::max(1.0f, lex.NextFloat(24.0f));
+        }
+        else if (tok == "numAnimatedComponents")
+        {
+            outAnim.numAnimatedComponents = static_cast<uint32_t>(std::max(0, lex.NextInt(0)));
+        }
+        else if (tok == "hierarchy")
+        {
+            if (!ParseMd5HierarchyBlock(lex, outAnim.hierarchy))
+            {
+                outError = "Failed parsing hierarchy block in " + path;
+                return false;
+            }
+        }
+        else if (tok == "bounds")
+        {
+            if (!SkipMd5AnimBlock(lex))
+            {
+                outError = "Failed skipping bounds block in " + path;
+                return false;
+            }
+        }
+        else if (tok == "baseframe")
+        {
+            if (!ParseMd5BaseframeBlock(lex, outAnim.hierarchy))
+            {
+                outError = "Failed parsing baseframe block in " + path;
+                return false;
+            }
+        }
+        else if (tok == "frame")
+        {
+            const int fIdx = lex.NextInt(-1);
+            if (!ExpectToken(lex, "{"))
+            {
+                outError = "Failed parsing frame block in " + path;
+                return false;
+            }
+            std::vector<float> vals;
+            vals.reserve(outAnim.numAnimatedComponents);
+            std::string vTok;
+            while (lex.NextToken(vTok))
+            {
+                if (vTok == "}")
+                {
+                    break;
+                }
+                vals.push_back(std::strtof(vTok.c_str(), nullptr));
+            }
+            if (fIdx >= 0 && static_cast<size_t>(fIdx) < outAnim.frames.size())
+            {
+                outAnim.frames[static_cast<size_t>(fIdx)] = std::move(vals);
+            }
+        }
+    }
+
+    if (outAnim.hierarchy.empty() || outAnim.frames.empty())
+    {
+        outError = "MD5Anim has no hierarchy or frames: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool LoadD3Md5AnimFromAssets(const EditorAssetSource *assets, const std::string &animPath,
+                             D3Md5Anim &outAnim, std::string &outError)
+{
+    if (assets == nullptr)
+    {
+        outError = "No asset source mounted";
+        return false;
+    }
+    const std::string norm = NormalizeEditorAssetPath(animPath);
+    std::vector<uint8_t> bytes;
+    if (!assets->ReadFile(norm, bytes) || bytes.empty())
+    {
+        outError = "Missing .md5anim asset: " + norm;
+        return false;
+    }
+    return LoadD3Md5AnimMemory(reinterpret_cast<const char *>(bytes.data()), bytes.size(), norm,
+                               outAnim, outError);
+}
+
+bool LoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource &assets,
+                        EditorPreviewModel &outModel, std::string &outError)
+{
+    const std::string norm = NormalizeEditorAssetPath(modelPath);
+    D3ParsedModel parsed;
+    D3ParsedMd5Rig rig;
+    bool hasRig = false;
+    if (EndsWithInsensitive(norm, ".md5mesh"))
+    {
+        std::vector<uint8_t> bytes;
+        if (!assets.ReadFile(norm, bytes) || bytes.empty())
+        {
+            outError = "Missing Doom 3 model asset: " + norm;
+            return false;
+        }
+        if (!LoadD3Md5MeshMemory(reinterpret_cast<const char *>(bytes.data()), bytes.size(), norm,
+                                 parsed, &rig, outError))
+        {
+            return false;
+        }
+        hasRig = !rig.joints.empty() && !rig.meshes.empty();
+    }
+    else if (!LoadD3ModelFromAssets(&assets, norm, parsed, outError))
+    {
+        return false;
+    }
+
+    const std::shared_ptr<const D3MaterialLibrary> matLib = GetCachedD3MaterialLibrary(&assets);
+    const std::shared_ptr<const D3DeclLibrary> declLib = GetCachedD3DeclLibrary(&assets);
+
+    outModel = EditorPreviewModel{};
+    outModel.path = parsed.path;
+
+    EditorPreviewModelFrame frame;
+    frame.name = "frame0";
+    if (hasRig)
+    {
+        CopyJointPoseFromMd5Joints(rig.joints, frame.joints);
+    }
+
+    std::unordered_map<std::string, size_t> texIndexByMat;
+    std::unordered_set<std::string> uniqueMats;
+    if (!BuildPreviewFrameFromParsedModel(parsed, assets, matLib, texIndexByMat, outModel, frame,
+                                          uniqueMats))
     {
         outError = "Doom 3 model has no visible surfaces: " + parsed.path;
         return false;
     }
 
-    for (int a = 0; a < 3; ++a)
-    {
-        frame.center[a] = 0.5f * (boundsMin[a] + boundsMax[a]);
-    }
-    const float dx = boundsMax[0] - boundsMin[0];
-    const float dy = boundsMax[1] - boundsMin[1];
-    const float dz = boundsMax[2] - boundsMin[2];
-    frame.radius = std::max(1.0f, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
-
-    outModel.hasMultiSections = (frame.sections.size() > 1u);
     outModel.frames.push_back(std::move(frame));
+    AppendD3PreviewSkinPresets(assets, matLib, declLib, uniqueMats, texIndexByMat, outModel);
+    if (hasRig)
+    {
+        AppendD3PreviewMd5Animations(rig, assets, matLib, declLib, texIndexByMat, outModel);
+    }
+    outModel.hasMultiSections = !outModel.frames[0].sections.empty();
     return true;
 }

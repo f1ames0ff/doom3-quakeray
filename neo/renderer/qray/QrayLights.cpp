@@ -22,6 +22,7 @@
 #include <qray/qray.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -45,6 +46,205 @@ float g_uploadedParallelToSun[3] = { 0.0f, 0.0f, 1.0f };
 float g_uploadedParallelRgb[3] = { 0.0f, 0.0f, 0.0f };
 D3FpvShadowIgnoreCandidate g_fpvShadowIgnore{};
 std::unordered_map<const idMaterial *, float> g_lightTransmittanceCache;
+
+struct LiveLightHandleKey
+{
+    const idRenderWorldLocal *world = nullptr;
+    int handle = -1;
+
+    bool operator==(const LiveLightHandleKey &other) const
+    {
+        return world == other.world && handle == other.handle;
+    }
+};
+
+struct LiveLightHandleKeyHash
+{
+    size_t operator()(const LiveLightHandleKey &k) const noexcept
+    {
+        return std::hash<const void *>{}(k.world) ^
+               (std::hash<int>{}(k.handle) * 0x9e3779b97f4a7c15ull);
+    }
+};
+
+std::unordered_map<LiveLightHandleKey, size_t, LiveLightHandleKeyHash> g_liveLightToSpawnDesc;
+std::unordered_set<size_t> g_claimedSpawnDescs;
+
+std::string LowercaseLightName(const char *raw)
+{
+    std::string out = raw ? raw : "";
+    for (char &ch : out)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+size_t FindSpawnDescByPrelightName(const std::vector<D3MapLightSpawnDesc> &descs,
+                                   const idRenderModel *prelightModel)
+{
+    if (!prelightModel || !prelightModel->Name())
+    {
+        return SIZE_MAX;
+    }
+    const std::string nameLower = LowercaseLightName(prelightModel->Name());
+    static constexpr const char kPrelightPrefix[] = "_prelight_";
+    if (nameLower.rfind(kPrelightPrefix, 0u) != 0u)
+    {
+        return SIZE_MAX;
+    }
+    const std::string entName = nameLower.substr(sizeof(kPrelightPrefix) - 1u);
+    for (size_t i = 0u; i < descs.size(); ++i)
+    {
+        if (!descs[i].entityName.empty() &&
+            LowercaseLightName(descs[i].entityName.c_str()) == entName)
+        {
+            return i;
+        }
+    }
+    return SIZE_MAX;
+}
+
+size_t FindBestUnclaimedSpawnDesc(const std::vector<D3MapLightSpawnDesc> &descs,
+                                  const renderLight_t &parms)
+{
+    const idVec3 effOrigin = parms.origin + parms.axis * parms.lightCenter;
+    const float radiusAvg =
+        (std::fabs(parms.lightRadius.x) + std::fabs(parms.lightRadius.y) +
+         std::fabs(parms.lightRadius.z)) /
+        3.0f;
+    size_t bestIdx = SIZE_MAX;
+    float bestScore = 1.0e30f;
+    for (size_t i = 0u; i < descs.size(); ++i)
+    {
+        if (g_claimedSpawnDescs.count(i) != 0u)
+        {
+            continue;
+        }
+        const D3MapLightSpawnDesc &d = descs[i];
+        const float dx0 = parms.origin.x - d.origin[0];
+        const float dy0 = parms.origin.y - d.origin[1];
+        const float dz0 = parms.origin.z - d.origin[2];
+        const float d0Sq = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+
+        const float effSpawnX = d.origin[0] + (d.hasOffset ? d.offset[0] : 0.0f);
+        const float effSpawnY = d.origin[1] + (d.hasOffset ? d.offset[1] : 0.0f);
+        const float effSpawnZ = d.origin[2] + (d.hasOffset ? d.offset[2] : 0.0f);
+        const float dx1 = effOrigin.x - effSpawnX;
+        const float dy1 = effOrigin.y - effSpawnY;
+        const float dz1 = effOrigin.z - effSpawnZ;
+        const float d1Sq = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+
+        const float minDistSq = std::min(d0Sq, d1Sq);
+        if (minDistSq > 16.0f) // 4.0 units
+        {
+            continue;
+        }
+        if (parms.pointLight)
+        {
+            const float rDiff = std::fabs(radiusAvg - d.radiusAvg) / std::max(16.0f, d.radiusAvg);
+            if (rDiff > 0.35f)
+            {
+                continue;
+            }
+            const float score = minDistSq + rDiff * 4.0f;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestIdx = i;
+            }
+        }
+        else if (minDistSq < bestScore)
+        {
+            bestScore = minDistSq;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+idMat3 BuildIdMat3FromD3RowBasis(const float rowRot[3][3])
+{
+    return idMat3(idVec3(rowRot[0][0], rowRot[0][1], rowRot[0][2]),
+                  idVec3(rowRot[1][0], rowRot[1][1], rowRot[1][2]),
+                  idVec3(rowRot[2][0], rowRot[2][1], rowRot[2][2]));
+}
+
+bool TryUploadAuthoredDynamicLight(QrInstance inst, const idRenderLightLocal *lightDef,
+                                   const D3MapLightSpawnDesc &desc, const EditorLight &authored,
+                                   const idVec3 &liveOrigin, const float liveRgb[3],
+                                   float lightCullDist, float camDist,
+                                   std::vector<uint64_t> &reachIds,
+                                   std::vector<float> &reachMeters, uint32_t &ioKeptCount)
+{
+    if (!authored.enabled)
+    {
+        return true; // Matched dynamic authored light explicitly disabled (e.g. DTAL bulb mode).
+    }
+    const float livePeak = std::max({ liveRgb[0], liveRgb[1], liveRgb[2] });
+    if (livePeak < 1.0e-4f)
+    {
+        return true; // Lamp is broken / turned off -> stay dark.
+    }
+    const float basePeak = std::max(1.0e-4f, desc.colorPeak);
+    const float liveRatio = std::clamp(livePeak / basePeak, 0.0f, 8.0f);
+    const float maxReachUnits = lightDef->parms.pointLight
+                                    ? std::max({
+                                          std::fabs(lightDef->parms.lightRadius.x),
+                                          std::fabs(lightDef->parms.lightRadius.y),
+                                          std::fabs(lightDef->parms.lightRadius.z),
+                                          32.0f,
+                                      })
+                                    : std::max(64.0f, lightDef->parms.target.Length());
+    const float fade = ComputeD3RadialFade(camDist, maxReachUnits, lightCullDist);
+    if (fade <= 0.0f)
+    {
+        return true;
+    }
+
+    EditorLight liveLight = authored;
+    liveLight.hasOffset = false;
+    liveLight.offset[0] = liveLight.offset[1] = liveLight.offset[2] = 0.0f;
+    const idMat3 spawnAxis = BuildIdMat3FromD3RowBasis(desc.spawnRot);
+    const idMat3 deltaAxis = lightDef->parms.axis * spawnAxis.Transpose();
+    if (authored.hasOffset)
+    {
+        const idVec3 worldOff =
+            deltaAxis * idVec3(authored.offset[0], authored.offset[1], authored.offset[2]);
+        liveLight.position[0] = lightDef->parms.origin.x + worldOff.x;
+        liveLight.position[1] = lightDef->parms.origin.y + worldOff.y;
+        liveLight.position[2] = lightDef->parms.origin.z + worldOff.z;
+    }
+    else
+    {
+        liveLight.position[0] = liveOrigin.x;
+        liveLight.position[1] = liveOrigin.y;
+        liveLight.position[2] = liveOrigin.z;
+    }
+    if (authored.spot)
+    {
+        idVec3 dir = deltaAxis *
+                     idVec3(authored.direction[0], authored.direction[1], authored.direction[2]);
+        if (dir.Normalize() > 1.0e-6f)
+        {
+            liveLight.direction[0] = dir.x;
+            liveLight.direction[1] = dir.y;
+            liveLight.direction[2] = dir.z;
+        }
+    }
+
+    const float globalScale = ComputeEditorGlobalLightScale(QrayScene_GetRuntime().settings);
+    const uint64_t uid =
+        0x5200000000000000ull | static_cast<uint64_t>(static_cast<uint32_t>(lightDef->index));
+    if (EditorSceneRuntime::UploadSingleLight(inst, liveLight, uid,
+                                              liveRatio * globalScale * fade) == QR_SUCCESS)
+    {
+        ++ioKeptCount;
+        reachIds.push_back(uid);
+        reachMeters.push_back((maxReachUnits / kEditorUnitsPerMeter) * 1.15f);
+    }
+    return true;
+}
 
 float GetLightShaderTransmittance(const idMaterial *lightShader)
 {
@@ -672,6 +872,42 @@ void QrayLights_UploadView(const struct viewDef_s *vd,
                  parms.lightId != 0);
             if (!isViewOrWeaponLight)
             {
+                const std::vector<D3MapLightSpawnDesc> &spawnDescs =
+                    QrayScene_GetMapLightSpawnDescs();
+                size_t descIdx = SIZE_MAX;
+                if (const auto bindIt = g_liveLightToSpawnDesc.find(
+                        LiveLightHandleKey{ vd->renderWorld, lightDef->index });
+                    bindIt != g_liveLightToSpawnDesc.end())
+                {
+                    descIdx = bindIt->second;
+                }
+                else
+                {
+                    descIdx = FindSpawnDescByPrelightName(spawnDescs, parms.prelightModel);
+                }
+
+                if (descIdx < spawnDescs.size())
+                {
+                    const D3MapLightSpawnDesc &desc = spawnDescs[descIdx];
+                    const EditorLight *authored =
+                        QrayScene_FindAuthoredLightByEntityName(desc.entityName);
+                    if (authored == nullptr)
+                    {
+                        // User deleted this map light in qray.lights.yaml.
+                        continue;
+                    }
+                    if (!authored->dynamicEntity)
+                    {
+                        // Static authored light already uploaded by QrayScene_UploadAuthoredLights.
+                        continue;
+                    }
+                    const float camDist = (origin - vd->renderView.vieworg).Length();
+                    TryUploadAuthoredDynamicLight(inst, lightDef, desc, *authored, origin, rgb,
+                                                  lightCullDist, camDist, reachIds, reachMeters,
+                                                  g_lastUploadedLights);
+                    continue;
+                }
+
                 const float effPos[3] = { origin.x, origin.y, origin.z };
                 const float rawPos[3] = { parms.origin.x, parms.origin.y, parms.origin.z };
                 if (parms.prelightModel != nullptr ||
@@ -813,6 +1049,57 @@ void QrayLights_UploadView(const struct viewDef_s *vd,
                                  static_cast<uint32_t>(reachIds.size()));
 }
 
+void QrayLights_OnAddLightDef(const idRenderWorldLocal *world, int lightHandle,
+                              const renderLight_t &parms)
+{
+    if (!world || lightHandle < 0)
+    {
+        return;
+    }
+    const bool isViewOrWeaponLight =
+        (parms.allowLightInViewID != 0 || parms.suppressLightInViewID != 0 || parms.lightId != 0);
+    if (isViewOrWeaponLight || parms.parallel)
+    {
+        return;
+    }
+    const std::vector<D3MapLightSpawnDesc> &descs = QrayScene_GetMapLightSpawnDescs();
+    if (descs.empty())
+    {
+        return;
+    }
+    const LiveLightHandleKey key{ world, lightHandle };
+    if (const auto old = g_liveLightToSpawnDesc.find(key); old != g_liveLightToSpawnDesc.end())
+    {
+        g_claimedSpawnDescs.erase(old->second);
+        g_liveLightToSpawnDesc.erase(old);
+    }
+    size_t idx = FindSpawnDescByPrelightName(descs, parms.prelightModel);
+    if (idx == SIZE_MAX)
+    {
+        idx = FindBestUnclaimedSpawnDesc(descs, parms);
+    }
+    if (idx != SIZE_MAX)
+    {
+        g_liveLightToSpawnDesc.emplace(key, idx);
+        g_claimedSpawnDescs.insert(idx);
+    }
+}
+
+void QrayLights_OnFreeLightDef(const idRenderWorldLocal *world, int lightHandle)
+{
+    if (!world || lightHandle < 0)
+    {
+        return;
+    }
+    const LiveLightHandleKey key{ world, lightHandle };
+    const auto it = g_liveLightToSpawnDesc.find(key);
+    if (it != g_liveLightToSpawnDesc.end())
+    {
+        g_claimedSpawnDescs.erase(it->second);
+        g_liveLightToSpawnDesc.erase(it);
+    }
+}
+
 void QrayLights_Reset(void)
 {
     g_lastUploadedLights = 0;
@@ -824,6 +1111,8 @@ void QrayLights_Reset(void)
     g_uploadedParallelToSun[2] = 1.0f;
     g_uploadedParallelRgb[0] = g_uploadedParallelRgb[1] = g_uploadedParallelRgb[2] = 0.0f;
     g_fpvShadowIgnore = {};
+    g_liveLightToSpawnDesc.clear();
+    g_claimedSpawnDescs.clear();
 }
 
 uint32_t QrayLights_GetLastUploadedLights(void)

@@ -5,15 +5,20 @@
 #include <vector>
 
 class idCVar;
+class idRenderWorldLocal;
 struct D3CullingStats;
+struct renderLight_s;
+typedef struct renderLight_s renderLight_t;
 struct viewDef_s;
 
 extern idCVar r_qrayLightScale;
 
 // Translates live Doom 3 viewLights (point, projected spotlight, parallel directional)
-// Translates live Doom 3 viewLights (point, projected spotlight, parallel directional)
 // into QuakeRay LightGrid / ReSTIR uploads with stable uniqueIDs and unified reach overrides,
 // and Doom 3 fogLight volumes into metric QrFogVolume uploads via qrSetFogVolumes.
+void QrayLights_OnAddLightDef(const idRenderWorldLocal *world, int lightHandle,
+                              const renderLight_t &parms);
+void QrayLights_OnFreeLightDef(const idRenderWorldLocal *world, int lightHandle);
 void QrayLights_UploadView(const struct viewDef_s *vd,
                            std::vector<uint64_t> *sharedReachIds = nullptr,
                            std::vector<float> *sharedReachMeters = nullptr,

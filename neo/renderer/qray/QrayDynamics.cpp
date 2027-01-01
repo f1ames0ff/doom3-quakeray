@@ -271,6 +271,49 @@ bool IsFallbackTranslucentGlassName(const std::string &normName)
     return ContainsAsciiLower(normName, "glass") || ContainsAsciiLower(normName, "window");
 }
 
+bool AuthoredOverridePromotesDynamicSurface(const std::string &normName,
+                                           QrGeometryPassThroughType &outPassThrough)
+{
+    EditorMaterialParams authored;
+    const bool hasAuthored = QrayScene_GetAuthoredMaterialOverride(normName, authored);
+    const bool hasDtal = QrayScene_MaterialUsesAuthoredDtal(normName);
+    if (!hasAuthored && !hasDtal)
+    {
+        return false;
+    }
+    if (hasAuthored)
+    {
+        if (authored.type == EditorMaterialType::Glass)
+        {
+            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
+            return true;
+        }
+        if (authored.mirror)
+        {
+            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR;
+            return true;
+        }
+        if (authored.type == EditorMaterialType::Water)
+        {
+            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+            return true;
+        }
+        if (authored.luma || authored.emissiveEnabled || !authored.emissiveBlocks.empty() ||
+            !authored.baseTexture.empty() || !authored.normalTexture.empty() ||
+            !authored.heightTexture.empty() || !authored.glossTexture.empty())
+        {
+            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+            return true;
+        }
+    }
+    if (hasDtal)
+    {
+        outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        return true;
+    }
+    return false;
+}
+
 QrGeometryPassThroughType ClassifyDynamicPassThrough(const idMaterial *mat,
                                                       const D3MaterialDef *d3Def,
                                                       const std::string &normName,
@@ -284,6 +327,9 @@ QrGeometryPassThroughType ClassifyDynamicPassThrough(const idMaterial *mat,
         return QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
     }
 
+    QrGeometryPassThroughType authoredPt = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    const bool authoredOverride = AuthoredOverridePromotesDynamicSurface(normName, authoredPt);
+
     if (d3Def)
     {
         if (d3Def->IsHelperNoDraw())
@@ -291,7 +337,11 @@ QrGeometryPassThroughType ClassifyDynamicPassThrough(const idMaterial *mat,
             outShouldSkipAsOverlay = true;
             return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
         }
-        if (d3Def->isLightFixtureNoShadow && !QrayScene_MaterialUsesAuthoredDtal(normName))
+        if (authoredOverride && authoredPt != QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
+        {
+            return authoredPt;
+        }
+        if (d3Def->isLightFixtureNoShadow && !authoredOverride)
         {
             outShouldSkipAsOverlay = true;
             return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
@@ -312,11 +362,15 @@ QrGeometryPassThroughType ClassifyDynamicPassThrough(const idMaterial *mat,
         {
             return QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
         }
-        if (d3Def->IsOverlayOnly())
+        if (d3Def->IsOverlayOnly() && !authoredOverride)
         {
             outShouldSkipAsOverlay = true;
             return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
         }
+    }
+    else if (authoredOverride && authoredPt != QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
+    {
+        return authoredPt;
     }
 
     const materialCoverage_t cov = mat->Coverage();
@@ -328,6 +382,10 @@ QrGeometryPassThroughType ClassifyDynamicPassThrough(const idMaterial *mat,
     }
     if (cov == MC_TRANSLUCENT)
     {
+        if (authoredOverride)
+        {
+            return authoredPt;
+        }
         if (ContainsAsciiLower(normName, "/water") || ContainsAsciiLower(normName, "slime"))
         {
             return QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
@@ -566,7 +624,7 @@ QrMaterial CreateDynamicPbrMaterial(QrInstance inst, EditorAssetSource &assets,
 
 bool ShouldSuppressColoredEmission(const D3MaterialDef *def, const idRenderEntityLocal *entDef)
 {
-    if (!def || def->emissiveMap.empty() || !entDef)
+    if (!def || !entDef)
     {
         return false;
     }

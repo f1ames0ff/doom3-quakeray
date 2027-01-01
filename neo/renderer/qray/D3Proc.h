@@ -136,6 +136,27 @@ bool ExtractD3ProcStaticMapLightOriginsMemory(const std::vector<uint8_t> &bytes,
                                              const EditorSceneLoadOptions &options,
                                              std::vector<std::array<float, 3>> &outOrigins);
 
+struct D3MapLightSpawnDesc
+{
+    std::string entityName;
+    std::string className;
+    float origin[3] = { 0.0f, 0.0f, 0.0f };
+    float offset[3] = { 0.0f, 0.0f, 0.0f };
+    bool hasOffset = false;
+    // Row-major Doom 3 idMat3 convention (rows = local X, Y, Z basis axes in world space).
+    float spawnRot[3][3] = { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } };
+    float radiusAvg = 300.0f;
+    float colorPeak = 1.0f;
+    bool dynamicEntity = false;
+    bool startOff = false;
+    bool hidden = false;
+};
+
+bool ExtractD3MapLightSpawnDescsMemory(const std::vector<uint8_t> &bytes,
+                                      const std::string &sourceName,
+                                      const EditorSceneLoadOptions &options,
+                                      std::vector<D3MapLightSpawnDesc> &outDescs);
+
 struct D3BakedStaticEntity
 {
     std::string normalizedModel;
