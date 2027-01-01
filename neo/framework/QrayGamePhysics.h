@@ -35,7 +35,7 @@ along with Doom 3 Source Code.  If not, see <http://www.gnu.org/licenses/>.
 ===============================================================================
 */
 
-const int QRAY_GAME_PHYSICS_API_VERSION = 7;
+const int QRAY_GAME_PHYSICS_API_VERSION = 8;
 
 const int QRAY_MAX_RETIRED_ENTS = 16;
 const int QRAY_MAX_SEVER_POS = 16;
@@ -207,6 +207,10 @@ typedef struct qrayGamePhysics_s {
 	int		(*IsRagdollPartSevered)( int entnum, const char *boneName );
 	int		(*IsDeathAnimName)( const char *animName );
 	void	(*SyncLiquidVolumes)( const qrayGameLiquidBox_t *boxes, int count );
+	void	(*ClearDynamic)( void );
+	int		(*SaveState)( uint8_t **outData, int *outSize );
+	void	(*FreeSavedState)( uint8_t *data );
+	int		(*RestoreState)( const uint8_t *data, int size );
 } qrayGamePhysics_t;
 
 #endif /* !__QRAY_GAME_PHYSICS_H__ */

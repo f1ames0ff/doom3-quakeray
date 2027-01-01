@@ -182,6 +182,7 @@ public:
 	void					SetCombatContents( bool enable );
 	virtual void			LinkCombat( void );
 	virtual void			UnlinkCombat( void );
+	virtual void			SyncQrayPostRestore( void );
 
 	int						BodyForClipModelId( int id ) const;
 
@@ -321,6 +322,7 @@ public:
 
 	virtual void			LinkCombat( void );
 	virtual void			UnlinkCombat( void );
+	virtual void			SyncQrayPostRestore( void );
 
 protected:
 	virtual void			Gib( const idVec3 &dir, const char *damageDefName );

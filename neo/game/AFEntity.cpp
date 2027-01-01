@@ -580,9 +580,25 @@ void idAFEntity_Base::Restore( idRestoreGame *savefile ) {
 	savefile->ReadVec3( spawnOrigin );
 	savefile->ReadMat3( spawnAxis );
 	savefile->ReadInt( nextSoundTime );
-	LinkCombat();
 
 	af.Restore( savefile );
+	LinkCombat();
+}
+
+/*
+================
+idAFEntity_Base::SyncQrayPostRestore
+================
+*/
+void idAFEntity_Base::SyncQrayPostRestore( void ) {
+	if ( !af.IsQrayActive() ) {
+		return;
+	}
+	ClearQrayCorpseOverlays();
+	UnlinkCombat();
+	if ( af.IsQrayFullDismembered() && !IsHidden() ) {
+		Hide();
+	}
 }
 
 /*
@@ -1593,6 +1609,31 @@ void idAFEntity_WithAttachedHead::ClearQrayCorpseOverlays( void ) {
 	idAFEntity_Gibbable::ClearQrayCorpseOverlays();
 	if ( head.GetEntity() ) {
 		head.GetEntity()->ClearQrayCorpseOverlays();
+	}
+}
+
+/*
+================
+idAFEntity_WithAttachedHead::SyncQrayPostRestore
+================
+*/
+void idAFEntity_WithAttachedHead::SyncQrayPostRestore( void ) {
+	idAFEntity_Base::SyncQrayPostRestore();
+	if ( !af.IsQrayActive() ) {
+		return;
+	}
+	idAFAttachment *headEnt = head.GetEntity();
+	if ( !headEnt ) {
+		return;
+	}
+	if ( af.IsQrayFullDismembered() ) {
+		headEnt->Hide();
+	} else {
+		af.UpdateQrayAttachedHead( headEnt, spawnArgs.GetString( "head_joint", "" ) );
+		if ( !headEnt->IsHidden() ) {
+			headEnt->UpdateVisuals();
+			headEnt->Present();
+		}
 	}
 }
 

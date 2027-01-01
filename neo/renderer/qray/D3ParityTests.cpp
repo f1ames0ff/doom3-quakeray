@@ -7620,6 +7620,200 @@ textures/common/nodraw_mat { nodraw }
                "PHYS-RIG: QrayCanonicalizeD3BoneName maps Doom 3 joints to canonical SDK names");
     }
 
+    // --- Host physics snapshot envelope round-trip ---
+    {
+        QrayPhysicsHostSnapshot src;
+        src.nextEntitySkinToken = 42;
+        QraySkinOverrideSnapshot ov1;
+        ov1.token = 7;
+        ov1.entityNum = 123;
+        ov1.skinName = "skins/monsters/zombie/bloody";
+        ov1.customShaderName = "models/monsters/zombie/custom";
+        ov1.origin[0] = 10.5f; ov1.origin[1] = -20.25f; ov1.origin[2] = 30.75f;
+        ov1.axis[0] = 0.0f; ov1.axis[1] = 1.0f; ov1.axis[2] = 0.0f;
+        ov1.axis[3] = -1.0f; ov1.axis[4] = 0.0f; ov1.axis[5] = 0.0f;
+        ov1.axis[6] = 0.0f; ov1.axis[7] = 0.0f; ov1.axis[8] = 1.0f;
+        for (int i = 0; i < 12; ++i)
+        {
+            ov1.shaderParms[i] = static_cast<float>(i) * 0.25f;
+        }
+        ov1.timeGroup = 2;
+        ov1.allowSurfaceInViewID = 3;
+        ov1.suppressSurfaceInViewID = 4;
+        ov1.weaponDepthHack = 1u;
+        src.skinOverrides.push_back(ov1);
+        QraySkinOverrideSnapshot ov2;
+        ov2.token = 19;
+        ov2.entityNum = 200;
+        ov2.skinName = "skins/monsters/imp/burnt";
+        src.skinOverrides.push_back(ov2);
+        src.sdkBlob = { 0x53u, 0x50u, 0x52u, 0x51u, 0x01u, 0x02u, 0x03u, 0xFFu };
+
+        std::vector<uint8_t> packed;
+        Expect(QrayPackPhysicsHostSnapshot(src, packed) && !packed.empty(),
+               "PHYS-SAVE: pack host snapshot succeeds");
+        QrayPhysicsHostSnapshot dst;
+        Expect(QrayUnpackPhysicsHostSnapshot(packed.data(), packed.size(), dst),
+               "PHYS-SAVE: unpack host snapshot succeeds");
+        Expect(dst.nextEntitySkinToken == 42 && dst.skinOverrides.size() == 2u &&
+                   dst.sdkBlob == src.sdkBlob,
+               "PHYS-SAVE: top-level token, override count, and SDK blob round-trip");
+        Expect(dst.skinOverrides[0].token == 7 && dst.skinOverrides[0].entityNum == 123 &&
+                   dst.skinOverrides[0].skinName == ov1.skinName &&
+                   dst.skinOverrides[0].customShaderName == ov1.customShaderName &&
+                   std::fabs(dst.skinOverrides[0].origin[2] - 30.75f) < 1e-6f &&
+                   std::fabs(dst.skinOverrides[0].shaderParms[11] - 2.75f) < 1e-6f &&
+                   dst.skinOverrides[0].timeGroup == 2 &&
+                   dst.skinOverrides[0].allowSurfaceInViewID == 3 &&
+                   dst.skinOverrides[0].suppressSurfaceInViewID == 4 &&
+                   dst.skinOverrides[0].weaponDepthHack == 1u &&
+                   dst.skinOverrides[1].token == 19 &&
+                   dst.skinOverrides[1].skinName == ov2.skinName,
+               "PHYS-SAVE: override fields round-trip accurately");
+
+        QrayPhysicsHostSnapshot emptySrc;
+        std::vector<uint8_t> emptyPacked;
+        QrayPhysicsHostSnapshot emptyDst;
+        Expect(QrayPackPhysicsHostSnapshot(emptySrc, emptyPacked) &&
+                   QrayUnpackPhysicsHostSnapshot(emptyPacked.data(), emptyPacked.size(), emptyDst) &&
+                   emptyDst.skinOverrides.empty() && emptyDst.sdkBlob.empty(),
+               "PHYS-SAVE: empty host snapshot round-trips");
+
+        QrayPhysicsHostSnapshot badDst;
+        Expect(!QrayUnpackPhysicsHostSnapshot(packed.data(), packed.size() / 2u, badDst),
+               "PHYS-SAVE: truncated snapshot rejected");
+        std::vector<uint8_t> badMagic = packed;
+        badMagic[0] ^= 0xFFu;
+        Expect(!QrayUnpackPhysicsHostSnapshot(badMagic.data(), badMagic.size(), badDst),
+               "PHYS-SAVE: bad magic snapshot rejected");
+        std::vector<uint8_t> trailing = packed;
+        trailing.push_back(0x00u);
+        Expect(!QrayUnpackPhysicsHostSnapshot(trailing.data(), trailing.size(), badDst),
+               "PHYS-SAVE: trailing garbage snapshot rejected");
+    }
+
+    // Source-level restore-ordering invariant: idRestoreGame::CallRestore_r runs base-to-derived,
+    // so idAF::Restore() must never invoke virtual Hide() or ClearQrayCorpseOverlays() before
+    // idActor::Restore() (head) and idAI::Restore() (physicsObj.clipModel) complete.
+    {
+        auto stripCppComments = [](const std::string &src) -> std::string {
+            std::string out;
+            out.reserve(src.size());
+            const size_t n = src.size();
+            size_t i = 0u;
+            while (i < n)
+            {
+                if (src[i] == '"' || src[i] == '\'')
+                {
+                    const char quote = src[i];
+                    out.push_back(src[i++]);
+                    while (i < n)
+                    {
+                        const char c = src[i++];
+                        out.push_back(c);
+                        if (c == '\\' && i < n)
+                        {
+                            out.push_back(src[i++]);
+                        }
+                        else if (c == quote)
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (i + 1u < n && src[i] == '/' && src[i + 1u] == '/')
+                {
+                    i += 2u;
+                    while (i < n && src[i] != '\n')
+                    {
+                        ++i;
+                    }
+                    continue;
+                }
+                if (i + 1u < n && src[i] == '/' && src[i + 1u] == '*')
+                {
+                    i += 2u;
+                    while (i + 1u < n && !(src[i] == '*' && src[i + 1u] == '/'))
+                    {
+                        ++i;
+                    }
+                    i = (i + 1u < n) ? (i + 2u) : n;
+                    continue;
+                }
+                out.push_back(src[i++]);
+            }
+            return out;
+        };
+
+        auto readSourceFile = [&](const std::filesystem::path &p) -> std::string {
+            if (!std::filesystem::is_regular_file(p))
+            {
+                return {};
+            }
+            std::ifstream f(p);
+            if (!f.is_open())
+            {
+                return {};
+            }
+            std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            return stripCppComments(text);
+        };
+
+        auto extractFuncBody = [](const std::string &src, const std::string &sig) -> std::string {
+            const size_t pos = src.find(sig);
+            if (pos == std::string::npos)
+            {
+                return {};
+            }
+            const size_t openBrace = src.find('{', pos + sig.size());
+            if (openBrace == std::string::npos)
+            {
+                return {};
+            }
+            int depth = 0;
+            for (size_t i = openBrace; i < src.size(); ++i)
+            {
+                if (src[i] == '{')
+                {
+                    ++depth;
+                }
+                else if (src[i] == '}')
+                {
+                    --depth;
+                    if (depth == 0)
+                    {
+                        return src.substr(openBrace, i - openBrace + 1u);
+                    }
+                }
+            }
+            return {};
+        };
+
+        const std::filesystem::path neoDir =
+            std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+        for (const char *sub : { "game", "d3xp" })
+        {
+            const std::string afSrc = readSourceFile(neoDir / sub / "AF.cpp");
+            const std::string restoreBody = extractFuncBody(afSrc, "void idAF::Restore(");
+            const std::string tag = std::string("PHYS-SAVE (") + sub + "): ";
+            Expect(!restoreBody.empty() && restoreBody.find("qrayFullDismembered") != std::string::npos,
+                   tag + "idAF::Restore body located with qrayFullDismembered handling");
+            Expect(restoreBody.find("->Hide(") == std::string::npos &&
+                       restoreBody.find("ClearQrayCorpseOverlays(") == std::string::npos,
+                   tag + "idAF::Restore defers virtual Hide() and ClearQrayCorpseOverlays()");
+
+            const std::string afEntSrc = readSourceFile(neoDir / sub / "AFEntity.cpp");
+            const std::string syncBody =
+                extractFuncBody(afEntSrc, "void idAFEntity_Base::SyncQrayPostRestore(");
+            Expect(!syncBody.empty() &&
+                       syncBody.find("ClearQrayCorpseOverlays()") != std::string::npos &&
+                       syncBody.find("!IsHidden()") != std::string::npos &&
+                       syncBody.find("Hide()") != std::string::npos,
+                   tag + "SyncQrayPostRestore clears overlays and guards Hide() with !IsHidden()");
+        }
+    }
+
     QR_PhysicsCore_SetWorldMesh(nullptr);
     QR_PhysicsCore_Shutdown();
 }
@@ -9815,6 +10009,9 @@ void TestGpuContractRequirements(const qray::QrayGpuContractInfo &contractInfo,
            "QrayGpuRequirements populates required device extensions");
     Expect(storage.descriptor.requiredNvrhiFeatures.count >= 4u,
            "QrayGpuRequirements populates required NVRHI features");
+    Expect(std::find(storage.nvrhiFeatures.begin(), storage.nvrhiFeatures.end(),
+                     nvrhi::Feature::RayTracingPipeline) == storage.nvrhiFeatures.end(),
+           "QrayGpuRequirements omits RayTracingPipeline for Ray Query SDK");
     Expect(storage.descriptor.requiredFormats.count >= 2u,
            "QrayGpuRequirements populates required image formats");
     Expect(storage.descriptor.queues.graphicsQueueCount == 1u,

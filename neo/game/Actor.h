@@ -148,6 +148,7 @@ public:
 	virtual int				GetDefaultSurfaceType( void ) const;
 	virtual void			ProjectOverlay( const idVec3 &origin, const idVec3 &dir, float size, const char *material );
 	virtual void			ClearQrayCorpseOverlays( void );
+	virtual void			SyncQrayPostRestore( void );
 
 	virtual bool			LoadAF( void );
 	void					SetupBody( void );

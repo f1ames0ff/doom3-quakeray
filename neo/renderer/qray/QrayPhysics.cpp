@@ -30,6 +30,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -233,6 +234,26 @@ int g_cmWaterState = 0; // 0 = unchecked, 1 = model 0 has CONTENTS_WATER, -1 = u
 bool g_wasPhysicsEnabled = true;
 
 bool QrayPointInLiquid(const float posQu[3]);
+void CollectChunkViews(void);
+void BumpChunkFrozenEpoch(void);
+void ResetChunkTrailStates(void);
+void ResetSeverBleedStates(void);
+void ShutdownPhysicsAudioEmitters(void);
+
+void ResetDynamicPhysicsHostState(void)
+{
+    ShutdownPhysicsAudioEmitters();
+    g_activeRagdolls.clear();
+    g_chunkViews.clear();
+    g_entitySkinOverrides.clear();
+    g_nextEntitySkinToken = 1;
+    g_pendingCrushedForGame.clear();
+    ResetChunkTrailStates();
+    ResetSeverBleedStates();
+    BumpChunkFrozenEpoch();
+    QR_PhysicsCore_ClearDynamic();
+    QR_PhysicsCore_ResetFrozenStaticPromotion();
+}
 
 void BumpChunkFrozenEpoch(void)
 {
@@ -2105,6 +2126,272 @@ void Bridge_SyncLiquidVolumes(const qrayGameLiquidBox_t *boxes, int count)
     }
 }
 
+const char *SnapshotModelKeyToId(const void *modelKey, void *)
+{
+    const RagdollRigAsset *asset = FindRagdollAssetByKey(modelKey);
+    return asset ? asset->path.c_str() : nullptr;
+}
+
+int SnapshotResolveModel(const char *modelId, int, qr_physics_resolved_model_t *outModel, void *)
+{
+    if (!outModel || !modelId || modelId[0] == '\0')
+    {
+        return 0;
+    }
+    RagdollRigAsset *asset = GetOrLoadRagdollAsset(modelId);
+    if (!asset || !asset->rig)
+    {
+        return 0;
+    }
+    *outModel = qr_physics_resolved_model_t{};
+    outModel->model_key = asset;
+    outModel->rig = asset->rig;
+    outModel->template_verts = asset->templateVerts.data();
+    outModel->num_template_verts = static_cast<uint32_t>(asset->templateVerts.size());
+    outModel->surfaces = asset->cutSurfaces.data();
+    outModel->num_surfaces = static_cast<uint32_t>(asset->cutSurfaces.size());
+    outModel->ref_positions_xyz = asset->refPositions.empty() ? nullptr : asset->refPositions.data();
+    outModel->preset = asset->hasPreset ? &asset->preset : nullptr;
+    return 1;
+}
+
+void SnapshotOnRagdollRestored(int entnum, const void *modelKey, int skinnum, void *)
+{
+    RagdollRigAsset *asset = FindRagdollAssetByKey(modelKey);
+    if (!asset || entnum < 0)
+    {
+        return;
+    }
+    ActiveRagdoll entry;
+    entry.entnum = entnum;
+    entry.skinToken = skinnum;
+    entry.asset = asset;
+    g_activeRagdolls[entnum] = entry;
+}
+
+void SeedRestoredBleedAndTrailStates(void)
+{
+    ResetChunkTrailStates();
+    ResetSeverBleedStates();
+    for (const auto &kv : g_activeRagdolls)
+    {
+        qr_ragdoll_render_t render{};
+        if (kv.second.asset &&
+            QR_PhysicsCore_GetRagdollRender(kv.first, kv.second.asset, &render) != 0 &&
+            render.active != 0)
+        {
+            RagdollBleedState st{};
+            st.valid = true;
+            st.wasSevered = (render.is_severed != 0);
+            st.lastSeverGen = render.sever_gen;
+            st.bleed.active = false;
+            g_ragdollBleeds[kv.first] = st;
+        }
+    }
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) != 0 && chunk.active != 0)
+        {
+            ChunkBleedSlotState bst{};
+            bst.seen = true;
+            bst.slotId = chunk.slot_id;
+            bst.modelKey = chunk.model_key;
+            bst.bleed.active = false;
+            g_chunkBleeds[slot] = bst;
+
+            ChunkTrailState tst{};
+            tst.valid = true;
+            tst.slotId = chunk.slot_id;
+            tst.modelKey = chunk.model_key;
+            std::copy_n(chunk.curr_pos_qu, 3, tst.prevPosQu);
+            g_chunkTrails[slot] = tst;
+        }
+    }
+    const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+    for (uint32_t i = 0u; i < frozenCount; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) != 0 && chunk.active != 0)
+        {
+            FrozenChunkBleedState fst{};
+            fst.modelKey = chunk.model_key;
+            fst.bleed.active = false;
+            g_frozenChunkBleeds[chunk.slot_id] = fst;
+        }
+    }
+}
+
+void Bridge_ClearDynamic(void)
+{
+    if (!g_initialized)
+    {
+        return;
+    }
+    ResetDynamicPhysicsHostState();
+}
+
+int Bridge_SaveState(uint8_t **outData, int *outSize)
+{
+    if (outData)
+    {
+        *outData = nullptr;
+    }
+    if (outSize)
+    {
+        *outSize = 0;
+    }
+    if (!outData || !outSize)
+    {
+        return 0;
+    }
+    if (!g_initialized || !r_qrayPhysics.GetBool())
+    {
+        return 1;
+    }
+
+    uint8_t *sdkBuf = nullptr;
+    size_t sdkSize = 0u;
+    if (!QR_PhysicsCore_SerializeState(&SnapshotModelKeyToId, nullptr, &sdkBuf, &sdkSize))
+    {
+        return 0;
+    }
+
+    std::unordered_set<int> usedTokens;
+    usedTokens.reserve(g_activeRagdolls.size() * 2u + 16u);
+    for (const auto &kv : g_activeRagdolls)
+    {
+        if (kv.second.skinToken > 0)
+        {
+            usedTokens.insert(kv.second.skinToken);
+        }
+    }
+    for (uint32_t slot = 0u; slot < QR_MAX_ACTIVE_CHUNKS; ++slot)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetChunkRender(slot, &chunk) != 0 && chunk.active != 0 && chunk.skinnum > 0)
+        {
+            usedTokens.insert(chunk.skinnum);
+        }
+    }
+    const uint32_t frozenCount = QR_PhysicsCore_GetFrozenChunkCount();
+    for (uint32_t i = 0u; i < frozenCount; ++i)
+    {
+        qr_chunk_render_t chunk{};
+        if (QR_PhysicsCore_GetFrozenChunkRender(i, &chunk) != 0 && chunk.active != 0 && chunk.skinnum > 0)
+        {
+            usedTokens.insert(chunk.skinnum);
+        }
+    }
+
+    QrayPhysicsHostSnapshot snap;
+    snap.nextEntitySkinToken = g_nextEntitySkinToken;
+    for (int token : usedTokens)
+    {
+        const auto it = g_entitySkinOverrides.find(token);
+        if (it == g_entitySkinOverrides.end())
+        {
+            continue;
+        }
+        const EntitySkinOverride &src = it->second;
+        QraySkinOverrideSnapshot ov;
+        ov.token = token;
+        ov.entityNum = src.entityNum;
+        ov.skinName = src.skinName;
+        ov.customShaderName = src.customShaderName;
+        std::copy_n(src.origin, 3, ov.origin);
+        std::copy_n(src.axis, 9, ov.axis);
+        std::copy_n(src.shaderParms, 12, ov.shaderParms);
+        ov.timeGroup = src.timeGroup;
+        ov.allowSurfaceInViewID = src.allowSurfaceInViewID;
+        ov.suppressSurfaceInViewID = src.suppressSurfaceInViewID;
+        ov.weaponDepthHack = src.weaponDepthHack ? 1u : 0u;
+        snap.skinOverrides.push_back(std::move(ov));
+    }
+    if (sdkBuf && sdkSize > 0u)
+    {
+        snap.sdkBlob.assign(sdkBuf, sdkBuf + sdkSize);
+    }
+    QR_PhysicsCore_FreeSnapshot(sdkBuf);
+
+    std::vector<uint8_t> packed;
+    if (!QrayPackPhysicsHostSnapshot(snap, packed) || packed.size() > static_cast<size_t>(INT32_MAX))
+    {
+        return 0;
+    }
+    auto *copy = static_cast<uint8_t *>(std::malloc(packed.size()));
+    if (!copy)
+    {
+        return 0;
+    }
+    std::memcpy(copy, packed.data(), packed.size());
+    *outData = copy;
+    *outSize = static_cast<int>(packed.size());
+    return 1;
+}
+
+void Bridge_FreeSavedState(uint8_t *data)
+{
+    std::free(data);
+}
+
+int Bridge_RestoreState(const uint8_t *data, int size)
+{
+    if (!g_initialized || !r_qrayPhysics.GetBool())
+    {
+        return 0;
+    }
+    if (!data || size <= 0)
+    {
+        ResetDynamicPhysicsHostState();
+        return 1;
+    }
+
+    QrayPhysicsHostSnapshot snap;
+    if (!QrayUnpackPhysicsHostSnapshot(data, static_cast<size_t>(size), snap))
+    {
+        return 0;
+    }
+
+    ResetDynamicPhysicsHostState();
+    int maxRestoredToken = 0;
+    for (const QraySkinOverrideSnapshot &src : snap.skinOverrides)
+    {
+        if (src.token <= 0)
+        {
+            continue;
+        }
+        EntitySkinOverride dst;
+        dst.entityNum = src.entityNum;
+        dst.skinName = src.skinName;
+        dst.customShaderName = src.customShaderName;
+        std::copy_n(src.origin, 3, dst.origin);
+        std::copy_n(src.axis, 9, dst.axis);
+        std::copy_n(src.shaderParms, 12, dst.shaderParms);
+        dst.timeGroup = src.timeGroup;
+        dst.allowSurfaceInViewID = src.allowSurfaceInViewID;
+        dst.suppressSurfaceInViewID = src.suppressSurfaceInViewID;
+        dst.weaponDepthHack = (src.weaponDepthHack != 0u);
+        g_entitySkinOverrides[src.token] = std::move(dst);
+        maxRestoredToken = std::max(maxRestoredToken, src.token);
+    }
+    g_nextEntitySkinToken = std::max(1, std::max(snap.nextEntitySkinToken, maxRestoredToken + 1));
+
+    if (!snap.sdkBlob.empty())
+    {
+        if (!QR_PhysicsCore_DeserializeState(snap.sdkBlob.data(), snap.sdkBlob.size(),
+                                             &SnapshotResolveModel, &SnapshotOnRagdollRestored, nullptr))
+        {
+            ResetDynamicPhysicsHostState();
+            return 0;
+        }
+    }
+    SeedRestoredBleedAndTrailStates();
+    BumpChunkFrozenEpoch();
+    CollectChunkViews();
+    return 1;
+}
+
 bool PointInLiquidBoxList(const float posQu[3], const std::vector<LiquidBox> &boxes)
 {
     for (const LiquidBox &b : boxes)
@@ -2251,6 +2538,10 @@ const qrayGamePhysics_t g_gameBridge = {
     &Bridge_IsRagdollPartSevered,
     &Bridge_IsDeathAnimName,
     &Bridge_SyncLiquidVolumes,
+    &Bridge_ClearDynamic,
+    &Bridge_SaveState,
+    &Bridge_FreeSavedState,
+    &Bridge_RestoreState,
 };
 
 void Cmd_QrayPhysicsStats_f(const idCmdArgs &)
@@ -2565,18 +2856,8 @@ void QrayPhysics_OnWorldLoaded(const EditorScene &scene)
     {
         return;
     }
-    ShutdownPhysicsAudioEmitters();
-    g_activeRagdolls.clear();
-    g_chunkViews.clear();
-    g_entitySkinOverrides.clear();
-    g_nextEntitySkinToken = 1;
-    g_pendingCrushedForGame.clear();
-    ResetChunkTrailStates();
-    ResetSeverBleedStates();
+    ResetDynamicPhysicsHostState();
     ResetLiquidQueryCache();
-    BumpChunkFrozenEpoch();
-    QR_PhysicsCore_ClearDynamic();
-    QR_PhysicsCore_ResetFrozenStaticPromotion();
 
     const std::shared_ptr<const D3MaterialLibrary> matLib =
         GetCachedD3MaterialLibrary(&QrayScene_GetAssets());
@@ -2657,18 +2938,8 @@ void QrayPhysics_OnWorldFreed(void)
     {
         return;
     }
-    ShutdownPhysicsAudioEmitters();
-    g_activeRagdolls.clear();
-    g_entitySkinOverrides.clear();
-    g_nextEntitySkinToken = 1;
-    g_chunkViews.clear();
-    g_pendingCrushedForGame.clear();
-    ResetChunkTrailStates();
-    ResetSeverBleedStates();
+    ResetDynamicPhysicsHostState();
     ResetLiquidQueryCache();
-    BumpChunkFrozenEpoch();
-    QR_PhysicsCore_ClearDynamic();
-    QR_PhysicsCore_ResetFrozenStaticPromotion();
     QR_PhysicsCore_SetWorldMesh(nullptr);
     g_worldTris = 0;
 }
