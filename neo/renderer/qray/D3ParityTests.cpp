@@ -7710,6 +7710,147 @@ textures/common/nodraw_mat { nodraw }
         QR_PhysicsCore_GetRigidBodyState(cylH, &cs);
         Expect(cs.pos_qu[0] > 25.f, "PHYS-OBJ: cylinder barrel rolls cleanly under lateral impulse");
 
+        // --- PHYS-OBJ: Per-weapon Newtonian rigid-body impulse table & blast falloff ---
+        {
+            const float jShotPellet = QrayWeaponRigidImpulseNs(QRAY_WPN_SHOTGUN, "damage_shotgun");
+            const float jDblPellet = QrayWeaponRigidImpulseNs(QRAY_WPN_SHOTGUN_DOUBLE, "damage_shotgun_double");
+            const float jMg = QrayWeaponRigidImpulseNs(QRAY_WPN_MACHINEGUN, "damage_bullet_machinegun");
+            const float jPistol = QrayWeaponRigidImpulseNs(QRAY_WPN_BULLET, "damage_bullet_pistol");
+            const float jCg = QrayWeaponRigidImpulseNs(QRAY_WPN_CHAINGUN, "damage_bullet_chaingun");
+            const float jCgun = QrayWeaponRigidImpulseNs(QRAY_WPN_UNKNOWN, "damage_zombie_commando_cgun");
+            const float jPlasma = QrayWeaponRigidImpulseNs(QRAY_WPN_PLASMA, "damage_plasmablast");
+            const float jChainsaw = QrayWeaponRigidImpulseNs(QRAY_WPN_MELEE, "damage_chainsaw");
+            const float jFlashlight = QrayWeaponRigidImpulseNs(QRAY_WPN_MELEE, "damage_flashlight");
+            const float jFists = QrayWeaponRigidImpulseNs(QRAY_WPN_MELEE, "damage_fists");
+            const float jGrenade = QrayWeaponRigidImpulseNs(QRAY_WPN_GRENADE, "damage_grenadeDirect");
+            const float jRocket = QrayWeaponRigidImpulseNs(QRAY_WPN_EXPLOSIVE, "damage_rocketDirect");
+            const float jBfg = QrayWeaponRigidImpulseNs(QRAY_WPN_FULL, "damage_bfg");
+            const float jNull = QrayWeaponRigidImpulseNs(QRAY_WPN_UNKNOWN, nullptr);
+            const float jFireball = QrayWeaponRigidImpulseNs(QRAY_WPN_UNKNOWN, "damage_impfireball");
+            const float jMeleeNull = QrayWeaponRigidImpulseNs(QRAY_WPN_MELEE, nullptr);
+
+            Expect(jShotPellet > 0.f && jDblPellet > 0.f && jMg > 0.f && jPistol > 0.f &&
+                       jCg > 0.f && jPlasma > 0.f && jChainsaw > 0.f && jFlashlight > 0.f &&
+                       jFists > 0.f && jGrenade > 0.f && jRocket > 0.f && jBfg > 0.f &&
+                       jNull > 0.f && jFireball > 0.f && jMeleeNull > 0.f &&
+                       jShotPellet < jMg && jMg < jPistol && jPistol < jCg && jCg < jPlasma &&
+                       jPlasma < jFlashlight && jFlashlight < jFists && jFists < jRocket && jRocket < jBfg &&
+                       jChainsaw < jFlashlight &&
+                       std::fabs(jCgun - jCg) < 1.0e-4f &&
+                       (13.0f * jShotPellet) > jFists &&
+                       (20.0f * jDblPellet) > (13.0f * jShotPellet),
+                   "PHYS-OBJ: per-weapon rigid impulse table preserves positive Newtonian hierarchy");
+
+            const float bNear = QrayExplosionRigidImpulseNs(10000.f, 0.f, 200.f);
+            const float bMid = QrayExplosionRigidImpulseNs(10000.f, 100.f, 200.f);
+            const float bEdge = QrayExplosionRigidImpulseNs(10000.f, 200.f, 200.f);
+            const float bFar = QrayExplosionRigidImpulseNs(10000.f, 250.f, 200.f);
+            const float bHuge = QrayExplosionRigidImpulseNs(1000000.f, 0.f, 200.f);
+            Expect(bNear > bMid && bMid > 0.f && bEdge == 0.f && bFar == 0.f && bHuge <= 400.0f,
+                   "PHYS-OBJ: explosion rigid impulse decays monotonically to zero and caps <= 400 N*s");
+
+            // Newton's 2nd law in free space: same MG bullet impulse (5.0 N*s) -> dv = J / m.
+            QR_PhysicsCore_ClearRigidBodies();
+            qr_rigid_body_desc_t lightDesc = bd;
+            lightDesc.user_tag = 811;
+            lightDesc.pos_qu[0] = -80.f; lightDesc.pos_qu[1] = 0.f; lightDesc.pos_qu[2] = 160.f;
+            lightDesc.mass_kg = QrayComputeRigidBodyMassKg(8.0f, false); // 3.0 kg
+            lightDesc.gravity_factor = 0.0f;
+            lightDesc.linear_damping = 0.0f;
+            lightDesc.angular_damping = 0.0f;
+            const uint32_t lightH = QR_PhysicsCore_CreateRigidBody(&lightDesc);
+
+            qr_rigid_body_desc_t heavyDesc = cd;
+            heavyDesc.user_tag = 812;
+            heavyDesc.pos_qu[0] = 80.f; heavyDesc.pos_qu[1] = 0.f; heavyDesc.pos_qu[2] = 160.f;
+            heavyDesc.mass_kg = QrayComputeRigidBodyMassKg(120.0f, false); // 45.0 kg
+            heavyDesc.gravity_factor = 0.0f;
+            heavyDesc.linear_damping = 0.0f;
+            heavyDesc.angular_damping = 0.0f;
+            const uint32_t heavyH = QR_PhysicsCore_CreateRigidBody(&heavyDesc);
+
+            const float mgImp[3] = { jMg, 0.f, 0.f };
+            const float lightPt[3] = { lightDesc.pos_qu[0], lightDesc.pos_qu[1], lightDesc.pos_qu[2] };
+            const float heavyPt[3] = { heavyDesc.pos_qu[0], heavyDesc.pos_qu[1], heavyDesc.pos_qu[2] };
+            QR_PhysicsCore_ApplyRigidBodyImpulse(lightH, mgImp, lightPt);
+            QR_PhysicsCore_ApplyRigidBodyImpulse(heavyH, mgImp, heavyPt);
+            QR_PhysicsCore_StepFixed(1.0f / 60.0f);
+
+            qr_rigid_body_state_t ls{}, hs{};
+            QR_PhysicsCore_GetRigidBodyState(lightH, &ls);
+            QR_PhysicsCore_GetRigidBodyState(heavyH, &hs);
+            const float vLightMs = ls.lin_vel_qu[0] * 0.025f;
+            const float vHeavyMs = hs.lin_vel_qu[0] * 0.025f;
+            const float expectedRatio = heavyDesc.mass_kg / lightDesc.mass_kg;
+            const float actualRatio = (vHeavyMs > 1.0e-5f) ? (vLightMs / vHeavyMs) : 0.0f;
+            Expect(lightH != 0u && heavyH != 0u &&
+                       vLightMs >= 1.3f && vLightMs <= 2.0f &&
+                       vHeavyMs >= 0.08f && vHeavyMs <= 0.15f &&
+                       std::fabs(actualRatio - expectedRatio) <= expectedRatio * 0.05f,
+                   "PHYS-OBJ: identical MG bullet impulse obeys dv = J/m across 3 kg box and 45 kg barrel");
+
+            // 10-round MG burst on a resting 15 kg box on floor: realistic slide/tilt, never launches.
+            qr_rigid_body_desc_t burstDesc = bd;
+            burstDesc.user_tag = 813;
+            burstDesc.pos_qu[0] = 0.f; burstDesc.pos_qu[1] = 120.f; burstDesc.pos_qu[2] = 12.f;
+            burstDesc.mass_kg = QrayComputeRigidBodyMassKg(40.0f, false); // 15.0 kg
+            burstDesc.gravity_factor = 1066.0f / 800.0f;
+            const uint32_t burstH = QR_PhysicsCore_CreateRigidBody(&burstDesc);
+            float maxSpeedMs = 0.0f;
+            float maxAngMag = 0.0f;
+            float maxZQu = 0.0f;
+            for (int shot = 0; shot < 10; ++shot)
+            {
+                qr_rigid_body_state_t cur{};
+                QR_PhysicsCore_GetRigidBodyState(burstH, &cur);
+                const float offPt[3] = { cur.pos_qu[0], cur.pos_qu[1] + 4.f, cur.pos_qu[2] + 6.f };
+                QR_PhysicsCore_ApplyRigidBodyImpulse(burstH, mgImp, offPt);
+                for (int f = 0; f < 6; ++f)
+                {
+                    QR_PhysicsCore_StepFixed(1.0f / 60.0f);
+                    QR_PhysicsCore_GetRigidBodyState(burstH, &cur);
+                    const float spd = std::sqrt(cur.lin_vel_qu[0] * cur.lin_vel_qu[0] +
+                                                cur.lin_vel_qu[1] * cur.lin_vel_qu[1] +
+                                                cur.lin_vel_qu[2] * cur.lin_vel_qu[2]) * 0.025f;
+                    const float ang = std::sqrt(cur.ang_vel_rad[0] * cur.ang_vel_rad[0] +
+                                                cur.ang_vel_rad[1] * cur.ang_vel_rad[1] +
+                                                cur.ang_vel_rad[2] * cur.ang_vel_rad[2]);
+                    maxSpeedMs = std::max(maxSpeedMs, spd);
+                    maxAngMag = std::max(maxAngMag, ang);
+                    maxZQu = std::max(maxZQu, cur.pos_qu[2]);
+                }
+            }
+            qr_rigid_body_state_t finalBurst{};
+            QR_PhysicsCore_GetRigidBodyState(burstH, &finalBurst);
+            Expect(finalBurst.pos_qu[0] > 0.2f && maxSpeedMs < 4.5f && maxZQu < 32.0f && maxAngMag > 0.05f,
+                   "PHYS-OBJ: 10-round MG burst slides/rotates 15 kg box realistically without launch");
+
+            // Non-organic articulated fixtures (hanging lamps, cables, pipes, chains, sentry)
+            // must never be classified as organic corpses / blood-emitting ragdolls.
+            const bool nonOrganicOk =
+                QrayIsOrganicAFEntity(0, 0, "env_swinglight_long", "env_swinglight_long", "env_swinglight_long.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_swinglight_round", "env_swinglight_round", "env_swinglight_round.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_swinglight_long_wbulbs", "env_swinglight_long_wbulbs", "env_swinglight_long_wbulbs.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_juglamp", "env_juglamp", "env_juglamp.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_wirea", "env_wirea", "env_wirea.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_wireb", "env_wireb", "env_wireb.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_wirec", "env_wirec", "env_wirec.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_pipe_96", "env_pipe_96", "env_pipe_ninetysix.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_hellchain", "env_hellchain", "env_hellchain.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_rope", "env_rope", "env_rope.af") == 0 &&
+                QrayIsOrganicAFEntity(0, 0, "env_hellcage_long", "env_hellcage_long", "env_hellcage_long.af") == 0 &&
+                QrayIsOrganicAFEntity(1, 0, "env_ragdoll_sentry", "env_ragdoll_sentry", "char_sentry") == 0;
+            const bool organicOk =
+                QrayIsOrganicAFEntity(1, 0, "env_ragdoll_imp", "env_ragdoll_imp", "monster_demon_imp") != 0 &&
+                QrayIsOrganicAFEntity(1, 1, "env_ragdoll_marine1", "env_ragdoll_marine1", "char_npc_misc.af") != 0 &&
+                QrayIsOrganicAFEntity(1, 0, "env_ragdoll_skeleton", "env_ragdoll_skeleton", "env_skeleton") != 0 &&
+                QrayIsOrganicAFEntity(0, 1, "env_ragdoll_skeleton", "env_ragdoll_skeleton", "env_skeleton") != 0 &&
+                QrayIsOrganicAFEntity(1, 1, "env_harvest_marine1", "env_harvest_marine1", "char_npcs") != 0 &&
+                QrayIsOrganicAFEntity(1, 0, "env_player_doommarine", "env_player_doommarine", "player_doommarine.af") != 0;
+            Expect(nonOrganicOk && organicOk,
+                   "PHYS-OBJ: QrayIsOrganicAFEntity separates lamps/cables/pipes/sentry from organic corpses");
+        }
+
         QR_PhysicsCore_ClearRigidBodies();
     }
 

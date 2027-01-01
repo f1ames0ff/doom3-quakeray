@@ -97,6 +97,7 @@ int									QrayClassifyDamage( const char *damageDefName, const idEntity *infli
 void								Game_HideQrayRetiredEntities( const int *retiredEnts, int retiredCount );
 void								Game_SetQrayPendingImpact( idEntity *ent, const idVec3 &point, bool isDirectHit );
 bool								Game_IsQrayActorOrCorpse( const idEntity *ent );
+bool								Game_TryApplyQrayRigidImpulseNs( idEntity *ent, int clipModelId, const idVec3 &point, const idVec3 &impulseNs );
 
 extern const int NUM_RENDER_PORTAL_BITS;
 /*

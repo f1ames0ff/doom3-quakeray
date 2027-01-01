@@ -2580,7 +2580,10 @@ void Game_SetQrayPendingImpact( idEntity *ent, const idVec3 &point, bool isDirec
 	if ( ent->IsType( idActor::Type ) ) {
 		static_cast<idActor *>( ent )->SetQrayPendingImpact( point, isDirectHit );
 	} else if ( ent->IsType( idAFEntity_Gibbable::Type ) ) {
-		static_cast<idAFEntity_Gibbable *>( ent )->SetQrayPendingImpact( point, isDirectHit );
+		idAFEntity_Gibbable *gibEnt = static_cast<idAFEntity_Gibbable *>( ent );
+		if ( gibEnt->IsQrayRagdollActive() || gibEnt->IsQrayOrganicCorpse() ) {
+			gibEnt->SetQrayPendingImpact( point, isDirectHit );
+		}
 	}
 }
 
@@ -2594,7 +2597,14 @@ bool Game_IsQrayActorOrCorpse( const idEntity *ent ) {
 			return false;
 		}
 	}
-	return ent->IsType( idActor::Type ) || ent->IsType( idAFEntity_Gibbable::Type );
+	if ( ent->IsType( idActor::Type ) ) {
+		return true;
+	}
+	if ( ent->IsType( idAFEntity_Gibbable::Type ) ) {
+		const idAFEntity_Gibbable *gibEnt = static_cast<const idAFEntity_Gibbable *>( ent );
+		return gibEnt->IsQrayRagdollActive() || gibEnt->IsQrayOrganicCorpse();
+	}
+	return false;
 }
 
 static bool QrayBuildBrushMesh( const idRenderModel *model, qrayBrushMesh_t &out ) {
@@ -4398,7 +4408,7 @@ void idGameLocal::RadiusDamage( const idVec3 &origin, idEntity *inflictor, idEnt
 		}
 
 		bool canHit = ent->CanDamage( origin, damagePoint );
-		if ( !canHit && ent->IsType( idAFEntity_Gibbable::Type ) ) {
+		if ( !canHit && Game_IsQrayActorOrCorpse( ent ) ) {
 			idVec3 liftedOrigin = origin;
 			liftedOrigin.z += 12.0f;
 			canHit = ent->CanDamage( liftedOrigin, damagePoint );
@@ -4523,7 +4533,22 @@ void idGameLocal::RadiusPush( const idVec3 &origin, const float radius, const fl
 		if ( quake ) {
 			clipModel->GetEntity()->ApplyImpulse( world, clipModel->GetId(), clipModel->GetOrigin(), scale * push * dir );
 		} else {
-			RadiusPushClipModel( origin, scale * push, clipModel );
+			const idBounds &ab = clipModel->GetAbsBounds();
+			const idVec3 center = ab.GetCenter();
+			idVec3 delta = center - origin;
+			const float dist = delta.Normalize();
+			if ( dist <= 1.0e-4f ) {
+				delta.Set( 0.0f, 0.0f, 1.0f );
+			}
+			idVec3 blastDir = delta;
+			blastDir.z += 0.45f;
+			blastDir.Normalize();
+			idVec3 pushPoint = center;
+			pushPoint.z += 0.25f * ( ab[1].z - ab[0].z ) * 0.5f;
+			const float impMagNs = QrayExplosionRigidImpulseNs( scale * push, dist, radius );
+			if ( !Game_TryApplyQrayRigidImpulseNs( ent, clipModel->GetId(), pushPoint, blastDir * impMagNs ) ) {
+				RadiusPushClipModel( origin, scale * push, clipModel );
+			}
 		}
 	}
 }

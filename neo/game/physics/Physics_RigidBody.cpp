@@ -1021,8 +1021,20 @@ bool idPhysics_RigidBody::Evaluate( int timeStepMSec, int endTimeMSec ) {
 		// if the rigid body didn't come to rest or the other entity is not at rest
 		ent = gameLocal.entities[collision.c.entityNum];
 		if ( ent && ( !cameToRest || !ent->IsAtRest() ) ) {
-			// apply impact to other entity
-			ent->ApplyImpulse( self, collision.c.id, collision.c.point, -impulse );
+			bool handledByQrayProjectile = false;
+			if ( self && self->IsType( idProjectile::Type ) ) {
+				if ( ent->GetPhysics() && ent->GetPhysics()->IsType( idPhysics_RigidBody::Type ) &&
+					 static_cast<idPhysics_RigidBody *>( ent->GetPhysics() )->IsQrayJoltActive() ) {
+					handledByQrayProjectile = true;
+				} else if ( ent->IsType( idBrittleFracture::Type ) &&
+							static_cast<idBrittleFracture *>( ent )->IsQrayShardJoltActive( collision.c.id ) ) {
+					handledByQrayProjectile = true;
+				}
+			}
+			if ( !handledByQrayProjectile ) {
+				// apply impact to other entity
+				ent->ApplyImpulse( self, collision.c.id, collision.c.point, -impulse );
+			}
 		}
 	}
 
@@ -1620,6 +1632,49 @@ idPhysics_RigidBody::IsQrayJoltActive
 */
 bool idPhysics_RigidBody::IsQrayJoltActive( void ) const {
 	return qrayBodyHandle != 0u;
+}
+
+/*
+================
+idPhysics_RigidBody::ApplyQrayImpulseNs
+================
+*/
+bool idPhysics_RigidBody::ApplyQrayImpulseNs( const idVec3 &point, const idVec3 &impulseNs ) {
+	if ( qrayBodyHandle == 0u && !dropToFloor && QrayIsEligibleEntity() ) {
+		EnsureQrayBody();
+	}
+	if ( qrayBodyHandle == 0u || !qrayGamePhysics || !qrayGamePhysics->ApplyRigidBodyImpulse ) {
+		return false;
+	}
+	if ( noImpact || QrayShouldBeKinematic() ) {
+		return true;
+	}
+	if ( impulseNs.LengthSqr() <= 1.0e-10f ) {
+		return true;
+	}
+	const float impNs[3] = { impulseNs.x, impulseNs.y, impulseNs.z };
+	const float pt[3] = { point.x, point.y, point.z };
+	qrayGamePhysics->ApplyRigidBodyImpulse( qrayBodyHandle, impNs, pt );
+	Activate();
+	return true;
+}
+
+/*
+================
+Game_TryApplyQrayRigidImpulseNs
+================
+*/
+bool Game_TryApplyQrayRigidImpulseNs( idEntity *ent, int clipModelId, const idVec3 &point, const idVec3 &impulseNs ) {
+	if ( !ent ) {
+		return false;
+	}
+	if ( ent->GetPhysics() && ent->GetPhysics()->IsType( idPhysics_RigidBody::Type ) ) {
+		return static_cast<idPhysics_RigidBody *>( ent->GetPhysics() )->ApplyQrayImpulseNs( point, impulseNs );
+	}
+	if ( ent->IsType( idBrittleFracture::Type ) ) {
+		return static_cast<idBrittleFracture *>( ent )->ApplyQrayShardImpulseNs( clipModelId, point, impulseNs );
+	}
+	return false;
 }
 
 /*

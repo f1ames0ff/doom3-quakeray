@@ -156,6 +156,7 @@ public:	// common physics interface
 	virtual bool			HasGroundContacts( void ) const;
 
 	bool					IsQrayJoltActive( void ) const;
+	bool					ApplyQrayImpulseNs( const idVec3 &point, const idVec3 &impulseNs );
 	void					SetQrayScriptedKinematic( bool enabled );
 	void					DestroyQrayBody( void );
 	static void				QrayPrepareStepAll( float dtSec );

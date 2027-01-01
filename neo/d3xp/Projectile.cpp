@@ -666,8 +666,17 @@ bool idProjectile::Collide( const trace_t &collision, const idVec3 &velocity ) {
 		return true;
 	}
 
-	// projectiles can apply an additional impulse next to the rigid body physics impulse
-	if ( spawnArgs.GetFloat( "push", "0", push ) && push > 0.0f ) {
+	// Apply Newtonian per-weapon momentum directly to Jolt rigid bodies; otherwise keep native push.
+	const char *projDamageDef = spawnArgs.GetString( "def_damage" );
+	bool projIsExp = false;
+	const int projWeaponClass = QrayClassifyDamage( projDamageDef, this, projIsExp );
+	float impMagNs = QrayWeaponRigidImpulseNs( projWeaponClass, projDamageDef );
+	if ( !projectileFlags.detonate_on_world && !entIsActor ) {
+		const float speed = velocity.Length();
+		impMagNs = ( speed <= 25.0f ) ? 0.0f : ( impMagNs * idMath::ClampFloat( speed / 300.0f, 0.0f, 1.5f ) );
+	}
+	const bool handledByQray = Game_TryApplyQrayRigidImpulseNs( ent, collision.c.id, collision.c.point, dir * impMagNs );
+	if ( !handledByQray && spawnArgs.GetFloat( "push", "0", push ) && push > 0.0f ) {
 		ent->ApplyImpulse( this, collision.c.id, collision.c.point, push * dir );
 	}
 

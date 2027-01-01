@@ -231,6 +231,7 @@ public:
 	virtual	void			Damage( idEntity *inflictor, idEntity *attacker, const idVec3 &dir, const char *damageDefName, const float damageScale, const int location );
 	virtual void			SpawnGibs( const idVec3 &dir, const char *damageDefName );
 	void					SetQrayPendingImpact( const idVec3 &point, bool isDirectHit );
+	bool					IsQrayOrganicCorpse( void ) const;
 
 protected:
 	idRenderModel *			skeletonModel;

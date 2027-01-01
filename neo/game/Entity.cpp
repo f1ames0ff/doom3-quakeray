@@ -5190,15 +5190,15 @@ void idAnimatedEntity::AddLocalDamageEffect( jointHandle_t jointNum, const idVec
 	origin = origin + localOrigin * axis;
 	dir = localDir * axis;
 
-	if ( gameRenderWorld ) {
+	int type = ( collisionMaterial != NULL ) ? collisionMaterial->GetSurfaceType() : SURFTYPE_NONE;
+	if ( type == SURFTYPE_NONE ) {
+		type = GetDefaultSurfaceType();
+	}
+
+	if ( gameRenderWorld && type == SURFTYPE_FLESH ) {
 		gameRenderWorld->QrayGameplayFx_Event( "damage.blood", "", GetName(),
 											   spawnArgs.GetString( "classname" ), origin,
 											   dir.ToMat3(), 1.0f );
-	}
-
-	int type = collisionMaterial->GetSurfaceType();
-	if ( type == SURFTYPE_NONE ) {
-		type = GetDefaultSurfaceType();
 	}
 
 	const char *materialType = gameLocal.sufaceTypeNames[ type ];

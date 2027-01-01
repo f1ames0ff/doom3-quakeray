@@ -2268,7 +2268,7 @@ int QrayClassifyDamage( const char *damageDefName, const idEntity *inflictor, bo
 		 damageName.Find( "bite" ) >= 0 || damageName.Find( "flashlight" ) >= 0 ) {
 		return QRAY_WPN_MELEE;
 	}
-	if ( damageName.Find( "chaingun" ) >= 0 ) {
+	if ( damageName.Find( "chaingun" ) >= 0 || damageName.Find( "cgun" ) >= 0 || inflictorDef.Find( "cgun" ) >= 0 ) {
 		return QRAY_WPN_CHAINGUN;
 	}
 	if ( damageName.Find( "machinegun" ) >= 0 ) {

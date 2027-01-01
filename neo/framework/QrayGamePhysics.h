@@ -96,6 +96,99 @@ static inline float QrayDefaultWeaponImpulseScale( int weaponClass ) {
 	}
 }
 
+static inline int QrayStrContainsNoCase( const char *haystack, const char *needle ) {
+	if ( !haystack || !needle || needle[0] == '\0' ) {
+		return 0;
+	}
+	for ( const char *h = haystack; *h != '\0'; ++h ) {
+		const char *p = h;
+		const char *q = needle;
+		while ( *p != '\0' && *q != '\0' ) {
+			char cp = *p;
+			char cq = *q;
+			if ( cp >= 'A' && cp <= 'Z' ) {
+				cp = (char)( cp - 'A' + 'a' );
+			}
+			if ( cq >= 'A' && cq <= 'Z' ) {
+				cq = (char)( cq - 'A' + 'a' );
+			}
+			if ( cp != cq ) {
+				break;
+			}
+			++p;
+			++q;
+		}
+		if ( *q == '\0' ) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// Fixed Newtonian momentum (N*s = kg*m/s) delivered by one projectile/pellet/strike
+// to any rigid body regardless of the target object's mass or class.
+static inline float QrayWeaponRigidImpulseNs( int weaponClass, const char *damageDefName ) {
+	switch ( weaponClass ) {
+	case QRAY_WPN_BULLET:
+		return 6.5f;
+	case QRAY_WPN_MACHINEGUN:
+		return 5.0f;
+	case QRAY_WPN_CHAINGUN:
+		return 8.5f;
+	case QRAY_WPN_SHOTGUN:
+		return 3.8f;
+	case QRAY_WPN_SHOTGUN_DOUBLE:
+		return 4.0f;
+	case QRAY_WPN_PLASMA:
+		return 14.0f;
+	case QRAY_WPN_MELEE:
+		if ( QrayStrContainsNoCase( damageDefName, "chainsaw" ) ) {
+			return 8.0f;
+		}
+		if ( QrayStrContainsNoCase( damageDefName, "flashlight" ) ) {
+			return 22.0f;
+		}
+		return 28.0f;
+	case QRAY_WPN_GRENADE:
+		return 4.0f;
+	case QRAY_WPN_EXPLOSIVE:
+		return 45.0f;
+	case QRAY_WPN_FULL:
+		return 65.0f;
+	default:
+		if ( QrayStrContainsNoCase( damageDefName, "cgun" ) ) {
+			return 8.5f;
+		}
+		if ( QrayStrContainsNoCase( damageDefName, "fireball" ) ||
+			 QrayStrContainsNoCase( damageDefName, "blast" ) ) {
+			return 14.0f;
+		}
+		return 10.0f;
+	}
+}
+
+static inline float QrayExplosionRigidImpulseNs( float d3Push, float distQu, float radiusQu ) {
+	if ( d3Push <= 0.0f || radiusQu <= 1.0f || distQu >= radiusQu ) {
+		return 0.0f;
+	}
+	const float clampedDist = ( distQu > 0.0f ) ? distQu : 0.0f;
+	const float falloff = 1.0f - ( clampedDist / radiusQu );
+	const float imp = d3Push * 0.018f * falloff;
+	return ( imp > 400.0f ) ? 400.0f : imp;
+}
+
+// Distinguishes placed organic corpses (env_ragdoll_*, env_harvest_*) from non-organic
+// articulated fixtures (hanging lamps, cables/wires, pipes, chains, ropes, robot ragdolls).
+static inline int QrayIsOrganicAFEntity( int bleed, int gib, const char *entityDefName,
+                                         const char *modelName, const char *afName ) {
+	if ( QrayStrContainsNoCase( entityDefName, "sentry" ) ||
+		 QrayStrContainsNoCase( modelName, "sentry" ) ||
+		 QrayStrContainsNoCase( afName, "sentry" ) ) {
+		return 0;
+	}
+	return ( bleed != 0 || gib != 0 ) ? 1 : 0;
+}
+
 typedef struct qrayGameRagdollSpawn_s {
 	int				entnum;
 	const char *	modelPath;			// Doom 3 MD5 model path
