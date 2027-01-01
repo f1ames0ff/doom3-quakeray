@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -632,6 +633,244 @@ inline std::string QrayCanonicalizeD3BoneName(const char *origName)
         return "neck_lo";
     }
     return orig;
+}
+
+struct QraySkinOverrideSnapshot
+{
+    int32_t token = 0;
+    int32_t entityNum = -1;
+    std::string skinName;
+    std::string customShaderName;
+    float origin[3] = { 0.0f, 0.0f, 0.0f };
+    float axis[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+    float shaderParms[12] = {};
+    int32_t timeGroup = 0;
+    int32_t allowSurfaceInViewID = 0;
+    int32_t suppressSurfaceInViewID = 0;
+    uint8_t weaponDepthHack = 0u;
+};
+
+struct QrayPhysicsHostSnapshot
+{
+    int32_t nextEntitySkinToken = 1;
+    std::vector<QraySkinOverrideSnapshot> skinOverrides;
+    std::vector<uint8_t> sdkBlob;
+};
+
+namespace qray_phys_detail
+{
+
+inline constexpr uint32_t kHostSnapshotMagic = 0x44335150u; // 'D3QP'
+inline constexpr uint32_t kHostSnapshotVersion = 1u;
+inline constexpr uint32_t kHostSnapshotMaxOverrides = 8192u;
+inline constexpr uint32_t kHostSnapshotMaxStringLen = 512u;
+inline constexpr size_t   kHostSnapshotMaxBytes = 64u * 1024u * 1024u;
+
+inline void AppendBytes(std::vector<uint8_t> &buf, const void *src, size_t n, bool &ok)
+{
+    if (!ok || n == 0u)
+    {
+        return;
+    }
+    if (buf.size() + n > kHostSnapshotMaxBytes)
+    {
+        ok = false;
+        return;
+    }
+    const auto *p = static_cast<const uint8_t *>(src);
+    buf.insert(buf.end(), p, p + n);
+}
+
+inline void AppendU32(std::vector<uint8_t> &buf, uint32_t v, bool &ok)
+{
+    const uint8_t b[4] = {
+        static_cast<uint8_t>(v & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 24) & 0xFFu),
+    };
+    AppendBytes(buf, b, 4u, ok);
+}
+
+inline void AppendI32(std::vector<uint8_t> &buf, int32_t v, bool &ok)
+{
+    AppendU32(buf, static_cast<uint32_t>(v), ok);
+}
+
+inline void AppendF32Array(std::vector<uint8_t> &buf, const float *arr, size_t n, bool &ok)
+{
+    for (size_t i = 0u; i < n; ++i)
+    {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &arr[i], sizeof(bits));
+        AppendU32(buf, bits, ok);
+    }
+}
+
+inline void AppendString(std::vector<uint8_t> &buf, const std::string &s, bool &ok)
+{
+    if (s.size() > kHostSnapshotMaxStringLen)
+    {
+        ok = false;
+        return;
+    }
+    AppendU32(buf, static_cast<uint32_t>(s.size()), ok);
+    AppendBytes(buf, s.data(), s.size(), ok);
+}
+
+inline bool ConsumeBytes(const uint8_t *data, size_t size, size_t &pos, void *dst, size_t n, bool &ok)
+{
+    if (!ok || n > size - pos)
+    {
+        ok = false;
+        return false;
+    }
+    if (n > 0u)
+    {
+        std::memcpy(dst, data + pos, n);
+    }
+    pos += n;
+    return true;
+}
+
+inline uint32_t ConsumeU32(const uint8_t *data, size_t size, size_t &pos, bool &ok)
+{
+    uint8_t b[4]{};
+    if (!ConsumeBytes(data, size, pos, b, 4u, ok))
+    {
+        return 0u;
+    }
+    return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
+           (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+}
+
+inline int32_t ConsumeI32(const uint8_t *data, size_t size, size_t &pos, bool &ok)
+{
+    return static_cast<int32_t>(ConsumeU32(data, size, pos, ok));
+}
+
+inline void ConsumeF32Array(const uint8_t *data, size_t size, size_t &pos, float *arr, size_t n, bool &ok)
+{
+    for (size_t i = 0u; i < n; ++i)
+    {
+        const uint32_t bits = ConsumeU32(data, size, pos, ok);
+        std::memcpy(&arr[i], &bits, sizeof(arr[i]));
+    }
+}
+
+inline std::string ConsumeString(const uint8_t *data, size_t size, size_t &pos, bool &ok)
+{
+    const uint32_t len = ConsumeU32(data, size, pos, ok);
+    if (!ok || len > kHostSnapshotMaxStringLen || len > size - pos)
+    {
+        ok = false;
+        return {};
+    }
+    std::string s(len, '\0');
+    if (len > 0u)
+    {
+        ConsumeBytes(data, size, pos, s.data(), len, ok);
+    }
+    return s;
+}
+
+} // namespace qray_phys_detail
+
+inline bool QrayPackPhysicsHostSnapshot(const QrayPhysicsHostSnapshot &snap, std::vector<uint8_t> &out)
+{
+    using namespace qray_phys_detail;
+    out.clear();
+    if (snap.skinOverrides.size() > kHostSnapshotMaxOverrides || snap.sdkBlob.size() > kHostSnapshotMaxBytes)
+    {
+        return false;
+    }
+    bool ok = true;
+    AppendU32(out, kHostSnapshotMagic, ok);
+    AppendU32(out, kHostSnapshotVersion, ok);
+    AppendI32(out, snap.nextEntitySkinToken, ok);
+    AppendU32(out, static_cast<uint32_t>(snap.skinOverrides.size()), ok);
+    for (const QraySkinOverrideSnapshot &ov : snap.skinOverrides)
+    {
+        AppendI32(out, ov.token, ok);
+        AppendI32(out, ov.entityNum, ok);
+        AppendString(out, ov.skinName, ok);
+        AppendString(out, ov.customShaderName, ok);
+        AppendF32Array(out, ov.origin, 3u, ok);
+        AppendF32Array(out, ov.axis, 9u, ok);
+        AppendF32Array(out, ov.shaderParms, 12u, ok);
+        AppendI32(out, ov.timeGroup, ok);
+        AppendI32(out, ov.allowSurfaceInViewID, ok);
+        AppendI32(out, ov.suppressSurfaceInViewID, ok);
+        AppendBytes(out, &ov.weaponDepthHack, 1u, ok);
+    }
+    AppendU32(out, static_cast<uint32_t>(snap.sdkBlob.size()), ok);
+    AppendBytes(out, snap.sdkBlob.data(), snap.sdkBlob.size(), ok);
+    if (!ok)
+    {
+        out.clear();
+    }
+    return ok;
+}
+
+inline bool QrayUnpackPhysicsHostSnapshot(const uint8_t *data, size_t size, QrayPhysicsHostSnapshot &out)
+{
+    using namespace qray_phys_detail;
+    out = QrayPhysicsHostSnapshot{};
+    if (!data || size == 0u || size > kHostSnapshotMaxBytes)
+    {
+        return false;
+    }
+    size_t pos = 0u;
+    bool ok = true;
+    if (ConsumeU32(data, size, pos, ok) != kHostSnapshotMagic ||
+        ConsumeU32(data, size, pos, ok) != kHostSnapshotVersion)
+    {
+        return false;
+    }
+    out.nextEntitySkinToken = ConsumeI32(data, size, pos, ok);
+    const uint32_t count = ConsumeU32(data, size, pos, ok);
+    if (!ok || count > kHostSnapshotMaxOverrides)
+    {
+        return false;
+    }
+    out.skinOverrides.resize(count);
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        QraySkinOverrideSnapshot &ov = out.skinOverrides[i];
+        ov.token = ConsumeI32(data, size, pos, ok);
+        ov.entityNum = ConsumeI32(data, size, pos, ok);
+        ov.skinName = ConsumeString(data, size, pos, ok);
+        ov.customShaderName = ConsumeString(data, size, pos, ok);
+        ConsumeF32Array(data, size, pos, ov.origin, 3u, ok);
+        ConsumeF32Array(data, size, pos, ov.axis, 9u, ok);
+        ConsumeF32Array(data, size, pos, ov.shaderParms, 12u, ok);
+        ov.timeGroup = ConsumeI32(data, size, pos, ok);
+        ov.allowSurfaceInViewID = ConsumeI32(data, size, pos, ok);
+        ov.suppressSurfaceInViewID = ConsumeI32(data, size, pos, ok);
+        ConsumeBytes(data, size, pos, &ov.weaponDepthHack, 1u, ok);
+        if (!ok || ov.token <= 0)
+        {
+            out = QrayPhysicsHostSnapshot{};
+            return false;
+        }
+    }
+    const uint32_t sdkLen = ConsumeU32(data, size, pos, ok);
+    if (!ok || sdkLen > kHostSnapshotMaxBytes || sdkLen > size - pos)
+    {
+        out = QrayPhysicsHostSnapshot{};
+        return false;
+    }
+    out.sdkBlob.resize(sdkLen);
+    if (sdkLen > 0u)
+    {
+        ConsumeBytes(data, size, pos, out.sdkBlob.data(), sdkLen, ok);
+    }
+    if (!ok || pos != size)
+    {
+        out = QrayPhysicsHostSnapshot{};
+        return false;
+    }
+    return true;
 }
 
 #endif // __QRAY_PHYSICS_PURE_H__

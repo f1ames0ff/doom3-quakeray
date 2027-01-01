@@ -164,7 +164,7 @@ protected:
 	int						qrayPrevTime;
 	idVec3					qrayPrevOrigin;
 	idMat3					qrayPrevAxis;
-	// Bind offset of separate def_head relative to head_joint (transient, never serialized)
+	// Bind offset of separate def_head relative to head_joint (serialized in savegame v2+)
 	bool					qrayHeadOffsetValid;
 	idVec3					qrayHeadLocalOrigin;
 	idMat3					qrayHeadLocalAxis;

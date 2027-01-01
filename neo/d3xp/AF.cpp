@@ -120,6 +120,14 @@ void idAF::Save( idSaveGame *savefile ) const {
 	savefile->WriteBool( isLoaded );
 	savefile->WriteBool( isActive );
 	savefile->WriteStaticObject( physicsObj );
+	savefile->WriteBool( qrayActive );
+	savefile->WriteBool( qrayFullDismembered );
+	savefile->WriteInt( qrayEntnum );
+	savefile->WriteBool( qrayAllowGib );
+	savefile->WriteBool( qrayAllowDismember );
+	savefile->WriteBool( qrayHeadOffsetValid );
+	savefile->WriteVec3( qrayHeadLocalOrigin );
+	savefile->WriteMat3( qrayHeadLocalAxis );
 }
 
 /*
@@ -129,6 +137,39 @@ idAF::Restore
 */
 void idAF::Restore( idRestoreGame *savefile ) {
 	StopQrayRagdoll();
+
+	qrayActive = false;
+	qrayFullDismembered = false;
+	qrayEntnum = -1;
+	qrayHasImpulse = false;
+	qrayImpulseDir.Zero();
+	qrayImpulseDamage = 0.0f;
+	qrayAllowGib = false;
+	qrayAllowDismember = false;
+	qrayScenario = QRAY_KILL_RAGDOLL;
+	qraySeverCount = 0;
+	qrayWeaponClass = QRAY_WPN_UNKNOWN;
+	qrayDismemberZone = 0;
+	qrayIsExplosion = false;
+	qrayHasQuad = false;
+	qrayIsDirectHit = false;
+	qrayHasHitPoint = false;
+	qrayHitPoint.Zero();
+	qrayLastHitTime = -1;
+	qrayPoseValid = false;
+	qrayPoseNumJoints = 0;
+	qrayPoseTime = -1;
+	qrayPoseMats.Clear();
+	qrayPoseOrigin.Zero();
+	qrayPoseAxis.Identity();
+	qrayPoseVelocity.Zero();
+	qrayPrevValid = false;
+	qrayPrevTime = -1;
+	qrayPrevOrigin.Zero();
+	qrayPrevAxis.Identity();
+	qrayHeadOffsetValid = false;
+	qrayHeadLocalOrigin.Zero();
+	qrayHeadLocalAxis.Identity();
 
 	savefile->ReadObject( reinterpret_cast<idClass *&>( self ) );
 	savefile->ReadString( name );
@@ -153,17 +194,55 @@ void idAF::Restore( idRestoreGame *savefile ) {
 
 	savefile->ReadStaticObject( physicsObj );
 
-	if ( self ) {
-		if ( isActive ) {
-			// clear all animations
-			animator->ClearAllAnims( gameLocal.time, 0 );
-			animator->ClearAllJoints();
-
-			// switch to articulated figure physics
-			self->RestorePhysics( &physicsObj );
-			physicsObj.EnableClip();
+	if ( savefile->GetInternalSavegameVersion() >= 2 ) {
+		savefile->ReadBool( qrayActive );
+		savefile->ReadBool( qrayFullDismembered );
+		savefile->ReadInt( qrayEntnum );
+		savefile->ReadBool( qrayAllowGib );
+		savefile->ReadBool( qrayAllowDismember );
+		savefile->ReadBool( qrayHeadOffsetValid );
+		savefile->ReadVec3( qrayHeadLocalOrigin );
+		savefile->ReadMat3( qrayHeadLocalAxis );
+		if ( qrayActive && self && qrayEntnum < 0 ) {
+			qrayEntnum = self->entityNumber;
 		}
-		UpdateAnimation();
+	}
+
+	if ( self ) {
+		if ( qrayActive ) {
+			if ( animator ) {
+				animator->ClearAllAnims( gameLocal.time, 0 );
+				animator->ClearAllJoints();
+			}
+			if ( isActive ) {
+				self->RestorePhysics( &physicsObj );
+			}
+			physicsObj.PutToRest();
+			physicsObj.DisableClip();
+			physicsObj.UnlinkClip();
+			self->BecomeInactive( TH_PHYSICS );
+			// Invariant: idRestoreGame::CallRestore_r restores base-to-derived, so idAF::Restore()
+			// runs inside idAFEntity_Base::Restore() before idActor::Restore() (head) and
+			// idAI::Restore() (idAI::physicsObj.clipModel). Never invoke virtual Hide() or
+			// ClearQrayCorpseOverlays() here; SyncQrayPostRestore() runs after RestoreObjects().
+			if ( !qrayFullDismembered && !IsQrayRagdollAlive() ) {
+				qrayFullDismembered = true;
+			}
+			if ( !qrayFullDismembered ) {
+				self->BecomeActive( TH_UPDATEVISUALS );
+			}
+		} else {
+			if ( isActive ) {
+				// clear all animations
+				animator->ClearAllAnims( gameLocal.time, 0 );
+				animator->ClearAllJoints();
+
+				// switch to articulated figure physics
+				self->RestorePhysics( &physicsObj );
+				physicsObj.EnableClip();
+			}
+			UpdateAnimation();
+		}
 	}
 }
 

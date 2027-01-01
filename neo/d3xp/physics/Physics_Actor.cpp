@@ -212,7 +212,9 @@ idPhysics_Actor::SetClipMask
 ================
 */
 void idPhysics_Actor::SetContents( int contents, int id ) {
-	clipModel->SetContents( contents );
+	if ( clipModel ) {
+		clipModel->SetContents( contents );
+	}
 }
 
 /*
