@@ -39,6 +39,7 @@ If you have questions concerning this license or the applicable additional terms
 #ifdef D3_QUAKERAY
 #include "renderer/qray/QrayDecals.h"
 #include "renderer/qray/QrayGameplayFx.h"
+#include "renderer/qray/QrayLights.h"
 #include "renderer/qray/QrayScene.h"
 #endif
 
@@ -383,6 +384,11 @@ qhandle_t idRenderWorldLocal::AddLightDef( const renderLight_t *rlight ) {
 		}
 	}
 	UpdateLightDef( lightHandle, rlight );
+#ifdef D3_QUAKERAY
+	if ( rlight != NULL ) {
+		QrayLights_OnAddLightDef( this, lightHandle, *rlight );
+	}
+#endif
 
 	return lightHandle;
 }
@@ -485,6 +491,10 @@ void idRenderWorldLocal::FreeLightDef( qhandle_t lightHandle ) {
 	if ( session->writeDemo && light->archived ) {
 		WriteFreeLight( lightHandle );
 	}
+
+#ifdef D3_QUAKERAY
+	QrayLights_OnFreeLightDef( this, lightHandle );
+#endif
 
 	delete light;
 	lightDefs[lightHandle] = NULL;

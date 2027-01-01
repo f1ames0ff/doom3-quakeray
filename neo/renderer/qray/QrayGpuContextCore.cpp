@@ -326,7 +326,6 @@ bool BuildD3GpuRequirements(const D3GpuRequirementsConfig &cfg,
 
     outStorage.nvrhiFeatures = {
         nvrhi::Feature::RayTracingAccelStruct,
-        nvrhi::Feature::RayTracingPipeline,
         nvrhi::Feature::RayQuery,
         nvrhi::Feature::ComputeQueue,
         nvrhi::Feature::CopyQueue,
