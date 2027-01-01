@@ -240,6 +240,7 @@ public:
 	bool					IsGibbed() { return gibbed; };
 #endif
 	void					SetQrayPendingImpact( const idVec3 &point, bool isDirectHit );
+	bool					IsQrayOrganicCorpse( void ) const;
 
 protected:
 	idRenderModel *			skeletonModel;

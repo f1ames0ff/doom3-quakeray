@@ -635,6 +635,137 @@ inline std::string QrayCanonicalizeD3BoneName(const char *origName)
     return orig;
 }
 
+// Doom 3 idMat3 uses row-vector multiplication (world = local * axis), so axis[0..2]
+// are the columns of the standard column-vector rotation matrix R (R[r][c] = axis9[c*3+r]).
+inline void QrayD3AxisToQuatXYZW(const float axis9[9], float outQuat[4])
+{
+    if (!outQuat)
+    {
+        return;
+    }
+    if (!axis9)
+    {
+        outQuat[0] = 0.0f;
+        outQuat[1] = 0.0f;
+        outQuat[2] = 0.0f;
+        outQuat[3] = 1.0f;
+        return;
+    }
+    const float m00 = axis9[0], m01 = axis9[3], m02 = axis9[6];
+    const float m10 = axis9[1], m11 = axis9[4], m12 = axis9[7];
+    const float m20 = axis9[2], m21 = axis9[5], m22 = axis9[8];
+    const float tr = m00 + m11 + m22;
+    float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+    if (tr > 0.0f)
+    {
+        const float s = std::sqrt(tr + 1.0f) * 2.0f;
+        qw = 0.25f * s;
+        qx = (m21 - m12) / s;
+        qy = (m02 - m20) / s;
+        qz = (m10 - m01) / s;
+    }
+    else if (m00 > m11 && m00 > m22)
+    {
+        const float s = std::sqrt(1.0f + m00 - m11 - m22) * 2.0f;
+        qw = (m21 - m12) / s;
+        qx = 0.25f * s;
+        qy = (m01 + m10) / s;
+        qz = (m02 + m20) / s;
+    }
+    else if (m11 > m22)
+    {
+        const float s = std::sqrt(1.0f + m11 - m00 - m22) * 2.0f;
+        qw = (m02 - m20) / s;
+        qx = (m01 + m10) / s;
+        qy = 0.25f * s;
+        qz = (m12 + m21) / s;
+    }
+    else
+    {
+        const float s = std::sqrt(1.0f + m22 - m00 - m11) * 2.0f;
+        qw = (m10 - m01) / s;
+        qx = (m02 + m20) / s;
+        qy = (m12 + m21) / s;
+        qz = 0.25f * s;
+    }
+    const float lenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (lenSq > 1.0e-12f && std::isfinite(lenSq))
+    {
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        outQuat[0] = qx * invLen;
+        outQuat[1] = qy * invLen;
+        outQuat[2] = qz * invLen;
+        outQuat[3] = qw * invLen;
+    }
+    else
+    {
+        outQuat[0] = 0.0f;
+        outQuat[1] = 0.0f;
+        outQuat[2] = 0.0f;
+        outQuat[3] = 1.0f;
+    }
+}
+
+inline void QrayQuatXYZWToD3Axis(const float quat[4], float outAxis9[9])
+{
+    if (!outAxis9)
+    {
+        return;
+    }
+    if (!quat)
+    {
+        outAxis9[0] = 1.0f; outAxis9[1] = 0.0f; outAxis9[2] = 0.0f;
+        outAxis9[3] = 0.0f; outAxis9[4] = 1.0f; outAxis9[5] = 0.0f;
+        outAxis9[6] = 0.0f; outAxis9[7] = 0.0f; outAxis9[8] = 1.0f;
+        return;
+    }
+    float x = quat[0], y = quat[1], z = quat[2], w = quat[3];
+    const float lenSq = x * x + y * y + z * z + w * w;
+    if (lenSq > 1.0e-12f && std::isfinite(lenSq))
+    {
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        x *= invLen; y *= invLen; z *= invLen; w *= invLen;
+    }
+    else
+    {
+        x = 0.0f; y = 0.0f; z = 0.0f; w = 1.0f;
+    }
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+
+    // Columns of R stored into Doom 3 axis[0], axis[1], axis[2]
+    outAxis9[0] = 1.0f - 2.0f * (yy + zz);
+    outAxis9[1] = 2.0f * (xy + wz);
+    outAxis9[2] = 2.0f * (xz - wy);
+
+    outAxis9[3] = 2.0f * (xy - wz);
+    outAxis9[4] = 1.0f - 2.0f * (xx + zz);
+    outAxis9[5] = 2.0f * (yz + wx);
+
+    outAxis9[6] = 2.0f * (xz + wy);
+    outAxis9[7] = 2.0f * (yz - wx);
+    outAxis9[8] = 1.0f - 2.0f * (xx + yy);
+}
+
+inline float QrayComputeRigidBodyMassKg(float d3Mass, bool isDebris)
+{
+    const float scaled = (std::isfinite(d3Mass) && d3Mass > 0.0f) ? (d3Mass * 0.375f) : 10.0f;
+    return isDebris ? std::clamp(scaled, 0.3f, 25.0f) : std::clamp(scaled, 0.5f, 300.0f);
+}
+
+inline void QrayMapRigidBodyMaterial(float contactFriction, float bouncyness,
+                                     float linearFriction, float angularFriction,
+                                     bool isBarrel,
+                                     float &outFriction, float &outRestitution,
+                                     float &outLinDamp, float &outAngDamp)
+{
+    outFriction = std::clamp(0.45f + contactFriction * 0.5f, 0.35f, 0.95f);
+    outRestitution = std::clamp(bouncyness * 0.35f, 0.02f, 0.55f);
+    outLinDamp = std::clamp(linearFriction * 0.15f, 0.04f, 0.40f);
+    outAngDamp = isBarrel ? 0.08f : std::clamp(angularFriction * 0.25f, 0.08f, 0.60f);
+}
+
 struct QraySkinOverrideSnapshot
 {
     int32_t token = 0;

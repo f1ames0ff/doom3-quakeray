@@ -3044,7 +3044,14 @@ void idWeapon::Event_Melee( void ) {
 				return;
 			}
 
-			ent->ApplyImpulse( this, tr.c.id, tr.c.point, impulse );
+			idVec3 swingDir = playerViewAxis[0];
+			if ( swingDir * tr.c.normal > 0.0f ) {
+				swingDir = -tr.c.normal;
+			}
+			const float meleeImpNs = QrayWeaponRigidImpulseNs( QRAY_WPN_MELEE, meleeDefName ) * owner->PowerUpModifier( SPEED );
+			if ( !Game_TryApplyQrayRigidImpulseNs( ent, tr.c.id, tr.c.point, swingDir * meleeImpNs ) ) {
+				ent->ApplyImpulse( this, tr.c.id, tr.c.point, impulse );
+			}
 
 			// weapon stealing - do this before damaging so weapons are not dropped twice
 			if ( gameLocal.isMultiplayer

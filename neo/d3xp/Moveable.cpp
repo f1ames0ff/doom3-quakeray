@@ -447,6 +447,7 @@ void idMoveable::InitInitialSpline( int startTime ) {
 		initialSplineDir = initialSpline->GetCurrentFirstDerivative( startTime );
 		initialSplineDir *= physicsObj.GetAxis().Transpose();
 		initialSplineDir.Normalize();
+		physicsObj.SetQrayScriptedKinematic( true );
 		BecomeActive( TH_THINK );
 	}
 }
@@ -473,6 +474,7 @@ bool idMoveable::FollowInitialSplinePath( void ) {
 		} else {
 			delete initialSpline;
 			initialSpline = NULL;
+			physicsObj.SetQrayScriptedKinematic( false );
 		}
 	}
 	return false;
@@ -691,6 +693,15 @@ void idBarrel::BarrelThink( void ) {
 
 	// run physics
 	RunPhysics();
+
+	if ( physicsObj.IsQrayJoltActive() ) {
+		additionalRotation = 0.0f;
+		additionalAxis.Identity();
+		lastOrigin = GetPhysics()->GetOrigin();
+		lastAxis = GetPhysics()->GetAxis();
+		Present();
+		return;
+	}
 
 	// only need to give the visual model an additional rotation if the physics were run
 	if ( !wasAtRest ) {

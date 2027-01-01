@@ -1781,6 +1781,17 @@ void idMoveableItem::Think( void ) {
 	Present();
 }
 
+/*
+================
+idMoveableItem::UpdateQrayTrigger
+================
+*/
+void idMoveableItem::UpdateQrayTrigger( void ) {
+	if ( trigger ) {
+		trigger->Link( gameLocal.clip, this, 0, GetPhysics()->GetOrigin(), mat3_identity );
+	}
+}
+
 #ifdef _D3XP
 /*
 =================

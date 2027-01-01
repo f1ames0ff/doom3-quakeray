@@ -64,6 +64,7 @@ bool QrayScene_MaterialUsesAuthoredDtal(const std::string &normName);
 bool QrayScene_GetAuthoredMaterialOverride(const std::string &normName,
                                            EditorMaterialParams &outParams);
 bool QrayScene_IsBakedStaticEntity(const class idRenderEntityLocal *entDef);
+bool QrayScene_IsBakedStaticModel(const char *modelName, const float origin[3], const float axis9[9]);
 bool QrayScene_ResolveDynamicSurfaceOverride(const std::string &normName,
                                             const float worldCentroid[3],
                                             bool &outRenderEnabled,

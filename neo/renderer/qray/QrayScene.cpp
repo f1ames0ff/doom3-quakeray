@@ -1725,21 +1725,30 @@ bool QrayScene_MaterialUsesAuthoredDtal(const std::string &normName)
     return usesDtal;
 }
 
+bool QrayScene_IsBakedStaticModel(const char *modelName, const float origin[3], const float axis9[9])
+{
+    if (!modelName || modelName[0] == '\0' || !origin || !axis9 || !g_hasStaticScene || g_bakedByModel.empty())
+    {
+        return false;
+    }
+    const std::string normModel = NormalizeEditorAssetPath(modelName);
+    const auto it = g_bakedByModel.find(normModel);
+    if (it == g_bakedByModel.end())
+    {
+        return false;
+    }
+    const float rot[3][3] = {
+        { axis9[0], axis9[1], axis9[2] },
+        { axis9[3], axis9[4], axis9[5] },
+        { axis9[6], axis9[7], axis9[8] },
+    };
+    return IsBakedD3EntityMatch(it->second, origin, rot);
+}
+
 bool QrayScene_IsBakedStaticEntity(const idRenderEntityLocal *entDef)
 {
     if (!entDef || !entDef->parms.hModel || !g_hasStaticScene || g_bakedByModel.empty() ||
         entDef->parms.customSkin != nullptr || entDef->parms.customShader != nullptr)
-    {
-        return false;
-    }
-    const char *mName = entDef->parms.hModel->Name();
-    if (!mName || mName[0] == '\0')
-    {
-        return false;
-    }
-    const std::string normModel = NormalizeEditorAssetPath(mName);
-    const auto it = g_bakedByModel.find(normModel);
-    if (it == g_bakedByModel.end())
     {
         return false;
     }
@@ -1748,12 +1757,12 @@ bool QrayScene_IsBakedStaticEntity(const idRenderEntityLocal *entDef)
         entDef->parms.origin.y,
         entDef->parms.origin.z,
     };
-    const float rot[3][3] = {
-        { entDef->parms.axis[0][0], entDef->parms.axis[0][1], entDef->parms.axis[0][2] },
-        { entDef->parms.axis[1][0], entDef->parms.axis[1][1], entDef->parms.axis[1][2] },
-        { entDef->parms.axis[2][0], entDef->parms.axis[2][1], entDef->parms.axis[2][2] },
+    const float axis9[9] = {
+        entDef->parms.axis[0][0], entDef->parms.axis[0][1], entDef->parms.axis[0][2],
+        entDef->parms.axis[1][0], entDef->parms.axis[1][1], entDef->parms.axis[1][2],
+        entDef->parms.axis[2][0], entDef->parms.axis[2][1], entDef->parms.axis[2][2],
     };
-    return IsBakedD3EntityMatch(it->second, origin, rot);
+    return QrayScene_IsBakedStaticModel(entDef->parms.hModel->Name(), origin, axis9);
 }
 
 bool QrayScene_ResolveDynamicSurfaceOverride(const std::string &normName,

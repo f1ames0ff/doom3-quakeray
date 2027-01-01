@@ -96,6 +96,99 @@ static inline float QrayDefaultWeaponImpulseScale( int weaponClass ) {
 	}
 }
 
+static inline int QrayStrContainsNoCase( const char *haystack, const char *needle ) {
+	if ( !haystack || !needle || needle[0] == '\0' ) {
+		return 0;
+	}
+	for ( const char *h = haystack; *h != '\0'; ++h ) {
+		const char *p = h;
+		const char *q = needle;
+		while ( *p != '\0' && *q != '\0' ) {
+			char cp = *p;
+			char cq = *q;
+			if ( cp >= 'A' && cp <= 'Z' ) {
+				cp = (char)( cp - 'A' + 'a' );
+			}
+			if ( cq >= 'A' && cq <= 'Z' ) {
+				cq = (char)( cq - 'A' + 'a' );
+			}
+			if ( cp != cq ) {
+				break;
+			}
+			++p;
+			++q;
+		}
+		if ( *q == '\0' ) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// Fixed Newtonian momentum (N*s = kg*m/s) delivered by one projectile/pellet/strike
+// to any rigid body regardless of the target object's mass or class.
+static inline float QrayWeaponRigidImpulseNs( int weaponClass, const char *damageDefName ) {
+	switch ( weaponClass ) {
+	case QRAY_WPN_BULLET:
+		return 6.5f;
+	case QRAY_WPN_MACHINEGUN:
+		return 5.0f;
+	case QRAY_WPN_CHAINGUN:
+		return 8.5f;
+	case QRAY_WPN_SHOTGUN:
+		return 3.8f;
+	case QRAY_WPN_SHOTGUN_DOUBLE:
+		return 4.0f;
+	case QRAY_WPN_PLASMA:
+		return 14.0f;
+	case QRAY_WPN_MELEE:
+		if ( QrayStrContainsNoCase( damageDefName, "chainsaw" ) ) {
+			return 8.0f;
+		}
+		if ( QrayStrContainsNoCase( damageDefName, "flashlight" ) ) {
+			return 22.0f;
+		}
+		return 28.0f;
+	case QRAY_WPN_GRENADE:
+		return 4.0f;
+	case QRAY_WPN_EXPLOSIVE:
+		return 45.0f;
+	case QRAY_WPN_FULL:
+		return 65.0f;
+	default:
+		if ( QrayStrContainsNoCase( damageDefName, "cgun" ) ) {
+			return 8.5f;
+		}
+		if ( QrayStrContainsNoCase( damageDefName, "fireball" ) ||
+			 QrayStrContainsNoCase( damageDefName, "blast" ) ) {
+			return 14.0f;
+		}
+		return 10.0f;
+	}
+}
+
+static inline float QrayExplosionRigidImpulseNs( float d3Push, float distQu, float radiusQu ) {
+	if ( d3Push <= 0.0f || radiusQu <= 1.0f || distQu >= radiusQu ) {
+		return 0.0f;
+	}
+	const float clampedDist = ( distQu > 0.0f ) ? distQu : 0.0f;
+	const float falloff = 1.0f - ( clampedDist / radiusQu );
+	const float imp = d3Push * 0.018f * falloff;
+	return ( imp > 400.0f ) ? 400.0f : imp;
+}
+
+// Distinguishes placed organic corpses (env_ragdoll_*, env_harvest_*) from non-organic
+// articulated fixtures (hanging lamps, cables/wires, pipes, chains, ropes, robot ragdolls).
+static inline int QrayIsOrganicAFEntity( int bleed, int gib, const char *entityDefName,
+                                         const char *modelName, const char *afName ) {
+	if ( QrayStrContainsNoCase( entityDefName, "sentry" ) ||
+		 QrayStrContainsNoCase( modelName, "sentry" ) ||
+		 QrayStrContainsNoCase( afName, "sentry" ) ) {
+		return 0;
+	}
+	return ( bleed != 0 || gib != 0 ) ? 1 : 0;
+}
+
 typedef struct qrayGameRagdollSpawn_s {
 	int				entnum;
 	const char *	modelPath;			// Doom 3 MD5 model path
@@ -154,7 +247,7 @@ typedef struct qrayGameKillDecision_s {
 	int				severCount;	// limbs to sever for partial / all limbs for full
 } qrayGameKillDecision_t;
 
-// Moving brush model (door, lift, platform) mirrored into Jolt as a kinematic body.
+// Moving brush model (door, lift, platform) or static prop/breakable mirrored into Jolt.
 typedef struct qrayGameBrush_s {
 	uint64_t		key;				// stable key (entity number based)
 	const float *	verticesXyz;		// model-local vertices, Doom 3 units
@@ -163,7 +256,78 @@ typedef struct qrayGameBrush_s {
 	int				numIndices;
 	float			origin[3];
 	float			anglesDeg[3];		// pitch, yaw, roll
+	int				entnum;				// entity number for contact tags (-1 if none)
+	int				isStatic;			// 1 for unbaked static/damagable/intact breakable colliders
+	int				hasAxis;			// 1 when axis[9] is valid and overrides anglesDeg
+	float			axis[9];			// Doom 3 idMat3 row-major basis (axis[0..2] in world space)
 } qrayGameBrush_t;
+
+typedef enum qrayGameRigidShape_e {
+	QRAY_RIGID_SHAPE_BOX = 0,
+	QRAY_RIGID_SHAPE_CYLINDER = 1,
+	QRAY_RIGID_SHAPE_CONVEX_HULL = 2
+} qrayGameRigidShape_t;
+
+enum {
+	QRAY_RIGID_FLAG_DEBRIS = 1u << 0,
+	QRAY_RIGID_FLAG_START_SLEEPING = 1u << 1,
+	QRAY_RIGID_FLAG_START_KINEMATIC = 1u << 2,
+	QRAY_RIGID_FLAG_CONTINUOUS = 1u << 3,
+	QRAY_RIGID_FLAG_NO_SLEEP = 1u << 4
+};
+
+typedef struct qrayGameRigidBodyDesc_s {
+	int						entnum;
+	qrayGameRigidShape_t	shapeType;
+	uint32_t				flags;
+	float					origin[3];
+	float					axis[9];			// Doom 3 idMat3
+	float					halfExtents[3];
+	float					localOffset[3];
+	float					radius;
+	float					halfHeight;
+	int						cylinderAxis;		// 0=X, 1=Y, 2=Z
+	const float *			hullPointsLocal;
+	int						numHullPoints;
+	float					d3Mass;
+	float					contactFriction;
+	float					bouncyness;
+	float					linearFriction;
+	float					angularFriction;
+	int						isBarrel;
+	float					gravityFactor;
+	float					linearVelocity[3];
+	float					angularVelocity[3];
+} qrayGameRigidBodyDesc_t;
+
+typedef struct qrayGameRigidBodyState_s {
+	float	origin[3];
+	float	axis[9];
+	float	linearVelocity[3];
+	float	angularVelocity[3];
+	int		isActive;
+	int		isKinematic;
+	int		hasGroundContact;
+} qrayGameRigidBodyState_t;
+
+typedef struct qrayGameRigidBodyContact_s {
+	uint32_t	handle;
+	int			entnum;
+	int			otherEntnum;
+	int			otherIsRigidBody;
+	int			otherIsKinematic;
+	float		contactPos[3];
+	float		normalIntoBody[3];
+	float		closingSpeed;
+} qrayGameRigidBodyContact_t;
+
+typedef struct qrayGameKinematicActor_s {
+	uint64_t	actorKey;
+	int			entnum;
+	int			isPlayer;
+	float		center[3];
+	float		halfExtents[3];
+} qrayGameKinematicActor_t;
 
 typedef struct qrayGameHitRayResult_s {
 	int				hitEntnum;
@@ -195,7 +359,8 @@ typedef struct qrayGamePhysics_s {
 	int		(*ResolveKill)( const qrayGameKillContext_t *ctx, qrayGameKillDecision_t *out );
 	int		(*GetRagdollBoneTransform)( int entnum, const char *boneName, float outMat12[12] );
 	int		(*ApplyExplosion)( const float posQu[3], float radiusQu, float damage, int weaponClass,
-							   int hasQuad, int allowDismember, qrayGameExplosionResult_t *out );
+							   int hasQuad, int allowDismember, int affectRigidBodies,
+							   qrayGameExplosionResult_t *out );
 	int		(*ApplyHitRay)( const float startQu[3], const float endQu[3], float radiusQu, float damage,
 							int ignoreEntnum, int weaponClass, int hasQuad, uint32_t cutSeed,
 							int allowDismember, qrayGameHitRayResult_t *out );
@@ -211,6 +376,27 @@ typedef struct qrayGamePhysics_s {
 	int		(*SaveState)( uint8_t **outData, int *outSize );
 	void	(*FreeSavedState)( uint8_t *data );
 	int		(*RestoreState)( const uint8_t *data, int size );
+
+	// v8 rigid-body & kinematic-actor API for level physical objects
+	int			(*IsRigidBodiesEnabled)( void );
+	uint32_t	(*CreateRigidBody)( const qrayGameRigidBodyDesc_t *desc, float *outMassKg );
+	void		(*DestroyRigidBody)( uint32_t handle );
+	void		(*ClearRigidBodies)( void );
+	void		(*SetRigidBodyPose)( uint32_t handle, const float origin[3], const float axis[9], int wake );
+	void		(*MoveRigidBodyKinematic)( uint32_t handle, const float origin[3], const float axis[9], float dt );
+	void		(*SetRigidBodyVelocity)( uint32_t handle, const float linVel[3], const float angVel[3], int wake );
+	void		(*SetRigidBodyMotion)( uint32_t handle, int isKinematic );
+	void		(*SetRigidBodyGravityFactor)( uint32_t handle, float gravityFactor );
+	void		(*SetRigidBodyCollisionEnabled)( uint32_t handle, int enabled );
+	void		(*SetRigidBodySleeping)( uint32_t handle, int sleeping );
+	void		(*ApplyRigidBodyImpulse)( uint32_t handle, const float impulseNs[3], const float worldPoint[3] );
+	void		(*ApplyRigidBodyForce)( uint32_t handle, const float forceN[3], const float worldPoint[3] );
+	int			(*GetRigidBodyState)( uint32_t handle, qrayGameRigidBodyState_t *outState );
+	int			(*PopRigidBodyContact)( qrayGameRigidBodyContact_t *outContact );
+	void		(*SyncKinematicActors)( const qrayGameKinematicActor_t *actors, int count, float dt );
+	void		(*StepSimulation)( float dtSec );
+	void		(*OnMapReset)( void );
+	int			(*IsBakedStaticModel)( const char *modelName, const float origin[3], const float axis[9] );
 } qrayGamePhysics_t;
 
 #endif /* !__QRAY_GAME_PHYSICS_H__ */

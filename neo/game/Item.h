@@ -162,6 +162,7 @@ public:
 	void					Spawn( void );
 	virtual void			Think( void );
 	virtual bool			Pickup( idPlayer *player );
+	void					UpdateQrayTrigger( void );
 
 	static void				DropItems( idAnimatedEntity *ent, const char *type, idList<idEntity *> *list );
 	static idEntity	*		DropItem( const char *classname, const idVec3 &origin, const idMat3 &axis, const idVec3 &velocity, int activateDelay, int removeDelay );

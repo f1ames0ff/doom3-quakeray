@@ -648,6 +648,29 @@ void idBrittleFracture::ApplyImpulse( idEntity *ent, int id, const idVec3 &point
 
 /*
 ================
+idBrittleFracture::IsQrayShardJoltActive
+================
+*/
+bool idBrittleFracture::IsQrayShardJoltActive( int id ) const {
+	return id >= 0 && id < shards.Num() &&
+		   shards[id]->droppedTime != -1 &&
+		   shards[id]->physicsObj.IsQrayJoltActive();
+}
+
+/*
+================
+idBrittleFracture::ApplyQrayShardImpulseNs
+================
+*/
+bool idBrittleFracture::ApplyQrayShardImpulseNs( int id, const idVec3 &point, const idVec3 &impulseNs ) {
+	if ( id < 0 || id >= shards.Num() || shards[id]->droppedTime == -1 ) {
+		return false;
+	}
+	return shards[id]->physicsObj.ApplyQrayImpulseNs( point, impulseNs );
+}
+
+/*
+================
 idBrittleFracture::AddForce
 ================
 */

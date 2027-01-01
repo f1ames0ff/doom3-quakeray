@@ -72,6 +72,8 @@ public:
 	virtual void				Present( void );
 	virtual void				Think( void );
 	virtual void				ApplyImpulse( idEntity *ent, int id, const idVec3 &point, const idVec3 &impulse );
+	bool						IsQrayShardJoltActive( int id ) const;
+	bool						ApplyQrayShardImpulseNs( int id, const idVec3 &point, const idVec3 &impulseNs );
 	virtual void				AddForce( idEntity *ent, int id, const idVec3 &point, const idVec3 &force );
 	virtual void				AddDamageEffect( const trace_t &collision, const idVec3 &velocity, const char *damageDefName );
 	virtual void				Killed( idEntity *inflictor, idEntity *attacker, int damage, const idVec3 &dir, int location );

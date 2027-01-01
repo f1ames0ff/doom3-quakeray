@@ -171,6 +171,7 @@ public:
 	virtual bool			Collide( const trace_t &collision, const idVec3 &velocity );
 #endif
 	virtual bool			Pickup( idPlayer *player );
+	void					UpdateQrayTrigger( void );
 
 	static void				DropItems( idAnimatedEntity *ent, const char *type, idList<idEntity *> *list );
 	static idEntity	*		DropItem( const char *classname, const idVec3 &origin, const idMat3 &axis, const idVec3 &velocity, int activateDelay, int removeDelay );

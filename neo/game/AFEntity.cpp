@@ -1120,6 +1120,23 @@ void idAFEntity_Gibbable::SetQrayPendingImpact( const idVec3 &point, bool isDire
 
 /*
 ================
+idAFEntity_Gibbable::IsQrayOrganicCorpse
+================
+*/
+bool idAFEntity_Gibbable::IsQrayOrganicCorpse( void ) const {
+	const char *modelName = ( renderEntity.hModel != NULL )
+								? renderEntity.hModel->Name()
+								: spawnArgs.GetString( "model" );
+	return QrayIsOrganicAFEntity(
+		spawnArgs.GetBool( "bleed", "0" ) ? 1 : 0,
+		spawnArgs.GetBool( "gib", "0" ) ? 1 : 0,
+		GetEntityDefName(),
+		modelName,
+		af.GetName() ) != 0;
+}
+
+/*
+================
 idAFEntity_Gibbable::Damage
 ================
 */
@@ -1151,7 +1168,7 @@ void idAFEntity_Gibbable::Damage( idEntity *inflictor, idEntity *attacker, const
 		health = -1;
 		return;
 	}
-	if ( dmg > 0.0f && af.IsLoaded() && qrayGamePhysics &&
+	if ( dmg > 0.0f && af.IsLoaded() && IsQrayOrganicCorpse() && qrayGamePhysics &&
 		 qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
 		 qrayGamePhysics->SpawnRagdoll && renderEntity.hModel ) {
 		if ( qrayAccumTime != gameLocal.time ) {
@@ -1224,7 +1241,7 @@ idAFEntity_Gibbable::Gib
 void idAFEntity_Gibbable::Gib( const idVec3 &dir, const char *damageDefName ) {
 	// Doom 3 legacy gib models, skeleton spawn and timed corpse removal are disabled;
 	// route crush/gib events into Jolt without spawning stock gibs or removing the body.
-	if ( gibbed || af.IsQrayActive() ) {
+	if ( gibbed || af.IsQrayActive() || !IsQrayOrganicCorpse() ) {
 		return;
 	}
 	if ( af.IsLoaded() && qrayGamePhysics &&
@@ -1644,7 +1661,7 @@ idAFEntity_WithAttachedHead::Gib
 */
 void idAFEntity_WithAttachedHead::Gib( const idVec3 &dir, const char *damageDefName ) {
 	// Doom 3 legacy gibbing is disabled; QuakeRay Jolt owns the ragdoll/chunks.
-	if ( gibbed || af.IsQrayActive() ) {
+	if ( gibbed || af.IsQrayActive() || !IsQrayOrganicCorpse() ) {
 		return;
 	}
 	idAFEntity_Gibbable::Gib( dir, damageDefName );

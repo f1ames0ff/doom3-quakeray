@@ -152,6 +152,16 @@ public:	// common physics interface
 	const idVec3 &			GetPushedAngularVelocity( const int id = 0 ) const;
 
 	void					SetMaster( idEntity *master, const bool orientated );
+	virtual void			SetGravity( const idVec3 &newGravity );
+	virtual bool			HasGroundContacts( void ) const;
+
+	bool					IsQrayJoltActive( void ) const;
+	bool					ApplyQrayImpulseNs( const idVec3 &point, const idVec3 &impulseNs );
+	void					SetQrayScriptedKinematic( bool enabled );
+	void					DestroyQrayBody( void );
+	static void				QrayPrepareStepAll( float dtSec );
+	static void				QraySyncAllFromJolt( void );
+	static void				QrayClearAllBodies( void );
 
 	void					WriteToSnapshot( idBitMsgDelta &msg ) const;
 	void					ReadFromSnapshot( const idBitMsgDelta &msg );
@@ -185,6 +195,13 @@ private:
 	bool					hasMaster;
 	bool					isOrientated;
 
+	// transient QuakeRay Jolt state (never serialized in Save/Restore)
+	uint32_t				qrayBodyHandle;
+	float					qrayMassKg;
+	bool					qrayScriptedKinematic;
+	bool					qrayMovedThisTick;
+	bool					qrayHasGroundContacts;
+
 private:
 	friend void				RigidBodyDerivatives( const float t, const void *clientData, const float *state, float *derivatives );
 	void					Integrate( const float deltaTime, rigidBodyPState_t &next );
@@ -195,6 +212,10 @@ private:
 	bool					TestIfAtRest( void ) const;
 	void					Rest( void );
 	void					DebugDraw( void );
+	bool					QrayIsEligibleEntity( void ) const;
+	bool					QrayShouldBeKinematic( void ) const;
+	void					EnsureQrayBody( void );
+	void					QraySyncPoseFromState( const struct qrayGameRigidBodyState_s &state );
 };
 
 #endif /* !__PHYSICS_RIGIDBODY_H__ */

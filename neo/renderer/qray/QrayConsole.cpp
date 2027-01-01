@@ -167,6 +167,10 @@ QrayHostExtras ReadHostExtrasFromLegacyCvars()
     {
         host.physicsEnable = c->GetBool();
     }
+    if (const idCVar *c = FindCvar("r_qrayPhysicsObjects"))
+    {
+        host.physicsObjects = c->GetBool();
+    }
     host.physicsCollisionBoxes = QrayPhysics_GetDrawCollisionBoxes();
     if (const idCVar *c = FindCvar("s_qrayAudio"))
     {
@@ -481,6 +485,7 @@ void PushStateToLegacyCvars(const QrayRuntimeBridgeState &state, bool syncUpscal
     SetLegacyCvarQuietFloat("r_qrayMinLuminance", state.host.minLuminance);
     SetLegacyCvarQuietBool("r_qrayLegacyFlares", state.host.legacyFlares);
     SetLegacyCvarQuietBool("r_qrayPhysics", state.host.physicsEnable);
+    SetLegacyCvarQuietBool("r_qrayPhysicsObjects", state.host.physicsObjects);
     QrayPhysics_SetDrawCollisionBoxes(state.host.physicsCollisionBoxes);
 
     SetLegacyCvarQuietBool("s_qrayAudio", state.host.audioEnable);
@@ -580,6 +585,10 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
     {
         state.host.physicsEnable = c->GetBool();
     }
+    else if (std::strcmp(legacyName, "r_qrayPhysicsObjects") == 0)
+    {
+        state.host.physicsObjects = c->GetBool();
+    }
     else if (std::strcmp(legacyName, "s_qrayAudio") == 0)
     {
         state.host.audioEnable = c->GetBool();
@@ -622,7 +631,7 @@ bool ApplyLegacyCvarChange(const char *legacyName, QrInstance inst,
 const char *const kLegacyCvarNames[] = {
     "r_qrayNoTextures", "r_qrayExposureBias", "r_qrayTonemap", "r_qrayEmissionBoost",
     "r_qrayTruelight", "r_qrayUpscaler", "r_qrayMinLuminance", "r_qrayLightScale",
-    "r_qrayUseMapLights", "r_qrayLegacyFlares", "r_qrayPhysics", "s_qrayAudio",
+    "r_qrayUseMapLights", "r_qrayLegacyFlares", "r_qrayPhysics", "r_qrayPhysicsObjects", "s_qrayAudio",
     "s_qrayHrtfProfile", "s_qrayAcousticsMode", "s_qrayAcousticsOverride",
     "s_qrayReverbGain", "s_qrayOcclusion", "s_qrayUnderwater", "s_qrayLoudnessNorm",
 };

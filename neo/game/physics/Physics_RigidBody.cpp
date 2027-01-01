@@ -30,13 +30,42 @@ If you have questions concerning this license or the applicable additional terms
 #include "idlib/math/Quat.h"
 
 #include "gamesys/SysCvar.h"
+#include "framework/QrayGamePhysics.h"
 #include "Entity.h"
 #include "Player.h"
+#include "Moveable.h"
+#include "Item.h"
+#include "Projectile.h"
+#include "AFEntity.h"
+#include "BrittleFracture.h"
 
 #include "physics/Physics_RigidBody.h"
 
 CLASS_DECLARATION( idPhysics_Base, idPhysics_RigidBody )
 END_CLASS
+
+static idList<idPhysics_RigidBody *> qrayRigidBodyInstances;
+
+static inline void QrayPackAxis( const idMat3 &axis, float out[9] ) {
+	out[0] = axis[0].x; out[1] = axis[0].y; out[2] = axis[0].z;
+	out[3] = axis[1].x; out[4] = axis[1].y; out[5] = axis[1].z;
+	out[6] = axis[2].x; out[7] = axis[2].y; out[8] = axis[2].z;
+}
+
+static inline void QrayUnpackAxis( const float in[9], idMat3 &axis ) {
+	axis[0].Set( in[0], in[1], in[2] );
+	axis[1].Set( in[3], in[4], in[5] );
+	axis[2].Set( in[6], in[7], in[8] );
+}
+
+static inline float QrayGravityFactorFromVec( const idVec3 &g ) {
+	return ( g.LengthSqr() > 0.0f ) ? ( -g.z / 800.0f ) : 0.0f;
+}
+
+static inline bool QrayRigidBridgeReady( void ) {
+	return qrayGamePhysics != NULL && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		   qrayGamePhysics->IsRigidBodiesEnabled != NULL && qrayGamePhysics->IsRigidBodiesEnabled() != 0;
+}
 
 const float STOP_SPEED		= 10.0f;
 
@@ -473,6 +502,13 @@ idPhysics_RigidBody::idPhysics_RigidBody( void ) {
 	hasMaster = false;
 	isOrientated = false;
 
+	qrayBodyHandle = 0u;
+	qrayMassKg = 10.0f;
+	qrayScriptedKinematic = false;
+	qrayMovedThisTick = false;
+	qrayHasGroundContacts = false;
+	qrayRigidBodyInstances.Append( this );
+
 #ifdef RB_TIMINGS
 	lastTimerReset = 0;
 #endif
@@ -484,6 +520,8 @@ idPhysics_RigidBody::~idPhysics_RigidBody
 ================
 */
 idPhysics_RigidBody::~idPhysics_RigidBody( void ) {
+	DestroyQrayBody();
+	qrayRigidBodyInstances.Remove( this );
 	if ( clipModel ) {
 		delete clipModel;
 		clipModel = NULL;
@@ -591,6 +629,11 @@ void idPhysics_RigidBody::Restore( idRestoreGame *savefile ) {
 
 	savefile->ReadBool( hasMaster );
 	savefile->ReadBool( isOrientated );
+
+	DestroyQrayBody();
+	qrayScriptedKinematic = false;
+	qrayMovedThisTick = false;
+	qrayHasGroundContacts = false;
 }
 
 /*
@@ -648,6 +691,7 @@ void idPhysics_RigidBody::SetClipModel( idClipModel *model, const float density,
 
 	current.i.linearMomentum.Zero();
 	current.i.angularMomentum.Zero();
+	DestroyQrayBody();
 }
 
 /*
@@ -679,6 +723,7 @@ void idPhysics_RigidBody::SetMass( float mass, int id ) {
 	inverseInertiaTensor = inertiaTensor.Inverse() * (1.0f / 6.0f);
 	this->mass = mass;
 	inverseMass = 1.0f / mass;
+	DestroyQrayBody();
 }
 
 /*
@@ -757,6 +802,9 @@ idPhysics_RigidBody::Activate
 void idPhysics_RigidBody::Activate( void ) {
 	current.atRest = -1;
 	self->BecomeActive( TH_PHYSICS );
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodySleeping ) {
+		qrayGamePhysics->SetRigidBodySleeping( qrayBodyHandle, 0 );
+	}
 }
 
 /*
@@ -768,6 +816,9 @@ idPhysics_RigidBody::PutToRest
 */
 void idPhysics_RigidBody::PutToRest( void ) {
 	Rest();
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodySleeping ) {
+		qrayGamePhysics->SetRigidBodySleeping( qrayBodyHandle, 1 );
+	}
 }
 
 /*
@@ -795,6 +846,10 @@ idPhysics_RigidBody::SetContents
 */
 void idPhysics_RigidBody::SetContents( int contents, int id ) {
 	clipModel->SetContents( contents );
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyCollisionEnabled &&
+		 !( self && self->IsType( idDebris::Type ) ) ) {
+		qrayGamePhysics->SetRigidBodyCollisionEnabled( qrayBodyHandle, contents != 0 ? 1 : 0 );
+	}
 }
 
 /*
@@ -881,6 +936,19 @@ bool idPhysics_RigidBody::Evaluate( int timeStepMSec, int endTimeMSec ) {
 		return true;
 	}
 
+	if ( !hasMaster ) {
+		EnsureQrayBody();
+	}
+	if ( qrayBodyHandle != 0u && !QrayShouldBeKinematic() ) {
+		current.externalForce.Zero();
+		current.externalTorque.Zero();
+		current.pushVelocity.Zero();
+		const bool moved = qrayMovedThisTick;
+		qrayMovedThisTick = false;
+		DebugDraw();
+		return moved;
+	}
+
 #ifdef RB_TIMINGS
 	timer_total.Start();
 #endif
@@ -953,8 +1021,20 @@ bool idPhysics_RigidBody::Evaluate( int timeStepMSec, int endTimeMSec ) {
 		// if the rigid body didn't come to rest or the other entity is not at rest
 		ent = gameLocal.entities[collision.c.entityNum];
 		if ( ent && ( !cameToRest || !ent->IsAtRest() ) ) {
-			// apply impact to other entity
-			ent->ApplyImpulse( self, collision.c.id, collision.c.point, -impulse );
+			bool handledByQrayProjectile = false;
+			if ( self && self->IsType( idProjectile::Type ) ) {
+				if ( ent->GetPhysics() && ent->GetPhysics()->IsType( idPhysics_RigidBody::Type ) &&
+					 static_cast<idPhysics_RigidBody *>( ent->GetPhysics() )->IsQrayJoltActive() ) {
+					handledByQrayProjectile = true;
+				} else if ( ent->IsType( idBrittleFracture::Type ) &&
+							static_cast<idBrittleFracture *>( ent )->IsQrayShardJoltActive( collision.c.id ) ) {
+					handledByQrayProjectile = true;
+				}
+			}
+			if ( !handledByQrayProjectile ) {
+				// apply impact to other entity
+				ent->ApplyImpulse( self, collision.c.id, collision.c.point, -impulse );
+			}
 		}
 	}
 
@@ -1046,6 +1126,14 @@ void idPhysics_RigidBody::ApplyImpulse( const int id, const idVec3 &point, const
 	if ( noImpact ) {
 		return;
 	}
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->ApplyRigidBodyImpulse ) {
+		const float scale = ( qrayMassKg / Max( mass, 0.001f ) ) * 0.025f;
+		const float impNs[3] = { impulse.x * scale, impulse.y * scale, impulse.z * scale };
+		const float pt[3] = { point.x, point.y, point.z };
+		qrayGamePhysics->ApplyRigidBodyImpulse( qrayBodyHandle, impNs, pt );
+		Activate();
+		return;
+	}
 	current.i.linearMomentum += impulse;
 	current.i.angularMomentum += ( point - ( current.i.position + centerOfMass * current.i.orientation ) ).Cross( impulse );
 	Activate();
@@ -1058,6 +1146,14 @@ idPhysics_RigidBody::AddForce
 */
 void idPhysics_RigidBody::AddForce( const int id, const idVec3 &point, const idVec3 &force ) {
 	if ( noImpact ) {
+		return;
+	}
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->ApplyRigidBodyForce ) {
+		const float scale = ( qrayMassKg / Max( mass, 0.001f ) ) * 0.025f;
+		const float forceN[3] = { force.x * scale, force.y * scale, force.z * scale };
+		const float pt[3] = { point.x, point.y, point.z };
+		qrayGamePhysics->ApplyRigidBodyForce( qrayBodyHandle, forceN, pt );
+		Activate();
 		return;
 	}
 	current.externalForce += force;
@@ -1112,6 +1208,12 @@ void idPhysics_RigidBody::RestoreState( void ) {
 	clipModel->Link( gameLocal.clip, self, clipModel->GetId(), current.i.position, current.i.orientation );
 
 	EvaluateContacts();
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyPose ) {
+		const float pos[3] = { current.i.position.x, current.i.position.y, current.i.position.z };
+		float axis9[9];
+		QrayPackAxis( current.i.orientation, axis9 );
+		qrayGamePhysics->SetRigidBodyPose( qrayBodyHandle, pos, axis9, !IsAtRest() ? 1 : 0 );
+	}
 }
 
 /*
@@ -1133,6 +1235,13 @@ void idPhysics_RigidBody::SetOrigin( const idVec3 &newOrigin, int id ) {
 	}
 
 	clipModel->Link( gameLocal.clip, self, clipModel->GetId(), current.i.position, clipModel->GetAxis() );
+
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyPose ) {
+		const float pos[3] = { current.i.position.x, current.i.position.y, current.i.position.z };
+		float axis9[9];
+		QrayPackAxis( current.i.orientation, axis9 );
+		qrayGamePhysics->SetRigidBodyPose( qrayBodyHandle, pos, axis9, 1 );
+	}
 
 	Activate();
 }
@@ -1157,6 +1266,13 @@ void idPhysics_RigidBody::SetAxis( const idMat3 &newAxis, int id ) {
 
 	clipModel->Link( gameLocal.clip, self, clipModel->GetId(), clipModel->GetOrigin(), current.i.orientation );
 
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyPose ) {
+		const float pos[3] = { current.i.position.x, current.i.position.y, current.i.position.z };
+		float axis9[9];
+		QrayPackAxis( current.i.orientation, axis9 );
+		qrayGamePhysics->SetRigidBodyPose( qrayBodyHandle, pos, axis9, 1 );
+	}
+
 	Activate();
 }
 
@@ -1171,6 +1287,13 @@ void idPhysics_RigidBody::Translate( const idVec3 &translation, int id ) {
 	current.i.position += translation;
 
 	clipModel->Link( gameLocal.clip, self, clipModel->GetId(), current.i.position, clipModel->GetAxis() );
+
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyPose ) {
+		const float pos[3] = { current.i.position.x, current.i.position.y, current.i.position.z };
+		float axis9[9];
+		QrayPackAxis( current.i.orientation, axis9 );
+		qrayGamePhysics->SetRigidBodyPose( qrayBodyHandle, pos, axis9, 1 );
+	}
 
 	Activate();
 }
@@ -1198,6 +1321,13 @@ void idPhysics_RigidBody::Rotate( const idRotation &rotation, int id ) {
 	}
 
 	clipModel->Link( gameLocal.clip, self, clipModel->GetId(), current.i.position, current.i.orientation );
+
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyPose ) {
+		const float pos[3] = { current.i.position.x, current.i.position.y, current.i.position.z };
+		float axis9[9];
+		QrayPackAxis( current.i.orientation, axis9 );
+		qrayGamePhysics->SetRigidBodyPose( qrayBodyHandle, pos, axis9, 1 );
+	}
 
 	Activate();
 }
@@ -1227,6 +1357,10 @@ idPhysics_RigidBody::SetLinearVelocity
 */
 void idPhysics_RigidBody::SetLinearVelocity( const idVec3 &newLinearVelocity, int id ) {
 	current.i.linearMomentum = newLinearVelocity * mass;
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyVelocity ) {
+		const float lv[3] = { newLinearVelocity.x, newLinearVelocity.y, newLinearVelocity.z };
+		qrayGamePhysics->SetRigidBodyVelocity( qrayBodyHandle, lv, NULL, 1 );
+	}
 	Activate();
 }
 
@@ -1237,6 +1371,10 @@ idPhysics_RigidBody::SetAngularVelocity
 */
 void idPhysics_RigidBody::SetAngularVelocity( const idVec3 &newAngularVelocity, int id ) {
 	current.i.angularMomentum = newAngularVelocity * inertiaTensor;
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyVelocity ) {
+		const float av[3] = { newAngularVelocity.x, newAngularVelocity.y, newAngularVelocity.z };
+		qrayGamePhysics->SetRigidBodyVelocity( qrayBodyHandle, NULL, av, 1 );
+	}
 	Activate();
 }
 
@@ -1432,13 +1570,458 @@ void idPhysics_RigidBody::SetMaster( idEntity *master, const bool orientated ) {
 			hasMaster = true;
 			isOrientated = orientated;
 			ClearContacts();
+			if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyMotion ) {
+				qrayGamePhysics->SetRigidBodyMotion( qrayBodyHandle, 1 );
+			}
 		}
 	}
 	else {
 		if ( hasMaster ) {
 			hasMaster = false;
+			if ( qrayBodyHandle != 0u && qrayGamePhysics ) {
+				if ( qrayGamePhysics->SetRigidBodyMotion ) {
+					qrayGamePhysics->SetRigidBodyMotion( qrayBodyHandle, 0 );
+				}
+				if ( qrayGamePhysics->SetRigidBodyPose ) {
+					const float pos[3] = { current.i.position.x, current.i.position.y, current.i.position.z };
+					float axis9[9];
+					QrayPackAxis( current.i.orientation, axis9 );
+					qrayGamePhysics->SetRigidBodyPose( qrayBodyHandle, pos, axis9, 1 );
+				}
+				if ( qrayGamePhysics->SetRigidBodyVelocity ) {
+					const idVec3 lv = GetLinearVelocity();
+					const idVec3 av = GetAngularVelocity();
+					const float lvArr[3] = { lv.x, lv.y, lv.z };
+					const float avArr[3] = { av.x, av.y, av.z };
+					qrayGamePhysics->SetRigidBodyVelocity( qrayBodyHandle, lvArr, avArr, 1 );
+				}
+			}
 			Activate();
 		}
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::SetGravity
+================
+*/
+void idPhysics_RigidBody::SetGravity( const idVec3 &newGravity ) {
+	idPhysics_Base::SetGravity( newGravity );
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyGravityFactor ) {
+		qrayGamePhysics->SetRigidBodyGravityFactor( qrayBodyHandle, QrayGravityFactorFromVec( newGravity ) );
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::HasGroundContacts
+================
+*/
+bool idPhysics_RigidBody::HasGroundContacts( void ) const {
+	if ( qrayBodyHandle != 0u ) {
+		return qrayHasGroundContacts;
+	}
+	return idPhysics_Base::HasGroundContacts();
+}
+
+/*
+================
+idPhysics_RigidBody::IsQrayJoltActive
+================
+*/
+bool idPhysics_RigidBody::IsQrayJoltActive( void ) const {
+	return qrayBodyHandle != 0u;
+}
+
+/*
+================
+idPhysics_RigidBody::ApplyQrayImpulseNs
+================
+*/
+bool idPhysics_RigidBody::ApplyQrayImpulseNs( const idVec3 &point, const idVec3 &impulseNs ) {
+	if ( qrayBodyHandle == 0u && !dropToFloor && QrayIsEligibleEntity() ) {
+		EnsureQrayBody();
+	}
+	if ( qrayBodyHandle == 0u || !qrayGamePhysics || !qrayGamePhysics->ApplyRigidBodyImpulse ) {
+		return false;
+	}
+	if ( noImpact || QrayShouldBeKinematic() ) {
+		return true;
+	}
+	if ( impulseNs.LengthSqr() <= 1.0e-10f ) {
+		return true;
+	}
+	const float impNs[3] = { impulseNs.x, impulseNs.y, impulseNs.z };
+	const float pt[3] = { point.x, point.y, point.z };
+	qrayGamePhysics->ApplyRigidBodyImpulse( qrayBodyHandle, impNs, pt );
+	Activate();
+	return true;
+}
+
+/*
+================
+Game_TryApplyQrayRigidImpulseNs
+================
+*/
+bool Game_TryApplyQrayRigidImpulseNs( idEntity *ent, int clipModelId, const idVec3 &point, const idVec3 &impulseNs ) {
+	if ( !ent ) {
+		return false;
+	}
+	if ( ent->GetPhysics() && ent->GetPhysics()->IsType( idPhysics_RigidBody::Type ) ) {
+		return static_cast<idPhysics_RigidBody *>( ent->GetPhysics() )->ApplyQrayImpulseNs( point, impulseNs );
+	}
+	if ( ent->IsType( idBrittleFracture::Type ) ) {
+		return static_cast<idBrittleFracture *>( ent )->ApplyQrayShardImpulseNs( clipModelId, point, impulseNs );
+	}
+	return false;
+}
+
+/*
+================
+idPhysics_RigidBody::SetQrayScriptedKinematic
+================
+*/
+void idPhysics_RigidBody::SetQrayScriptedKinematic( bool enabled ) {
+	if ( qrayScriptedKinematic == enabled ) {
+		return;
+	}
+	qrayScriptedKinematic = enabled;
+	if ( qrayBodyHandle != 0u && qrayGamePhysics && qrayGamePhysics->SetRigidBodyMotion ) {
+		const bool wantKin = QrayShouldBeKinematic();
+		qrayGamePhysics->SetRigidBodyMotion( qrayBodyHandle, wantKin ? 1 : 0 );
+		if ( !wantKin && qrayGamePhysics->SetRigidBodyVelocity ) {
+			const idVec3 lv = GetLinearVelocity();
+			const idVec3 av = GetAngularVelocity();
+			const float lvArr[3] = { lv.x, lv.y, lv.z };
+			const float avArr[3] = { av.x, av.y, av.z };
+			qrayGamePhysics->SetRigidBodyVelocity( qrayBodyHandle, lvArr, avArr, 1 );
+		}
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::DestroyQrayBody
+================
+*/
+void idPhysics_RigidBody::DestroyQrayBody( void ) {
+	if ( qrayBodyHandle != 0u ) {
+		if ( qrayGamePhysics && qrayGamePhysics->DestroyRigidBody ) {
+			qrayGamePhysics->DestroyRigidBody( qrayBodyHandle );
+		}
+		qrayBodyHandle = 0u;
+		qrayHasGroundContacts = false;
+		qrayMovedThisTick = false;
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::QrayIsEligibleEntity
+================
+*/
+bool idPhysics_RigidBody::QrayIsEligibleEntity( void ) const {
+	if ( !QrayRigidBridgeReady() || !self || !clipModel ) {
+		return false;
+	}
+	if ( self->IsType( idProjectile::Type ) || self->IsType( idAFEntity_Base::Type ) ) {
+		return false;
+	}
+	const char *scriptObj = self->spawnArgs.GetString( "scriptobject", "" );
+	if ( scriptObj && scriptObj[0] != '\0' ) {
+		return false;
+	}
+	if ( self->IsType( idMoveable::Type ) && self->spawnArgs.GetBool( "nodrop" ) &&
+		 ( noImpact || self->spawnArgs.GetBool( "noimpact" ) || self->spawnArgs.GetBool( "notPushable" ) ) &&
+		 IsAtRest() ) {
+		return false;
+	}
+	return true;
+}
+
+/*
+================
+idPhysics_RigidBody::QrayShouldBeKinematic
+================
+*/
+bool idPhysics_RigidBody::QrayShouldBeKinematic( void ) const {
+	if ( hasMaster || qrayScriptedKinematic ) {
+		return true;
+	}
+	if ( self && self->spawnArgs.GetBool( "cinematic" ) && gameLocal.inCinematic ) {
+		return true;
+	}
+	return false;
+}
+
+/*
+================
+idPhysics_RigidBody::EnsureQrayBody
+================
+*/
+void idPhysics_RigidBody::EnsureQrayBody( void ) {
+	if ( qrayBodyHandle != 0u || dropToFloor || !QrayIsEligibleEntity() ) {
+		return;
+	}
+	if ( !qrayGamePhysics || !qrayGamePhysics->CreateRigidBody ) {
+		return;
+	}
+
+	const idTraceModel *trm = clipModel->GetTraceModel();
+	const idBounds bounds = trm ? trm->bounds : clipModel->GetBounds();
+	if ( bounds.IsCleared() ) {
+		return;
+	}
+
+	const idVec3 localOffset = bounds.GetCenter();
+	const idVec3 halfExt = ( bounds[1] - bounds[0] ) * 0.5f;
+	const bool isDebris = self->IsType( idDebris::Type ) || self->IsType( idBrittleFracture::Type );
+	const bool isBarrel = self->IsType( idBarrel::Type );
+	const float minExt = Min( halfExt.x, Min( halfExt.y, halfExt.z ) );
+
+	qrayGameRigidBodyDesc_t desc;
+	memset( &desc, 0, sizeof( desc ) );
+	desc.entnum = self->entityNumber;
+	if ( isBarrel || ( trm && trm->type == TRM_CYLINDER ) ) {
+		desc.shapeType = QRAY_RIGID_SHAPE_CYLINDER;
+		desc.cylinderAxis = 2;
+		desc.radius = Max( halfExt.x, halfExt.y );
+		desc.halfHeight = halfExt.z;
+	} else if ( trm && trm->type == TRM_BOX ) {
+		desc.shapeType = QRAY_RIGID_SHAPE_BOX;
+	} else if ( trm && trm->numVerts >= 3 ) {
+		desc.shapeType = QRAY_RIGID_SHAPE_CONVEX_HULL;
+	} else {
+		desc.shapeType = QRAY_RIGID_SHAPE_BOX;
+	}
+
+	static float hullPts[MAX_TRACEMODEL_VERTS * 3];
+	if ( desc.shapeType == QRAY_RIGID_SHAPE_CONVEX_HULL && trm && trm->numVerts >= 3 ) {
+		const int numPts = Min( trm->numVerts, MAX_TRACEMODEL_VERTS );
+		for ( int i = 0; i < numPts; i++ ) {
+			hullPts[i * 3 + 0] = trm->verts[i].x;
+			hullPts[i * 3 + 1] = trm->verts[i].y;
+			hullPts[i * 3 + 2] = trm->verts[i].z;
+		}
+		desc.hullPointsLocal = hullPts;
+		desc.numHullPoints = numPts;
+	}
+
+	uint32_t flags = 0u;
+	if ( isDebris ) {
+		flags |= QRAY_RIGID_FLAG_DEBRIS;
+	}
+	if ( IsAtRest() ) {
+		flags |= QRAY_RIGID_FLAG_START_SLEEPING;
+	}
+	if ( QrayShouldBeKinematic() ) {
+		flags |= QRAY_RIGID_FLAG_START_KINEMATIC;
+	}
+	if ( isDebris || minExt < 8.0f ) {
+		flags |= QRAY_RIGID_FLAG_CONTINUOUS;
+	}
+	desc.flags = flags;
+	desc.origin[0] = current.i.position.x;
+	desc.origin[1] = current.i.position.y;
+	desc.origin[2] = current.i.position.z;
+	QrayPackAxis( current.i.orientation, desc.axis );
+	desc.halfExtents[0] = halfExt.x;
+	desc.halfExtents[1] = halfExt.y;
+	desc.halfExtents[2] = halfExt.z;
+	desc.localOffset[0] = localOffset.x;
+	desc.localOffset[1] = localOffset.y;
+	desc.localOffset[2] = localOffset.z;
+	desc.d3Mass = mass;
+	desc.contactFriction = contactFriction;
+	desc.bouncyness = bouncyness;
+	desc.linearFriction = linearFriction;
+	desc.angularFriction = angularFriction;
+	desc.isBarrel = isBarrel ? 1 : 0;
+	desc.gravityFactor = QrayGravityFactorFromVec( gravityVector );
+	const idVec3 lv = GetLinearVelocity();
+	const idVec3 av = GetAngularVelocity();
+	desc.linearVelocity[0] = lv.x;
+	desc.linearVelocity[1] = lv.y;
+	desc.linearVelocity[2] = lv.z;
+	desc.angularVelocity[0] = av.x;
+	desc.angularVelocity[1] = av.y;
+	desc.angularVelocity[2] = av.z;
+
+	qrayBodyHandle = qrayGamePhysics->CreateRigidBody( &desc, &qrayMassKg );
+	if ( qrayBodyHandle != 0u && !self->IsType( idDebris::Type ) && clipModel->GetContents() == 0 &&
+		 qrayGamePhysics->SetRigidBodyCollisionEnabled ) {
+		qrayGamePhysics->SetRigidBodyCollisionEnabled( qrayBodyHandle, 0 );
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::QraySyncPoseFromState
+================
+*/
+void idPhysics_RigidBody::QraySyncPoseFromState( const qrayGameRigidBodyState_t &state ) {
+	const idVec3 newPos( state.origin[0], state.origin[1], state.origin[2] );
+	idMat3 newAxis;
+	QrayUnpackAxis( state.axis, newAxis );
+	const idVec3 linVel( state.linearVelocity[0], state.linearVelocity[1], state.linearVelocity[2] );
+	const idVec3 angVel( state.angularVelocity[0], state.angularVelocity[1], state.angularVelocity[2] );
+
+	float axisDelta = 0.0f;
+	for ( int c = 0; c < 3; c++ ) {
+		for ( int r = 0; r < 3; r++ ) {
+			axisDelta += idMath::Fabs( current.i.orientation[c][r] - newAxis[c][r] );
+		}
+	}
+	const bool moved = ( newPos - current.i.position ).LengthSqr() > 1.0e-6f || axisDelta > 1.0e-5f;
+
+	current.i.position = newPos;
+	current.i.orientation = newAxis;
+	current.i.linearMomentum = linVel * mass;
+	current.i.angularMomentum = ( newAxis.Transpose() * ( inertiaTensor * 6.0f ) * newAxis ) * angVel;
+	qrayHasGroundContacts = ( state.hasGroundContact != 0 );
+
+	if ( moved ) {
+		qrayMovedThisTick = true;
+		clipModel->Link( gameLocal.clip, self, clipModel->GetId(), current.i.position, current.i.orientation );
+		if ( self->IsType( idBrittleFracture::Type ) ) {
+			self->BecomeActive( TH_PHYSICS | TH_THINK );
+		} else {
+			self->UpdateVisuals();
+			self->Present();
+			if ( self->IsType( idMoveableItem::Type ) ) {
+				static_cast<idMoveableItem *>( self )->UpdateQrayTrigger();
+			}
+		}
+	}
+
+	if ( state.isActive != 0 && IsAtRest() ) {
+		current.atRest = -1;
+		self->BecomeActive( self->IsType( idBrittleFracture::Type ) ? ( TH_PHYSICS | TH_THINK ) : TH_PHYSICS );
+	} else if ( state.isActive == 0 && !IsAtRest() ) {
+		current.atRest = gameLocal.time;
+		current.i.linearMomentum.Zero();
+		current.i.angularMomentum.Zero();
+	}
+
+	if ( !self->IsType( idBrittleFracture::Type ) && IsOutsideWorld() ) {
+		DestroyQrayBody();
+		self->PostEventMS( &EV_Remove, 0 );
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::QrayPrepareStepAll
+================
+*/
+void idPhysics_RigidBody::QrayPrepareStepAll( float dtSec ) {
+	if ( !QrayRigidBridgeReady() ) {
+		QrayClearAllBodies();
+		return;
+	}
+	for ( int i = 0; i < qrayRigidBodyInstances.Num(); i++ ) {
+		idPhysics_RigidBody *rb = qrayRigidBodyInstances[i];
+		if ( !rb || !rb->self || !rb->clipModel || rb->dropToFloor ) {
+			continue;
+		}
+		if ( rb->qrayBodyHandle == 0u ) {
+			rb->EnsureQrayBody();
+			continue;
+		}
+		if ( rb->QrayShouldBeKinematic() ) {
+			if ( qrayGamePhysics->SetRigidBodyMotion ) {
+				qrayGamePhysics->SetRigidBodyMotion( rb->qrayBodyHandle, 1 );
+			}
+			if ( qrayGamePhysics->MoveRigidBodyKinematic && dtSec > 0.0f ) {
+				const float pos[3] = { rb->current.i.position.x, rb->current.i.position.y, rb->current.i.position.z };
+				float axis9[9];
+				QrayPackAxis( rb->current.i.orientation, axis9 );
+				qrayGamePhysics->MoveRigidBodyKinematic( rb->qrayBodyHandle, pos, axis9, dtSec );
+			}
+		} else if ( qrayGamePhysics->SetRigidBodyMotion ) {
+			qrayGamePhysics->SetRigidBodyMotion( rb->qrayBodyHandle, 0 );
+		}
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::QraySyncAllFromJolt
+================
+*/
+void idPhysics_RigidBody::QraySyncAllFromJolt( void ) {
+	if ( !QrayRigidBridgeReady() || !qrayGamePhysics->GetRigidBodyState ) {
+		return;
+	}
+	if ( qrayGamePhysics->PopRigidBodyContact ) {
+		qrayGameRigidBodyContact_t c;
+		while ( qrayGamePhysics->PopRigidBodyContact( &c ) != 0 ) {
+			if ( c.closingSpeed < 40.0f || c.entnum < 0 || c.entnum >= MAX_GENTITIES ) {
+				continue;
+			}
+			idEntity *ent = gameLocal.entities[c.entnum];
+			if ( !ent || ent->IsType( idBrittleFracture::Type ) ) {
+				continue;
+			}
+			idPhysics *phys = ent->GetPhysics();
+			if ( !phys || !phys->IsType( idPhysics_RigidBody::Type ) ) {
+				continue;
+			}
+			idPhysics_RigidBody *rb = static_cast<idPhysics_RigidBody *>( phys );
+			if ( rb->noImpact ) {
+				continue;
+			}
+			trace_t collision;
+			memset( &collision, 0, sizeof( collision ) );
+			collision.fraction = 0.0f;
+			collision.endpos.Set( c.contactPos[0], c.contactPos[1], c.contactPos[2] );
+			collision.endAxis = rb->GetAxis();
+			collision.c.type = CONTACT_TRMVERTEX;
+			collision.c.normal.Set( c.normalIntoBody[0], c.normalIntoBody[1], c.normalIntoBody[2] );
+			collision.c.point = collision.endpos;
+			collision.c.contents = CONTENTS_SOLID;
+			collision.c.entityNum = ( c.otherEntnum >= 0 && c.otherEntnum < MAX_GENTITIES ) ? c.otherEntnum : ENTITYNUM_WORLD;
+			collision.c.id = 0;
+			collision.c.material = NULL;
+			ent->Collide( collision, rb->GetLinearVelocity() );
+		}
+	}
+
+	idList<idPhysics_RigidBody *> snapshot = qrayRigidBodyInstances;
+	for ( int i = 0; i < snapshot.Num(); i++ ) {
+		idPhysics_RigidBody *rb = snapshot[i];
+		if ( qrayRigidBodyInstances.FindIndex( rb ) < 0 ) {
+			continue;
+		}
+		if ( rb->qrayBodyHandle == 0u || !rb->self || !rb->clipModel || rb->QrayShouldBeKinematic() ) {
+			continue;
+		}
+		qrayGameRigidBodyState_t state;
+		memset( &state, 0, sizeof( state ) );
+		if ( qrayGamePhysics->GetRigidBodyState( rb->qrayBodyHandle, &state ) != 0 ) {
+			rb->QraySyncPoseFromState( state );
+		}
+	}
+}
+
+/*
+================
+idPhysics_RigidBody::QrayClearAllBodies
+================
+*/
+void idPhysics_RigidBody::QrayClearAllBodies( void ) {
+	for ( int i = 0; i < qrayRigidBodyInstances.Num(); i++ ) {
+		idPhysics_RigidBody *rb = qrayRigidBodyInstances[i];
+		if ( rb ) {
+			rb->qrayBodyHandle = 0u;
+			rb->qrayHasGroundContacts = false;
+			rb->qrayMovedThisTick = false;
+		}
+	}
+	if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->ClearRigidBodies ) {
+		qrayGamePhysics->ClearRigidBodies();
 	}
 }
 

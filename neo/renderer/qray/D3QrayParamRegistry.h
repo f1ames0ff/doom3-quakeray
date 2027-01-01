@@ -46,6 +46,7 @@ struct QrayHostExtras
     float minLuminance = -1.0f;
     bool legacyFlares = false;
     bool physicsEnable = true;
+    bool physicsObjects = true;
     bool physicsCollisionBoxes = false;
     bool audioEnable = true;
     std::string audioHrtf = "neutral";
