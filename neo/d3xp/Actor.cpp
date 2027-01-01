@@ -1135,6 +1135,31 @@ void idActor::ClearQrayCorpseOverlays( void ) {
 
 /*
 ================
+idActor::SyncQrayPostRestore
+================
+*/
+void idActor::SyncQrayPostRestore( void ) {
+	idAFEntity_Base::SyncQrayPostRestore();
+	if ( !af.IsQrayActive() ) {
+		return;
+	}
+	idAFAttachment *headEnt = head.GetEntity();
+	if ( !headEnt ) {
+		return;
+	}
+	if ( af.IsQrayFullDismembered() ) {
+		headEnt->Hide();
+	} else {
+		af.UpdateQrayAttachedHead( headEnt, spawnArgs.GetString( "head_joint", "" ) );
+		if ( !headEnt->IsHidden() ) {
+			headEnt->UpdateVisuals();
+			headEnt->Present();
+		}
+	}
+}
+
+/*
+================
 idActor::LoadAF
 ================
 */

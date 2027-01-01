@@ -4539,8 +4539,10 @@ idAI::Hide
 void idAI::Hide( void ) {
 	idActor::Hide();
 	fl.takedamage = false;
-	physicsObj.SetContents( 0 );
-	physicsObj.GetClipModel()->Unlink();
+	if ( physicsObj.GetClipModel() ) {
+		physicsObj.SetContents( 0 );
+		physicsObj.GetClipModel()->Unlink();
+	}
 	StopSound( SND_CHANNEL_AMBIENT, false );
 	SetChatSound();
 

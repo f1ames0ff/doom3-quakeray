@@ -12,7 +12,10 @@ class EditorAssetSource;
 class EditorMaterialsDocument;
 struct EditorCameraBasis;
 struct EditorEmissiveLight;
+struct EditorLight;
+struct EditorMaterialParams;
 struct D3CullingStats;
+struct D3MapLightSpawnDesc;
 struct viewDef_s;
 typedef struct QrInstance_T *QrInstance;
 
@@ -55,7 +58,11 @@ bool QrayScene_HasAuthoredStandardLights(void);
 bool QrayScene_HasAuthoredSky(void);
 bool QrayScene_HasActiveSun(void);
 bool QrayScene_MatchesStaticMapLightOrigin(const float pos[3], float toleranceUnits);
+const std::vector<D3MapLightSpawnDesc> &QrayScene_GetMapLightSpawnDescs(void);
+const EditorLight *QrayScene_FindAuthoredLightByEntityName(const std::string &entityName);
 bool QrayScene_MaterialUsesAuthoredDtal(const std::string &normName);
+bool QrayScene_GetAuthoredMaterialOverride(const std::string &normName,
+                                           EditorMaterialParams &outParams);
 bool QrayScene_IsBakedStaticEntity(const class idRenderEntityLocal *entDef);
 bool QrayScene_IsBakedStaticModel(const char *modelName, const float origin[3], const float axis9[9]);
 bool QrayScene_ResolveDynamicSurfaceOverride(const std::string &normName,

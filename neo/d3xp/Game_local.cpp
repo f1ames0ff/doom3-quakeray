@@ -251,6 +251,10 @@ void idGameLocal::Clear( void ) {
 	clip.Shutdown();
 	pvs.Shutdown();
 	QrayClearBrushState();
+	if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->ClearDynamic ) {
+		qrayGamePhysics->ClearDynamic();
+	}
 	sessionCommand.Clear();
 	locationEntities = NULL;
 	smokeParticles = NULL;
@@ -713,6 +717,26 @@ void idGameLocal::SaveGame( idFile *f ) {
 
 	// write out pending events
 	idEvent::Save( &savegame );
+
+	{
+		uint8_t *qrayPhysData = NULL;
+		int qrayPhysSize = 0;
+		if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+			 qrayGamePhysics->SaveState && qrayGamePhysics->FreeSavedState ) {
+			if ( qrayGamePhysics->SaveState( &qrayPhysData, &qrayPhysSize ) &&
+				 qrayPhysData && qrayPhysSize > 0 ) {
+				savegame.WriteInt( qrayPhysSize );
+				savegame.Write( qrayPhysData, qrayPhysSize );
+			} else {
+				savegame.WriteInt( 0 );
+			}
+			if ( qrayPhysData ) {
+				qrayGamePhysics->FreeSavedState( qrayPhysData );
+			}
+		} else {
+			savegame.WriteInt( 0 );
+		}
+	}
 
 	savegame.Close();
 }
@@ -1380,6 +1404,8 @@ void idGameLocal::InitFromNewMap(const char* mapName, idRenderWorld* renderWorld
 idGameLocal::InitFromSaveGame
 =================
 */
+static void QraySyncKinematicBrushes( float dt );
+
 bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWorld, idSoundWorld *soundWorld, idFile *saveGameFile ) {
 	int i;
 	int num;
@@ -1649,7 +1675,40 @@ bool idGameLocal::InitFromSaveGame( const char *mapName, idRenderWorld *renderWo
 	// Read out pending events
 	idEvent::Restore( &savegame );
 
+	if ( savegame.GetInternalSavegameVersion() >= 2 ) {
+		int qrayPhysSize = 0;
+		savegame.ReadInt( qrayPhysSize );
+		if ( qrayPhysSize < 0 || qrayPhysSize > 64 * 1024 * 1024 ) {
+			savegame.Error( "idGameLocal::InitFromSaveGame: invalid QuakeRay physics snapshot size %d.", qrayPhysSize );
+		} else if ( qrayPhysSize > 0 ) {
+			std::vector<uint8_t> qrayPhysBuf( static_cast<size_t>( qrayPhysSize ) );
+			savegame.Read( qrayPhysBuf.data(), qrayPhysSize );
+			if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+				 qrayGamePhysics->RestoreState ) {
+				if ( !qrayGamePhysics->RestoreState( qrayPhysBuf.data(), qrayPhysSize ) ) {
+					Warning( "idGameLocal::InitFromSaveGame: failed to restore QuakeRay physics snapshot." );
+					if ( qrayGamePhysics->ClearDynamic ) {
+						qrayGamePhysics->ClearDynamic();
+					}
+				}
+			}
+		} else if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+					qrayGamePhysics->ClearDynamic ) {
+			qrayGamePhysics->ClearDynamic();
+		}
+	} else if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+				qrayGamePhysics->ClearDynamic ) {
+		qrayGamePhysics->ClearDynamic();
+	}
+
 	savegame.RestoreObjects();
+
+	for ( i = 0; i < num_entities; i++ ) {
+		if ( entities[ i ] && entities[ i ]->IsType( idAFEntity_Base::Type ) ) {
+			static_cast<idAFEntity_Base *>( entities[ i ] )->SyncQrayPostRestore();
+		}
+	}
+	QraySyncKinematicBrushes( 1.0f / 60.0f );
 
 	mpGame.Reset();
 
@@ -1740,6 +1799,10 @@ void idGameLocal::MapShutdown( void ) {
 	idClipModel::ClearTraceModelCache();
 
 	QrayClearBrushState();
+	if ( qrayGamePhysics && qrayGamePhysics->version == QRAY_GAME_PHYSICS_API_VERSION &&
+		 qrayGamePhysics->ClearDynamic ) {
+		qrayGamePhysics->ClearDynamic();
+	}
 
 	ShutdownAsyncNetwork();
 

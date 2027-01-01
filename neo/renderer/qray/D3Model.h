@@ -101,3 +101,28 @@ bool LoadD3ModelFromAssets(const EditorAssetSource *assets, const std::string &m
 bool CanLoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource &assets);
 bool LoadD3PreviewModel(const std::string &modelPath, const EditorAssetSource &assets,
                         EditorPreviewModel &outModel, std::string &outError);
+
+struct D3Md5AnimJoint
+{
+    std::string name;
+    int parent = -1;
+    uint32_t flags = 0u;
+    uint32_t startIndex = 0u;
+    float basePos[3] = { 0.0f, 0.0f, 0.0f };
+    float baseQuat[3] = { 0.0f, 0.0f, 0.0f };
+};
+
+struct D3Md5Anim
+{
+    std::string path;
+    float frameRate = 24.0f;
+    uint32_t numAnimatedComponents = 0u;
+    std::vector<D3Md5AnimJoint> hierarchy;
+    std::vector<std::vector<float>> frames;
+};
+
+bool LoadD3Md5AnimMemory(const char *data, size_t size, const std::string &path,
+                         D3Md5Anim &outAnim, std::string &outError);
+
+bool LoadD3Md5AnimFromAssets(const EditorAssetSource *assets, const std::string &animPath,
+                             D3Md5Anim &outAnim, std::string &outError);

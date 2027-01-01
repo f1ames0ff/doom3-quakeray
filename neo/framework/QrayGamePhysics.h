@@ -372,6 +372,10 @@ typedef struct qrayGamePhysics_s {
 	int		(*IsRagdollPartSevered)( int entnum, const char *boneName );
 	int		(*IsDeathAnimName)( const char *animName );
 	void	(*SyncLiquidVolumes)( const qrayGameLiquidBox_t *boxes, int count );
+	void	(*ClearDynamic)( void );
+	int		(*SaveState)( uint8_t **outData, int *outSize );
+	void	(*FreeSavedState)( uint8_t *data );
+	int		(*RestoreState)( const uint8_t *data, int size );
 
 	// v8 rigid-body & kinematic-actor API for level physical objects
 	int			(*IsRigidBodiesEnabled)( void );

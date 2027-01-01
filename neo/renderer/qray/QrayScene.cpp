@@ -95,6 +95,9 @@ size_t g_populatedHeightMaps = 0;
 size_t g_populatedGlossMaps = 0;
 size_t g_remappedSurfaceOverrides = 0;
 std::vector<std::array<float, 3>> g_staticMapLightOrigins;
+std::vector<D3MapLightSpawnDesc> g_mapLightSpawnDescs;
+std::unordered_map<std::string, size_t> g_authoredLightsByEntity;
+void RebuildAuthoredLightsByEntityIndex();
 std::vector<D3BakedStaticEntity> g_bakedStaticEntities;
 std::unordered_map<std::string, std::vector<D3BakedStaticEntity>> g_bakedByModel;
 D3SurfaceOverrideIndex g_surfaceOverrideIndex;
@@ -1043,12 +1046,15 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
     g_populatedGlossMaps = 0;
     g_remappedSurfaceOverrides = 0;
     g_staticMapLightOrigins.clear();
+    g_mapLightSpawnDescs.clear();
+    g_authoredLightsByEntity.clear();
     g_bakedStaticEntities.clear();
     g_bakedByModel.clear();
     g_surfaceOverrideIndex.clear();
     g_authoredDtalCache.clear();
     g_authoredDtalCacheTruelightActive = false;
     ExtractD3ProcStaticMapLightOriginsMemory(bytes, g_loadedProcPath, opts, g_staticMapLightOrigins);
+    ExtractD3MapLightSpawnDescsMemory(bytes, g_loadedProcPath, opts, g_mapLightSpawnDescs);
     ExtractD3ImmutableStaticEntitiesMemory(bytes, g_loadedProcPath, opts, g_bakedStaticEntities);
     for (const D3BakedStaticEntity &b : g_bakedStaticEntities)
     {
@@ -1109,6 +1115,7 @@ bool LoadStaticSceneIntoRuntimeFromVfs()
                 g_runtime.ApplyLevelDocument(levelDoc, effectiveLightsKey);
             g_hasAuthoredSky = res.hasSky;
             g_replacedStandardLights = res.replacedStandardLights;
+            RebuildAuthoredLightsByEntityIndex();
             g_remappedSurfaceOverrides =
                 RemapD3SurfaceOverridesByCoordinate(g_runtime.scene, g_runtime.surfaceState);
             if (g_remappedSurfaceOverrides > 0u)
@@ -1356,6 +1363,8 @@ void QrayScene_OnWorldFreed(const idRenderWorldLocal *world)
     g_runtime.scene = EditorScene{};
     g_runtime.localLightVolumes.clear();
     g_staticMapLightOrigins.clear();
+    g_mapLightSpawnDescs.clear();
+    g_authoredLightsByEntity.clear();
     g_bakedStaticEntities.clear();
     g_bakedByModel.clear();
     g_surfaceOverrideIndex.clear();
@@ -1557,6 +1566,72 @@ bool QrayScene_HasActiveSun(void)
              g_runtime.settings.timeOfDayEnable));
 }
 
+namespace
+{
+
+std::string LowercaseEntityKey(const std::string &s)
+{
+    std::string out = s;
+    for (char &ch : out)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+void RebuildAuthoredLightsByEntityIndex()
+{
+    g_authoredLightsByEntity.clear();
+    for (size_t i = 0u; i < g_runtime.scene.lights.size(); ++i)
+    {
+        EditorLight &light = g_runtime.scene.lights[i];
+        if (light.entityName.empty() && !g_mapLightSpawnDescs.empty())
+        {
+            float bestDist2 = 1.0f;
+            const D3MapLightSpawnDesc *best = nullptr;
+            for (const D3MapLightSpawnDesc &desc : g_mapLightSpawnDescs)
+            {
+                if (desc.entityName.empty())
+                {
+                    continue;
+                }
+                const float dx = light.position[0] - desc.origin[0];
+                const float dy = light.position[1] - desc.origin[1];
+                const float dz = light.position[2] - desc.origin[2];
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 <= bestDist2)
+                {
+                    bestDist2 = d2;
+                    best = &desc;
+                }
+            }
+            if (best != nullptr)
+            {
+                light.entityName = best->entityName;
+                light.dynamicEntity = light.dynamicEntity || best->dynamicEntity;
+            }
+        }
+        else if (!light.entityName.empty())
+        {
+            const std::string key = LowercaseEntityKey(light.entityName);
+            for (const D3MapLightSpawnDesc &desc : g_mapLightSpawnDescs)
+            {
+                if (!desc.entityName.empty() && LowercaseEntityKey(desc.entityName) == key)
+                {
+                    light.dynamicEntity = light.dynamicEntity || desc.dynamicEntity;
+                    break;
+                }
+            }
+        }
+        if (!light.entityName.empty())
+        {
+            g_authoredLightsByEntity.emplace(LowercaseEntityKey(light.entityName), i);
+        }
+    }
+}
+
+} // namespace
+
 bool QrayScene_MatchesStaticMapLightOrigin(const float pos[3], float toleranceUnits)
 {
     if (!pos || g_staticMapLightOrigins.empty() || toleranceUnits < 0.0f)
@@ -1575,6 +1650,41 @@ bool QrayScene_MatchesStaticMapLightOrigin(const float pos[3], float toleranceUn
         }
     }
     return false;
+}
+
+const std::vector<D3MapLightSpawnDesc> &QrayScene_GetMapLightSpawnDescs(void)
+{
+    return g_mapLightSpawnDescs;
+}
+
+const EditorLight *QrayScene_FindAuthoredLightByEntityName(const std::string &entityName)
+{
+    if (entityName.empty() || g_authoredLightsByEntity.empty())
+    {
+        return nullptr;
+    }
+    const auto it = g_authoredLightsByEntity.find(LowercaseEntityKey(entityName));
+    if (it == g_authoredLightsByEntity.end() || it->second >= g_runtime.scene.lights.size())
+    {
+        return nullptr;
+    }
+    return &g_runtime.scene.lights[it->second];
+}
+
+bool QrayScene_GetAuthoredMaterialOverride(const std::string &normName,
+                                           EditorMaterialParams &outParams)
+{
+    if (normName.empty() || !g_hasStaticScene || !g_activeMaterialsDoc.Exists())
+    {
+        return false;
+    }
+    EditorMaterialParams params;
+    if (!g_activeMaterialsDoc.ReadMaterial(normName, params))
+    {
+        return false;
+    }
+    outParams = params;
+    return true;
 }
 
 bool QrayScene_MaterialUsesAuthoredDtal(const std::string &normName)
@@ -1738,6 +1848,7 @@ void QrayScene_ReloadConfigAndSkyFromDisk(void)
                 g_runtime.ApplyLevelDocument(levelDoc, effectiveLightsKey);
             g_hasAuthoredSky = res.hasSky;
             g_replacedStandardLights = res.replacedStandardLights;
+            RebuildAuthoredLightsByEntityIndex();
             if (RemapD3SurfaceOverridesByCoordinate(g_runtime.scene, g_runtime.surfaceState) > 0u)
             {
                 g_runtime.RebuildSurfaceMask();
@@ -1946,7 +2057,7 @@ void QrayScene_UploadAuthoredLights(QrInstance inst, const struct viewDef_s *vd,
         for (size_t i = 0; i < lights.size(); ++i)
         {
             const EditorLight &light = lights[i];
-            if (!light.enabled)
+            if (!light.enabled || (!isCustom && light.dynamicEntity))
             {
                 continue;
             }

@@ -1,5 +1,6 @@
 #include "Assets.h"
 #include "D3Culling.h"
+#include "D3Decl.h"
 #include "D3DynamicWinding.h"
 #include "D3EditorAdapter.h"
 #include "D3FrontendPolicy.h"
@@ -4193,7 +4194,7 @@ nodes { 1
 {
 "classname" "light"
 "origin" "0 0 20"
-"cinematic" "1"
+"hide" "1"
 }
 {
 "classname" "light"
@@ -4236,7 +4237,7 @@ nodes { 1
     Expect(ExtractD3ProcLightsMemory(synProcBytes, "maps/test_lights.proc", synScene, extracted,
                                      err, loadOpts) &&
                extracted.size() == 3u,
-           "ExtractD3ProcLightsMemory filters fog/blend/parallel/cinematic/start_off/black -> 3 lights");
+           "ExtractD3ProcLightsMemory filters fog/blend/parallel/hide/start_off/black -> 3 lights");
 
     if (extracted.size() == 3u)
     {
@@ -7854,6 +7855,200 @@ textures/common/nodraw_mat { nodraw }
         QR_PhysicsCore_ClearRigidBodies();
     }
 
+    // --- Host physics snapshot envelope round-trip ---
+    {
+        QrayPhysicsHostSnapshot src;
+        src.nextEntitySkinToken = 42;
+        QraySkinOverrideSnapshot ov1;
+        ov1.token = 7;
+        ov1.entityNum = 123;
+        ov1.skinName = "skins/monsters/zombie/bloody";
+        ov1.customShaderName = "models/monsters/zombie/custom";
+        ov1.origin[0] = 10.5f; ov1.origin[1] = -20.25f; ov1.origin[2] = 30.75f;
+        ov1.axis[0] = 0.0f; ov1.axis[1] = 1.0f; ov1.axis[2] = 0.0f;
+        ov1.axis[3] = -1.0f; ov1.axis[4] = 0.0f; ov1.axis[5] = 0.0f;
+        ov1.axis[6] = 0.0f; ov1.axis[7] = 0.0f; ov1.axis[8] = 1.0f;
+        for (int i = 0; i < 12; ++i)
+        {
+            ov1.shaderParms[i] = static_cast<float>(i) * 0.25f;
+        }
+        ov1.timeGroup = 2;
+        ov1.allowSurfaceInViewID = 3;
+        ov1.suppressSurfaceInViewID = 4;
+        ov1.weaponDepthHack = 1u;
+        src.skinOverrides.push_back(ov1);
+        QraySkinOverrideSnapshot ov2;
+        ov2.token = 19;
+        ov2.entityNum = 200;
+        ov2.skinName = "skins/monsters/imp/burnt";
+        src.skinOverrides.push_back(ov2);
+        src.sdkBlob = { 0x53u, 0x50u, 0x52u, 0x51u, 0x01u, 0x02u, 0x03u, 0xFFu };
+
+        std::vector<uint8_t> packed;
+        Expect(QrayPackPhysicsHostSnapshot(src, packed) && !packed.empty(),
+               "PHYS-SAVE: pack host snapshot succeeds");
+        QrayPhysicsHostSnapshot dst;
+        Expect(QrayUnpackPhysicsHostSnapshot(packed.data(), packed.size(), dst),
+               "PHYS-SAVE: unpack host snapshot succeeds");
+        Expect(dst.nextEntitySkinToken == 42 && dst.skinOverrides.size() == 2u &&
+                   dst.sdkBlob == src.sdkBlob,
+               "PHYS-SAVE: top-level token, override count, and SDK blob round-trip");
+        Expect(dst.skinOverrides[0].token == 7 && dst.skinOverrides[0].entityNum == 123 &&
+                   dst.skinOverrides[0].skinName == ov1.skinName &&
+                   dst.skinOverrides[0].customShaderName == ov1.customShaderName &&
+                   std::fabs(dst.skinOverrides[0].origin[2] - 30.75f) < 1e-6f &&
+                   std::fabs(dst.skinOverrides[0].shaderParms[11] - 2.75f) < 1e-6f &&
+                   dst.skinOverrides[0].timeGroup == 2 &&
+                   dst.skinOverrides[0].allowSurfaceInViewID == 3 &&
+                   dst.skinOverrides[0].suppressSurfaceInViewID == 4 &&
+                   dst.skinOverrides[0].weaponDepthHack == 1u &&
+                   dst.skinOverrides[1].token == 19 &&
+                   dst.skinOverrides[1].skinName == ov2.skinName,
+               "PHYS-SAVE: override fields round-trip accurately");
+
+        QrayPhysicsHostSnapshot emptySrc;
+        std::vector<uint8_t> emptyPacked;
+        QrayPhysicsHostSnapshot emptyDst;
+        Expect(QrayPackPhysicsHostSnapshot(emptySrc, emptyPacked) &&
+                   QrayUnpackPhysicsHostSnapshot(emptyPacked.data(), emptyPacked.size(), emptyDst) &&
+                   emptyDst.skinOverrides.empty() && emptyDst.sdkBlob.empty(),
+               "PHYS-SAVE: empty host snapshot round-trips");
+
+        QrayPhysicsHostSnapshot badDst;
+        Expect(!QrayUnpackPhysicsHostSnapshot(packed.data(), packed.size() / 2u, badDst),
+               "PHYS-SAVE: truncated snapshot rejected");
+        std::vector<uint8_t> badMagic = packed;
+        badMagic[0] ^= 0xFFu;
+        Expect(!QrayUnpackPhysicsHostSnapshot(badMagic.data(), badMagic.size(), badDst),
+               "PHYS-SAVE: bad magic snapshot rejected");
+        std::vector<uint8_t> trailing = packed;
+        trailing.push_back(0x00u);
+        Expect(!QrayUnpackPhysicsHostSnapshot(trailing.data(), trailing.size(), badDst),
+               "PHYS-SAVE: trailing garbage snapshot rejected");
+    }
+
+    // Source-level restore-ordering invariant: idRestoreGame::CallRestore_r runs base-to-derived,
+    // so idAF::Restore() must never invoke virtual Hide() or ClearQrayCorpseOverlays() before
+    // idActor::Restore() (head) and idAI::Restore() (physicsObj.clipModel) complete.
+    {
+        auto stripCppComments = [](const std::string &src) -> std::string {
+            std::string out;
+            out.reserve(src.size());
+            const size_t n = src.size();
+            size_t i = 0u;
+            while (i < n)
+            {
+                if (src[i] == '"' || src[i] == '\'')
+                {
+                    const char quote = src[i];
+                    out.push_back(src[i++]);
+                    while (i < n)
+                    {
+                        const char c = src[i++];
+                        out.push_back(c);
+                        if (c == '\\' && i < n)
+                        {
+                            out.push_back(src[i++]);
+                        }
+                        else if (c == quote)
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if (i + 1u < n && src[i] == '/' && src[i + 1u] == '/')
+                {
+                    i += 2u;
+                    while (i < n && src[i] != '\n')
+                    {
+                        ++i;
+                    }
+                    continue;
+                }
+                if (i + 1u < n && src[i] == '/' && src[i + 1u] == '*')
+                {
+                    i += 2u;
+                    while (i + 1u < n && !(src[i] == '*' && src[i + 1u] == '/'))
+                    {
+                        ++i;
+                    }
+                    i = (i + 1u < n) ? (i + 2u) : n;
+                    continue;
+                }
+                out.push_back(src[i++]);
+            }
+            return out;
+        };
+
+        auto readSourceFile = [&](const std::filesystem::path &p) -> std::string {
+            if (!std::filesystem::is_regular_file(p))
+            {
+                return {};
+            }
+            std::ifstream f(p);
+            if (!f.is_open())
+            {
+                return {};
+            }
+            std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            return stripCppComments(text);
+        };
+
+        auto extractFuncBody = [](const std::string &src, const std::string &sig) -> std::string {
+            const size_t pos = src.find(sig);
+            if (pos == std::string::npos)
+            {
+                return {};
+            }
+            const size_t openBrace = src.find('{', pos + sig.size());
+            if (openBrace == std::string::npos)
+            {
+                return {};
+            }
+            int depth = 0;
+            for (size_t i = openBrace; i < src.size(); ++i)
+            {
+                if (src[i] == '{')
+                {
+                    ++depth;
+                }
+                else if (src[i] == '}')
+                {
+                    --depth;
+                    if (depth == 0)
+                    {
+                        return src.substr(openBrace, i - openBrace + 1u);
+                    }
+                }
+            }
+            return {};
+        };
+
+        const std::filesystem::path neoDir =
+            std::filesystem::path(__FILE__).parent_path().parent_path().parent_path();
+        for (const char *sub : { "game", "d3xp" })
+        {
+            const std::string afSrc = readSourceFile(neoDir / sub / "AF.cpp");
+            const std::string restoreBody = extractFuncBody(afSrc, "void idAF::Restore(");
+            const std::string tag = std::string("PHYS-SAVE (") + sub + "): ";
+            Expect(!restoreBody.empty() && restoreBody.find("qrayFullDismembered") != std::string::npos,
+                   tag + "idAF::Restore body located with qrayFullDismembered handling");
+            Expect(restoreBody.find("->Hide(") == std::string::npos &&
+                       restoreBody.find("ClearQrayCorpseOverlays(") == std::string::npos,
+                   tag + "idAF::Restore defers virtual Hide() and ClearQrayCorpseOverlays()");
+
+            const std::string afEntSrc = readSourceFile(neoDir / sub / "AFEntity.cpp");
+            const std::string syncBody =
+                extractFuncBody(afEntSrc, "void idAFEntity_Base::SyncQrayPostRestore(");
+            Expect(!syncBody.empty() &&
+                       syncBody.find("ClearQrayCorpseOverlays()") != std::string::npos &&
+                       syncBody.find("!IsHidden()") != std::string::npos &&
+                       syncBody.find("Hide()") != std::string::npos,
+                   tag + "SyncQrayPostRestore clears overlays and guards Hide() with !IsHidden()");
+        }
+    }
+
     QR_PhysicsCore_SetWorldMesh(nullptr);
     QR_PhysicsCore_Shutdown();
 }
@@ -10047,8 +10242,11 @@ void TestGpuContractRequirements(const qray::QrayGpuContractInfo &contractInfo,
            "QrayGpuRequirements populates required instance extensions");
     Expect(storage.descriptor.requiredDeviceExtensions.count >= 1u,
            "QrayGpuRequirements populates required device extensions");
-    Expect(storage.descriptor.requiredNvrhiFeatures.count >= 5u,
+    Expect(storage.descriptor.requiredNvrhiFeatures.count >= 4u,
            "QrayGpuRequirements populates required NVRHI features");
+    Expect(std::find(storage.nvrhiFeatures.begin(), storage.nvrhiFeatures.end(),
+                     nvrhi::Feature::RayTracingPipeline) == storage.nvrhiFeatures.end(),
+           "QrayGpuRequirements omits RayTracingPipeline for Ray Query SDK");
     Expect(storage.descriptor.requiredFormats.count >= 2u,
            "QrayGpuRequirements populates required image formats");
     Expect(storage.descriptor.queues.graphicsQueueCount == 1u,
@@ -12836,6 +13034,453 @@ void RunClassicVideoMenuTests()
            "FormatQrayAudioSliderGuiDef emits dark slider bar bound to s_qrayReverbGain");
 }
 
+void RunLevelEntitiesAndDynamicLightsParityTests()
+{
+    std::cout << "\n-- Level Entities, Decl/Anim & Dynamic Lights Parity --\n";
+
+    // 1. Synthetic D3DeclLibrary: entityDef inheritance (cycle-safe), model decl, skin remap, category.
+    {
+        D3DeclLibrary lib;
+        const std::string defText = R"(
+entityDef base_fixture {
+    "spawnclass" "idAFEntity_Generic"
+    "health" "1"
+}
+entityDef env_swinglight_test {
+    "inherit" "base_fixture"
+    "model" "env_swinglight_test"
+}
+entityDef cyclic_a {
+    "inherit" "cyclic_b"
+    "foo" "a"
+}
+entityDef cyclic_b {
+    "inherit" "cyclic_a"
+    "bar" "b"
+}
+model env_swinglight_test {
+    mesh models/md5/test/swing.md5mesh
+    skin skins/test_default
+    anim af_pose models/md5/test/swing.md5anim {
+        frame 1 sound_body foo
+    }
+}
+skin skins/test_alt {
+    model models/md5/test/swing.md5mesh
+    textures/base_wall/old textures/base_wall/new
+    * textures/common/fallback
+}
+)";
+        Expect(lib.ParseDefBuffer(defText.data(), defText.size()), "D3Decl parses synthetic def");
+        const auto dict = lib.ResolveEntityDict("env_swinglight_test");
+        Expect(dict.count("spawnclass") && dict.at("spawnclass") == "idAFEntity_Generic" &&
+                   dict.count("health") && dict.at("health") == "1" &&
+                   dict.count("model") && dict.at("model") == "env_swinglight_test",
+               "D3Decl resolves entityDef inherit chain");
+        const auto cycDict = lib.ResolveEntityDict("cyclic_a");
+        Expect(cycDict.count("foo") && cycDict.count("bar"),
+               "D3Decl handles cyclic entityDef inherit without infinite recursion");
+        D3ModelDecl mDecl;
+        Expect(lib.ResolveModelDecl("env_swinglight_test", mDecl) &&
+                   mDecl.mesh == "models/md5/test/swing.md5mesh" &&
+                   mDecl.skin == "skins/test_default" &&
+                   mDecl.anims.size() == 1u &&
+                   mDecl.anims[0].alias == "af_pose" &&
+                   mDecl.anims[0].path == "models/md5/test/swing.md5anim",
+               "D3Decl resolves model decl mesh/skin/anim");
+        Expect(lib.RemapSkinMaterial("skins/test_alt", "textures/base_wall/old") ==
+                       "textures/base_wall/new" &&
+                   lib.RemapSkinMaterial("skins/test_alt", "textures/other/mat") ==
+                       "textures/common/fallback",
+               "D3Decl skin remap exact + wildcard");
+        Expect(ClassifyD3EntityCategory("env_swinglight_test", dict) ==
+                   EditorEntityCategory::LightFixture,
+               "ClassifyD3EntityCategory maps swinglight to LightFixture");
+        Expect(ClassifyD3EntityCategory("moveable_crate", {}) ==
+                   EditorEntityCategory::MoveableProp,
+               "ClassifyD3EntityCategory maps moveable_ to MoveableProp");
+        Expect(ClassifyD3EntityCategory("item_medkit", {}) == EditorEntityCategory::ItemWeapon,
+               "ClassifyD3EntityCategory maps item_ to ItemWeapon");
+        Expect(ClassifyD3EntityCategory("monster_zombie", {}) ==
+                   EditorEntityCategory::CharacterMonster,
+               "ClassifyD3EntityCategory maps monster_ to CharacterMonster");
+    }
+
+    // 2. Synthetic .md5mesh + .md5anim + composite bind + cinematic light + rotation transpose + YAML round-trip.
+    {
+        std::error_code ec;
+        const std::filesystem::path tmpDir =
+            std::filesystem::temp_directory_path() / "d3_level_entities_parity_test";
+        std::filesystem::remove_all(tmpDir, ec);
+        std::filesystem::create_directories(tmpDir / "maps", ec);
+        std::filesystem::create_directories(tmpDir / "def", ec);
+        std::filesystem::create_directories(tmpDir / "skins", ec);
+        std::filesystem::create_directories(tmpDir / "models/md5/test", ec);
+
+        const std::string defText = R"(
+entityDef env_swing_syn {
+    "spawnclass" "idAFEntity_Generic"
+    "model" "env_swing_syn"
+}
+model env_swing_syn {
+    mesh models/md5/test/swing.md5mesh
+    anim af_pose models/md5/test/swing.md5anim
+}
+)";
+        const std::string skinText = R"(
+skin skins/syn_swap {
+    textures/syn/orig textures/syn/remapped
+}
+)";
+        const std::string md5MeshText = R"(
+MD5Version 10
+commandline ""
+numJoints 2
+numMeshes 1
+joints {
+    "origin" -1 ( 0 0 0 ) ( 0 0 0 )
+    "bone1" 0 ( 0 0 -10 ) ( 0 0 0 )
+}
+mesh {
+    shader "textures/syn/orig"
+    numverts 3
+    vert 0 ( 0 0 ) 0 1
+    vert 1 ( 1 0 ) 1 1
+    vert 2 ( 0 1 ) 2 1
+    numtris 1
+    tri 0 0 1 2
+    numweights 3
+    weight 0 1 1 ( 0 0 0 )
+    weight 1 1 1 ( 10 0 0 )
+    weight 2 1 1 ( 0 10 0 )
+}
+)";
+        const std::string md5AnimText = R"(
+MD5Version 10
+commandline ""
+numFrames 2
+numJoints 2
+frameRate 24
+numAnimatedComponents 2
+hierarchy {
+    "origin" -1 0 0
+    "bone1" 0 9 0
+}
+bounds {
+    ( -10 -10 -20 ) ( 10 10 10 )
+    ( -10 -10 -20 ) ( 10 10 10 )
+}
+baseframe {
+    ( 0 0 0 ) ( 0 0 0 )
+    ( 0 0 -10 ) ( 0 0 0 )
+}
+frame 0 {
+    0 0
+}
+frame 1 {
+    5 0.25
+}
+)";
+        const std::string procText = R"(mapProcFile003
+
+model { "_area0" 1
+  { "textures/syn/wall" 3 3
+    ( 0 0 0 0 0 0 0 1 ) ( 64 0 0 1 0 0 0 1 ) ( 0 64 0 0 1 0 0 1 )
+    0 1 2
+  }
+}
+
+model { "static_fixture_1" 1
+  { "textures/syn/orig" 3 3
+    ( 0 0 10 0 0 0 0 1 ) ( 8 0 10 1 0 0 0 1 ) ( 0 8 10 0 1 0 0 1 )
+    0 1 2
+  }
+}
+
+interAreaPortals { 1 0 }
+nodes { 1
+  ( 0 0 1 0 ) -1 0
+}
+)";
+        // Use a non-symmetric 90 deg rotation matrix to verify transpose convention!
+        const std::string mapText = R"(
+{
+"classname" "worldspawn"
+}
+{
+"classname" "func_mover"
+"name" "top_mover"
+"origin" "10 20 100"
+}
+{
+"classname" "env_swing_syn"
+"name" "swing_1"
+"bind" "top_mover"
+"origin" "10 20 100"
+"rotation" "0 1 0 -1 0 0 0 0 1"
+}
+{
+"classname" "light"
+"name" "swing_bulb_light"
+"bind" "swing_1"
+"bindToJoint" "bone1"
+"cinematic" "1"
+"origin" "10 20 90"
+"light_radius" "200 200 200"
+"_color" "1 0.8 0.6"
+"model" "models/md5/test/swing.md5mesh"
+}
+{
+"classname" "func_static"
+"name" "static_fixture_1"
+"model" "static_fixture_1"
+"skin" "skins/syn_swap"
+"origin" "0 0 0"
+}
+{
+"classname" "light"
+"name" "static_light_1"
+"origin" "32 32 32"
+"light_radius" "180 180 180"
+"_color" "1 1 1"
+}
+)";
+        WriteFileBytes(tmpDir / "def/syn.def", defText.data(), defText.size());
+        WriteFileBytes(tmpDir / "skins/syn.skin", skinText.data(), skinText.size());
+        WriteFileBytes(tmpDir / "models/md5/test/swing.md5mesh", md5MeshText.data(),
+                       md5MeshText.size());
+        WriteFileBytes(tmpDir / "models/md5/test/swing.md5anim", md5AnimText.data(),
+                       md5AnimText.size());
+        WriteFileBytes(tmpDir / "maps/syn_ent.proc", procText.data(), procText.size());
+        WriteFileBytes(tmpDir / "maps/syn_ent.map", mapText.data(), mapText.size());
+
+        EditorAssetSource synAssets;
+        synAssets.AddDirectory(tmpDir.string());
+        std::vector<uint8_t> procBytes(procText.begin(), procText.end());
+
+        EditorPreviewModel preview;
+        std::string err;
+        Expect(LoadD3PreviewModel("models/md5/test/swing.md5mesh", synAssets, preview, err),
+               "LoadD3PreviewModel loads synthetic md5mesh + md5anim");
+        Expect(preview.hasMultiSections && preview.frames.size() == 2u &&
+                   preview.frames[0].name == "bind_pose" &&
+                   preview.frames[1].name == "af_pose" &&
+                   preview.frames[1].groupPoses.size() == 2u &&
+                   preview.frames[1].groupPoses[1].joints.size() == 2u &&
+                   preview.skinPresets.size() >= 2u,
+               "LoadD3PreviewModel populates bind_pose, af_pose groupPoses+joints, and skinPresets");
+
+        EditorScene scene;
+        EditorSceneLoadOptions opts;
+        opts.assets = &synAssets;
+        opts.includeInlineSubmodels = true;
+        opts.parseBspLights = true;
+        Expect(LoadD3ProcSceneMemory(procBytes, "maps/syn_ent.proc", scene, err, opts),
+               "LoadD3ProcSceneMemory loads synthetic entity map");
+
+        bool foundRemappedBaked = false;
+        for (const EditorSurface &s : scene.surfaces)
+        {
+            if (s.textureName == "textures/syn/remapped")
+            {
+                foundRemappedBaked = true;
+            }
+        }
+        Expect(foundRemappedBaked, "Editor baking remaps func_static skin material");
+
+        bool foundSwingRoot = false;
+        bool foundBakedEnt = false;
+        for (const EditorLevelEntity &e : scene.levelEntities)
+        {
+            if (e.name == "swing_1")
+            {
+                foundSwingRoot = e.isDynamic && e.category == EditorEntityCategory::LightFixture &&
+                                 e.parts.size() == 2u &&
+                                 e.linkedLightEntityName == "swing_bulb_light" &&
+                                 e.parts[1].bindJoint == "bone1" &&
+                                 std::fabs(e.rotation[0][1] - (-1.0f)) < 1e-4f &&
+                                 std::fabs(e.rotation[1][0] - 1.0f) < 1e-4f;
+            }
+            if (e.name == "static_fixture_1")
+            {
+                foundBakedEnt = !e.isDynamic && e.bakedIntoWorld;
+            }
+        }
+        Expect(foundSwingRoot,
+               "Synthetic swing_1 promoted past func_mover, grouped bulb, transposed rotation");
+        Expect(foundBakedEnt, "Synthetic static_fixture_1 marked bakedIntoWorld & !isDynamic");
+
+        bool foundCinematicDyn = false;
+        bool foundStaticLight = false;
+        for (const EditorLight &l : scene.lights)
+        {
+            if (l.entityName == "swing_bulb_light")
+            {
+                foundCinematicDyn = l.dynamicEntity;
+            }
+            if (l.entityName == "static_light_1")
+            {
+                foundStaticLight = !l.dynamicEntity;
+            }
+        }
+        Expect(foundCinematicDyn, "cinematic=1 bound light extracted with dynamicEntity=true");
+        Expect(foundStaticLight, "unbound stationary light has dynamicEntity=false");
+
+        // YAML round-trip check for entity: and dynamic:
+        EditorLevelLight ll;
+        ll.className = "light";
+        ll.entityName = "swing_bulb_light";
+        ll.dynamicEntity = true;
+        ll.origin[0] = 10.0f;
+        ll.origin[1] = 20.0f;
+        ll.origin[2] = 90.0f;
+        ll.radius = 0.5f;
+        ll.intensity = 2.0f;
+        EditorLevelDocument doc;
+        doc.LoadFromText(
+            doc.WriteMerged("syn_ent", EditorLevelSky{}, EditorLevelFog{}, { ll }));
+        const auto readBack = doc.ReadLevel("syn_ent");
+        Expect(readBack.hasLights && readBack.lights.size() == 1u &&
+                   readBack.lights[0].entityName == "swing_bulb_light" &&
+                   readBack.lights[0].dynamicEntity,
+               "EditorLevelDocument round-trips entity: and dynamic: true");
+
+        // UploadLights with skipDynamicEntityLights=true skips dynamic lights safely (nullptr instance OK check)
+        EditorSceneRuntime rt;
+        rt.scene = scene;
+        Expect(rt.UploadLights(nullptr, 0.0, false, {}, true) == QR_SUCCESS,
+               "UploadLights accepts skipDynamicEntityLights=true");
+
+        std::filesystem::remove_all(tmpDir, ec);
+    }
+
+    // 3. Real Doom 3 maps/game/admin.proc checks (when installed).
+    const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
+    if (!std::filesystem::exists(d3Base / "pak000.pk4"))
+    {
+        return;
+    }
+
+    EditorAssetSource d3Assets;
+    MountEditorGameDirectory(d3Assets, d3Base.string());
+    std::vector<uint8_t> adminBytes;
+    if (!d3Assets.ReadFile("maps/game/admin.proc", adminBytes))
+    {
+        Expect(false, "read maps/game/admin.proc");
+        return;
+    }
+
+    EditorScene adminScene;
+    EditorSceneLoadOptions opts;
+    opts.assets = &d3Assets;
+    opts.includeInlineSubmodels = true;
+    opts.parseBspLights = true;
+    std::string err;
+    Expect(LoadD3ProcSceneMemory(adminBytes, "maps/game/admin.proc", adminScene, err, opts),
+           "LoadD3ProcSceneMemory loads maps/game/admin.proc with levelEntities");
+
+    size_t swingCount = 0u;
+    bool catPresent[static_cast<size_t>(EditorEntityCategory::Count)] = {};
+    bool foundCabinetSkin = false;
+    for (const EditorLevelEntity &e : adminScene.levelEntities)
+    {
+        if (static_cast<size_t>(e.category) < static_cast<size_t>(EditorEntityCategory::Count))
+        {
+            catPresent[static_cast<size_t>(e.category)] = true;
+        }
+        if (e.className.find("env_swinglight_long_wbulbs") != std::string::npos &&
+            e.isDynamic && e.category == EditorEntityCategory::LightFixture &&
+            e.parts.size() >= 2u)
+        {
+            ++swingCount;
+        }
+        if (e.className == "env_storagecabinet")
+        {
+            for (const EditorLevelEntityPart &p : e.parts)
+            {
+                if (p.skinName.find("storagecabgen") != std::string::npos)
+                {
+                    foundCabinetSkin = true;
+                }
+            }
+        }
+    }
+    Expect(swingCount == 7u,
+           "admin.proc exposes all 7 composite swinging lamps (got " +
+               std::to_string(swingCount) + ")");
+    Expect(catPresent[0] && catPresent[1] && catPresent[2] && catPresent[3] && catPresent[4],
+           "admin.proc populates all 5 EditorEntityCategory buckets");
+    Expect(foundCabinetSkin, "admin.proc env_storagecabinet preserves skins/storagecabgen");
+
+    bool found3215 = false;
+    bool found3216 = false;
+    for (const EditorLight &l : adminScene.lights)
+    {
+        if (l.entityName == "tim_light_3215" && l.dynamicEntity)
+        {
+            found3215 = true;
+        }
+        if (l.entityName == "tim_light_3216" && l.dynamicEntity)
+        {
+            found3216 = true;
+        }
+    }
+    Expect(found3215 && found3216,
+           "admin.proc extracts cinematic swinging lamp lights tim_light_3215 & tim_light_3216");
+
+    std::vector<D3MapLightSpawnDesc> spawnDescs;
+    Expect(ExtractD3MapLightSpawnDescsMemory(adminBytes, "maps/game/admin.proc", opts, spawnDescs),
+           "ExtractD3MapLightSpawnDescsMemory succeeds on admin.proc");
+    bool spawn3215 = false;
+    bool spawn3216 = false;
+    for (const D3MapLightSpawnDesc &d : spawnDescs)
+    {
+        if (d.entityName == "tim_light_3215" && d.dynamicEntity)
+        {
+            spawn3215 = true;
+        }
+        if (d.entityName == "tim_light_3216" && d.dynamicEntity)
+        {
+            spawn3216 = true;
+        }
+    }
+    Expect(spawn3215 && spawn3216,
+           "spawn descs include dynamic tim_light_3215 & tim_light_3216");
+
+    EditorPreviewModel swingModel;
+    Expect(LoadD3PreviewModel("models/md5/environments/swinglight_long_wbulbs.md5mesh", d3Assets,
+                              swingModel, err),
+           "LoadD3PreviewModel loads real swinglight_long_wbulbs.md5mesh");
+    bool hasAfPose4 = false;
+    for (const EditorPreviewModelFrame &f : swingModel.frames)
+    {
+        if (f.name == "af_pose" && f.groupPoses.size() == 4u &&
+            !f.groupPoses[0].joints.empty())
+        {
+            hasAfPose4 = true;
+        }
+    }
+    Expect(hasAfPose4, "swinglight_long_wbulbs.md5mesh has 4-frame af_pose with joints");
+
+    EditorPreviewModel bulbModel;
+    Expect(LoadD3PreviewModel("models/mapobjects/swinglights/swinglight1b.lwo", d3Assets,
+                              bulbModel, err),
+           "LoadD3PreviewModel loads real swinglight1b.lwo");
+    bool hasFlareOverlay = false;
+    if (!bulbModel.frames.empty())
+    {
+        for (const EditorPreviewModelSection &sec : bulbModel.frames[0].sections)
+        {
+            if (sec.materialName.find("flare") != std::string::npos && sec.usesOverlay &&
+                !sec.stages.empty())
+            {
+                hasFlareOverlay = true;
+            }
+        }
+    }
+    Expect(hasFlareOverlay, "swinglight1b.lwo flare section has usesOverlay=true + stages");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -12879,6 +13524,7 @@ int main(int argc, char **argv)
     RunQrayPhysicsHostTests();
     RunSpatialAudioComplianceTests();
     RunRenderInterpolationCoreTests();
+    RunLevelEntitiesAndDynamicLightsParityTests();
 
     if (gFailures == 0)
     {
