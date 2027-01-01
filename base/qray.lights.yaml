@@ -1,0 +1,2256 @@
+qray_lights:
+  - name: textures/base_door/doorlight#1152922900471218520
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218512
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218504
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218440
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218424
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218416
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218408
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218400
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218392
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218384
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218344
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218336
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218312
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218304
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218216
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922900471218208
+    enabled: false
+    group_edit: false
+  - name: textures/base_light/blinkydec1#1152921972758282261
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922943420891176
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922943420891152
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922943420891144
+    enabled: false
+    group_edit: false
+  - name: textures/base_door/doorlight#1152922943420891136
+    enabled: false
+    group_edit: false
+delta1:
+  fog:
+    color: ffffff
+    density: 0
+    enabled: false
+  surfaces:
+    overrides:
+      - key: "textures/glass/outdoor_glass1#0@-800_-1216_416"
+        enabled: false
+  lights:
+    - origin: -144 1562 244
+      class: light
+      offset: -56 -92 320
+      radius: 0.18
+      intensity: 4.96806
+      color: ffc485
+    - origin: 224 1602 244
+      class: light
+      offset: -56 -92 320
+      radius: 0.18
+      intensity: 3.9605
+      color: ffb985
+
+admin:
+  fog:
+    color: ffffff
+    density: 0
+    enabled: false
+  effects:
+    - shape: sprite_emitter
+      name: func_emitter_1
+      group: admin_hallburst2.prt
+      origin: 848 -80 248
+      direction: 0.328982 0.92713 -0.179445
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: admin_hallburst2.prt
+      keep_sprite_light: true
+      heat_haze: true
+      radius: 1.2
+      height: 0.91
+      strength: 0.76
+      frequency: 1.15
+      speed: 1.69
+      dispersion: 0.14
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 3
+      smoke_size_start: 0.1
+      smoke_size_end: 0.5
+      smoke_speed_min: 3
+      smoke_speed_max: 4
+      smoke_cone_half_angle: 0.19
+      smoke_lifetime_min: 2
+      smoke_lifetime_max: 3
+      smoke_drag: 1
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 32
+      smoke_origin_jitter: 0
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_layer_count: 2
+      gpu_enabled: false
+      gpu_spawn_rate: 0
+      gpu_render_mode: spark
+      gpu_flags: 0
+      gpu_color_start: 0 0 0 0
+      gpu_color_end: 0 0 0 0
+      gpu_cone_half_angle: 0
+      gpu_origin_jitter: 0
+      gpu_speed_min: 0
+      gpu_speed_max: 0
+      gpu_size_start_min: 0.001
+      gpu_size_start_max: 0.001
+      gpu_size_end_scale: 1
+      gpu_emission: 0
+      gpu_velocity_stretch: 0
+      gpu_lifetime_min: 0.02
+      gpu_lifetime_max: 0.02
+      gpu_gravity_scale: 0
+      gpu_drag: 0
+      gpu_restitution: 0
+      gpu_friction: 0
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_emitter_2
+      group: admin_hallburst.prt
+      origin: -752 -184 64
+      direction: 0.149955 0.89973 0.409877
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: admin_hallburst.prt
+      keep_sprite_light: true
+      heat_haze: true
+      radius: 1.2
+      height: 0.91
+      strength: 0.76
+      frequency: 1.15
+      speed: 1.69
+      dispersion: 0.14
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 3
+      smoke_size_start: 0.1
+      smoke_size_end: 0.5
+      smoke_speed_min: 3
+      smoke_speed_max: 3
+      smoke_cone_half_angle: 0.25
+      smoke_lifetime_min: 2
+      smoke_lifetime_max: 3
+      smoke_drag: 1
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 32
+      smoke_origin_jitter: 0
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_layer_count: 2
+      gpu_enabled: false
+      gpu_spawn_rate: 0
+      gpu_render_mode: spark
+      gpu_flags: 0
+      gpu_color_start: 0 0 0 0
+      gpu_color_end: 0 0 0 0
+      gpu_cone_half_angle: 0
+      gpu_origin_jitter: 0
+      gpu_speed_min: 0
+      gpu_speed_max: 0
+      gpu_size_start_min: 0.001
+      gpu_size_start_max: 0.001
+      gpu_size_end_scale: 1
+      gpu_emission: 0
+      gpu_velocity_stretch: 0
+      gpu_lifetime_min: 0.02
+      gpu_lifetime_max: 0.02
+      gpu_gravity_scale: 0
+      gpu_drag: 0
+      gpu_restitution: 0
+      gpu_friction: 0
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_1
+      group: fx/sparks.fx
+      origin: -768 372 80
+      direction: 0 0 1
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_2
+      group: fx/sparks.fx
+      origin: 160 -379 175
+      direction: -0.00496302 0 -0.999988
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_3
+      group: fx/sparks.fx
+      origin: 160 -329 175
+      direction: -0.101723 0 -0.994813
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_4
+      group: fx/sparks.fx
+      origin: -560 -479 121
+      direction: 0 0.999999 0.00115343
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 6.59
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: true
+      gpu_curl_intensity: 3
+      gpu_curl_max_speed: 4
+      gpu_curl_frequency: 1.5
+      gpu_curl_scroll_speed: 0.6
+      gpu_curl_radius: 1.5
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_9
+      group: fx/sparks.fx
+      origin: -462 1023 147
+      direction: 1 0 -1.52714e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_10
+      group: fx/sparks.fx
+      origin: -402 1022 147
+      direction: 1 0 -1.00568e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_11
+      group: fx/sparks.fx
+      origin: 528 -738 153
+      direction: 0.419446 0 -0.90778
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_12
+      group: fx/sparks.fx
+      origin: -361 1222 266
+      direction: 0 -0.988 -0.154456
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+    - shape: sprite_emitter
+      name: func_fx_13
+      group: fx/sparks.fx
+      origin: -672 560 156
+      direction: 1 0 -1.52714e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_14
+      group: fx/sparks.fx
+      origin: -608 560 155
+      direction: 1 0 -2.94253e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_15
+      group: fx/sparks.fx
+      origin: -751 639 153
+      direction: -3.1562e-15 1 -3.09152e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_16
+      group: fx/sparks.fx
+      origin: -752 704 151
+      direction: 3.72475e-09 1 -1.28503e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_17
+      group: fx/explosion1.fx
+      origin: 600 -48 180
+      direction: 0.0134857 0.0196234 -0.999717
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/explosion1.fx
+      keep_sprite_light: true
+      heat_haze: true
+      radius: 1.2
+      height: 0.91
+      strength: 0.76
+      frequency: 1.15
+      speed: 1.69
+      dispersion: 0.14
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 3
+      smoke_size_start: 0.1
+      smoke_size_end: 0.5
+      smoke_speed_min: 3
+      smoke_speed_max: 3
+      smoke_cone_half_angle: 0.25
+      smoke_lifetime_min: 2
+      smoke_lifetime_max: 3
+      smoke_drag: 1
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 32
+      smoke_origin_jitter: 0
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_layer_count: 2
+      gpu_enabled: false
+      gpu_spawn_rate: 0
+      gpu_render_mode: spark
+      gpu_flags: 0
+      gpu_color_start: 0 0 0 0
+      gpu_color_end: 0 0 0 0
+      gpu_cone_half_angle: 0
+      gpu_origin_jitter: 0
+      gpu_speed_min: 0
+      gpu_speed_max: 0
+      gpu_size_start_min: 0.001
+      gpu_size_start_max: 0.001
+      gpu_size_end_scale: 1
+      gpu_emission: 0
+      gpu_velocity_stretch: 0
+      gpu_lifetime_min: 0.02
+      gpu_lifetime_max: 0.02
+      gpu_gravity_scale: 0
+      gpu_drag: 0
+      gpu_restitution: 0
+      gpu_friction: 0
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_18
+      group: fx/explosion1.fx
+      origin: 536 -48 180
+      direction: 0 0.0338889 -0.999426
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/explosion1.fx
+      keep_sprite_light: true
+      heat_haze: true
+      radius: 1.2
+      height: 0.91
+      strength: 0.76
+      frequency: 1.15
+      speed: 1.69
+      dispersion: 0.14
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 3
+      smoke_size_start: 0.1
+      smoke_size_end: 0.5
+      smoke_speed_min: 3
+      smoke_speed_max: 3
+      smoke_cone_half_angle: 0.25
+      smoke_lifetime_min: 2
+      smoke_lifetime_max: 3
+      smoke_drag: 1
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 32
+      smoke_origin_jitter: 0
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_layer_count: 2
+      gpu_enabled: false
+      gpu_spawn_rate: 0
+      gpu_render_mode: spark
+      gpu_flags: 0
+      gpu_color_start: 0 0 0 0
+      gpu_color_end: 0 0 0 0
+      gpu_cone_half_angle: 0
+      gpu_origin_jitter: 0
+      gpu_speed_min: 0
+      gpu_speed_max: 0
+      gpu_size_start_min: 0.001
+      gpu_size_start_max: 0.001
+      gpu_size_end_scale: 1
+      gpu_emission: 0
+      gpu_velocity_stretch: 0
+      gpu_lifetime_min: 0.02
+      gpu_lifetime_max: 0.02
+      gpu_gravity_scale: 0
+      gpu_drag: 0
+      gpu_restitution: 0
+      gpu_friction: 0
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_19
+      group: fx/sparks.fx
+      origin: 1328 -92 176
+      direction: 1 0 -1.30365e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_20
+      group: fx/sparks.fx
+      origin: 1264 -92 176
+      direction: 0 0 1
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_21
+      group: fx/sparks.fx
+      origin: 1328 176 176
+      direction: 1 0 -1.00568e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_22
+      group: fx/sparks.fx
+      origin: -640 -16 170
+      direction: -0.0268762 0 -0.999639
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_23
+      group: fx/sparks.fx
+      origin: -688 1406 236
+      direction: 0 0 1
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_24
+      group: fx/sparks.fx
+      origin: 800 704 190
+      direction: 0 0 1
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_25
+      group: fx/sparks.fx
+      origin: 139 1136 243
+      direction: 0 0 1
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_26
+      group: fx/sparks.fx
+      origin: -139 568 139
+      direction: 0.997564 0 -0.0697566
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_emitter_3
+      group: admin_panelburst.prt
+      origin: -523 -481 134
+      direction: -0.701836 0.707107 -0.0861748
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: admin_panelburst.prt
+      keep_sprite_light: true
+      heat_haze: true
+      radius: 1.2
+      height: 0.91
+      strength: 0.76
+      frequency: 1.15
+      speed: 1.69
+      dispersion: 0.14
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 3
+      smoke_size_start: 0.1
+      smoke_size_end: 0.5
+      smoke_speed_min: 3
+      smoke_speed_max: 3
+      smoke_cone_half_angle: 0.25
+      smoke_lifetime_min: 2
+      smoke_lifetime_max: 3
+      smoke_drag: 1
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 32
+      smoke_origin_jitter: 0
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_layer_count: 2
+      gpu_enabled: false
+      gpu_spawn_rate: 0
+      gpu_render_mode: spark
+      gpu_flags: 0
+      gpu_color_start: 0 0 0 0
+      gpu_color_end: 0 0 0 0
+      gpu_cone_half_angle: 0
+      gpu_origin_jitter: 0
+      gpu_speed_min: 0
+      gpu_speed_max: 0
+      gpu_size_start_min: 0.001
+      gpu_size_start_max: 0.001
+      gpu_size_end_scale: 1
+      gpu_emission: 0
+      gpu_velocity_stretch: 0
+      gpu_lifetime_min: 0.02
+      gpu_lifetime_max: 0.02
+      gpu_gravity_scale: 0
+      gpu_drag: 0
+      gpu_restitution: 0
+      gpu_friction: 0
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_27
+      group: fx/sparks.fx
+      origin: -753 878 150
+      direction: 1 -2.97842e-08 -1.86151e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_emitter_4
+      group: admin_hallburst3.prt
+      origin: 1085 610 148
+      direction: 0.359636 0.676377 -0.642788
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: admin_hallburst3.prt
+      keep_sprite_light: true
+      heat_haze: true
+      radius: 1.2
+      height: 0.91
+      strength: 0.76
+      frequency: 1.15
+      speed: 1.69
+      dispersion: 0.14
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 3
+      smoke_size_start: 0.1
+      smoke_size_end: 0.5
+      smoke_speed_min: 3
+      smoke_speed_max: 3
+      smoke_cone_half_angle: 0.25
+      smoke_lifetime_min: 2
+      smoke_lifetime_max: 3
+      smoke_drag: 1
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 32
+      smoke_origin_jitter: 0
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_enabled: false
+    - shape: sprite_emitter
+      name: func_emitter_5
+      group: admin_hallfog.prt
+      origin: -529.985 678.882 68
+      direction: -0.960762 0.0326058 0.275452
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: admin_hallfog.prt
+      keep_sprite_light: true
+      heat_haze: true
+      radius: 1.2
+      height: 0.91
+      strength: 0.76
+      frequency: 1.15
+      speed: 1.69
+      dispersion: 0.14
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 3
+      smoke_size_start: 0.1
+      smoke_size_end: 0.5
+      smoke_speed_min: 3
+      smoke_speed_max: 3
+      smoke_cone_half_angle: 0.25
+      smoke_lifetime_min: 2
+      smoke_lifetime_max: 3
+      smoke_drag: 1
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 32
+      smoke_origin_jitter: 0
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_layer_count: 2
+      gpu_enabled: false
+      gpu_spawn_rate: 0
+      gpu_render_mode: spark
+      gpu_flags: 0
+      gpu_color_start: 0 0 0 0
+      gpu_color_end: 0 0 0 0
+      gpu_cone_half_angle: 0
+      gpu_origin_jitter: 0
+      gpu_speed_min: 0
+      gpu_speed_max: 0
+      gpu_size_start_min: 0.001
+      gpu_size_start_max: 0.001
+      gpu_size_end_scale: 1
+      gpu_emission: 0
+      gpu_velocity_stretch: 0
+      gpu_lifetime_min: 0.02
+      gpu_lifetime_max: 0.02
+      gpu_gravity_scale: 0
+      gpu_drag: 0
+      gpu_restitution: 0
+      gpu_friction: 0
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_28
+      group: fx/sparks.fx
+      origin: 1272 -96 176
+      direction: 1.27549e-07 -0.978148 0.207912
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_5
+      group: fx/sparks.fx
+      origin: -637.001 1176 281.998
+      direction: 1 0 -1.63813e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_6
+      group: fx/sparks.fx
+      origin: -637.006 1094.99 282.001
+      direction: 1 -2.97842e-08 -1.86151e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_7
+      group: fx/sparks.fx
+      origin: -638.997 945 281.998
+      direction: 1 0 -1.11691e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_fx_8
+      group: fx/sparks.fx
+      origin: -638 885 281
+      direction: 1 0 -1.63813e-07
+      preset: sparks_shower
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: fx/sparks.fx
+      keep_sprite_light: true
+      smoke_enabled: false
+      gpu_layer_count: 2
+      gpu_enabled: true
+      gpu_spawn_rate: 5
+      gpu_render_mode: spark
+      gpu_flags: 27
+      gpu_color_start: 1 0.78 0.3 1
+      gpu_color_end: 1 0.14 0.02 0
+      gpu_cone_half_angle: 0.5
+      gpu_origin_jitter: 0.03
+      gpu_speed_min: 4
+      gpu_speed_max: 12
+      gpu_size_start_min: 0.013
+      gpu_size_start_max: 0.03
+      gpu_size_end_scale: 0.15
+      gpu_emission: 34
+      gpu_velocity_stretch: 0.011
+      gpu_lifetime_min: 3
+      gpu_lifetime_max: 5
+      gpu_gravity_scale: 1.15
+      gpu_drag: 0.65
+      gpu_restitution: 0.58
+      gpu_friction: 0.25
+      gpu_curl: false
+      gpu2_enabled: false
+      gpu2_spawn_rate: 0
+      gpu2_render_mode: spark
+      gpu2_flags: 1
+      gpu2_color_start: 1 0.75 0.3 1
+      gpu2_color_end: 1 0.25 0.05 0
+      gpu2_cone_half_angle: 0.6
+      gpu2_origin_jitter: 0.05
+      gpu2_speed_min: 2
+      gpu2_speed_max: 6
+      gpu2_size_start_min: 0.015
+      gpu2_size_start_max: 0.03
+      gpu2_size_end_scale: 1
+      gpu2_emission: 0
+      gpu2_velocity_stretch: 0
+      gpu2_lifetime_min: 0.6
+      gpu2_lifetime_max: 1.4
+      gpu2_gravity_scale: 1
+      gpu2_drag: 0.5
+      gpu2_restitution: 0.35
+      gpu2_friction: 0.4
+    - shape: sprite_emitter
+      name: func_emitter_6
+      group: admin_hallfog.prt
+      origin: -504 678 68
+      direction: -0.960762 0.0326058 0.275452
+      preset: steam_jet
+      hide_sprites: true
+      sync_to_source: true
+      suppress_radius: 1.5
+      sprite_filter: admin_hallfog.prt
+      keep_sprite_light: true
+      smoke_enabled: true
+      smoke_color: 0.78 0.82 0.86
+      smoke_alpha: 0.8
+      smoke_density: 1.5
+      smoke_size_start: 0.25
+      smoke_size_end: 1.1
+      smoke_speed_min: 1.6
+      smoke_speed_max: 3
+      smoke_cone_half_angle: 0.25
+      smoke_lifetime_min: 0.8
+      smoke_lifetime_max: 1.5
+      smoke_drag: 2.5
+      smoke_buoyancy: 0.5
+      smoke_spawn_rate: 20
+      smoke_origin_jitter: 0.05
+      smoke_noise: 2 4 4 0.2
+      smoke_look: 1 0.25 2 1
+      gpu_enabled: false
+  lights: []
+  surfaces:
+    overrides:
+      - key: "textures/glass/glass1_nvp#7@-316_236_100"
+        dtal: false
+  overlays:
+    overrides:
+      - key: "textures/decals/smear01@-507,-286,32"
+        shader: "textures/decals/smear01"
+        origin: [-506.521, -286.475, 32.1875]
+        category: decal
+alphalabs1:
+  fog:
+    color: ffffff
+    density: 0
+    enabled: false
+  lights: []
+  surfaces:
+    groups:
+      - name: "base_door_light_green"
+        emissive_color: [0.311628, 1, 0]
+    overrides:
+      - key: "textures/base_door/doorlight#5@-756_941_230"
+        group: "base_door_light_green"
+      - key: "textures/base_door/doorlight#10@-588_941_230"
+        group: "base_door_light_green"
+
+mars_city1:
+  fog:
+    color: ffffff
+    density: 0
+    enabled: false
+  lights: []
+  local_volumes:
+    - name: room_00
+      origin: 852 -11796 580
+      half_extents: 640 640 640
+    - name: room_01
+      origin: -3806 -1184 412
+      half_extents: 640 640 356
+    - name: room_02
+      origin: -538 6008 16416
+      half_extents: 640 560 296
+    - name: room_03
+      origin: 6800 8912 27000
+      half_extents: 640 560 296
+    - name: room_04
+      origin: -2608 -1872 232
+      half_extents: 464 464 144
+    - name: room_05
+      origin: -392 -1878 160
+      half_extents: 328 406 224
+    - name: room_06
+      origin: -1016 -1234 256
+      half_extents: 424 434 160
+    - name: room_07
+      origin: -2560 -2984.5 256
+      half_extents: 448 423.5 128
+    - name: room_08
+      origin: -3439 -2775 291.969
+      half_extents: 465 425 108.031
+    - name: room_09
+      origin: -1684 -1407.5 352
+      half_extents: 380 464.5 288
+    - name: room_10
+      origin: -208 -1228 284
+      half_extents: 384 244 164
+    - name: room_11
+      origin: -3008.5 -2656 256
+      half_extents: 255.5 288 128
+    - name: room_12
+      origin: -2384 -1430.5 252
+      half_extents: 272 169.5 100
+    - name: room_13
+      origin: -3051.5 -2167 263
+      half_extents: 124.5 183 81
+    - name: room_14
+      origin: -2624.5 -2464.5 236.016
+      half_extents: 128.5 96.5 108.016
+    - name: room_15
+      origin: -2477.5 -1054 231.5
+      half_extents: 173.5 222 80.5
+    - name: room_16
+      origin: -2112 -1824 216
+      half_extents: 160 96 64
+    - name: room_17
+      origin: -1684 -1750 240
+      half_extents: 156 82 72
+    - name: room_18
+      origin: -3088 -3280 264
+      half_extents: 80 80 80
+    - name: room_19
+      origin: -2032 -1544 252
+      half_extents: 80 72 68
+    - name: room_20
+      origin: -2928 -3280 264
+      half_extents: 80 80 80
+    - name: room_21
+      origin: -320 -800 332
+      half_extents: 120 50 50
+    - name: room_23
+      origin: -3727.88 -3467.92 297.961
+      half_extents: 336 319 160
+  surfaces:
+    groups:
+      - name: "landing_zone_lights"
+        is_light: true
+        light_shafts: true
+        emissive_factor: 2.43
+        light_brightness: 1.67
+        light_shafts_power: 0.07
+        emissive_color: [0.84186, 1, 0.99338]
+        light_color: [0.360465, 0.883991, 1]
+    overrides:
+      - key: "textures/base_light/striplight3#78@586_-1723_450"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#81@588_-1723_484"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#80@588_-1797_484"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#77@586_-1797_450"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#79@586_-1646_450"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#82@588_-1646_484"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#94@849_-2026_324"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#87@773_-2026_324"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#86@773_-2029_290"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#93@849_-2029_290"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#95@924_-2029_290"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#96@924_-2026_324"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#89@808_-2247_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#70@506_-1856_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#71@506_-1600_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#90@808_-1207_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#99@1080_-1207_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/sterlightdecal#57@992_-1244_259"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/sterlightdecal#58@1248_-1244_259"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#76@550_-1646_367"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#75@550_-1797_367"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#85@770_-2109_193"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#97@925_-2109_193"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#101@1354_-1600_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#100@1354_-1856_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#98@1080_-2247_737"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#92@849_-2121_49"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#91@849_-2131_39"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#84@749_-1365_732"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#88@807_-1323_726"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#74@528_-1723_764"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#73@528_-1723_684"
+        group: "landing_zone_lights"
+      - key: "textures/base_light/striplight3#72@528_-1723_604"
+        group: "landing_zone_lights"
+      - key: "models/mapobjects/skmachines/skoverhang#2@-1041_-1344_277"
+        enabled: true
+        dtal: false
+      - key: "textures/mcity/mcitya12_2#54@-1062_-1344_325"
+        dtal: false

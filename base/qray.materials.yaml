@@ -1,0 +1,1672 @@
+# Global material definitions for the qray ray-traced renderer.
+# Written by the QuakeRay editor session: the entries below carry the keys the editor
+# authored, merged into whatever this file already had.
+qray_materials:
+  - name: textures/glass/glass1
+    material_glass: true
+    glass_thickness: 4
+    glass_color: fda34d
+  - name: textures/skies/commoutside
+  - name: textures/mcity/mcitya12_2
+    texture_normals: textures/mcity/mcitya12_local
+    texture_emissive: textures/mcity/mcitya12_2_add
+    texture_gloss: textures/mcity/mcitya12_s
+    luma_blend: overlay
+    is_light: true
+    light_styles: true
+  - name: models/mapobjects/doors/mcitydoorframetex
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/doors/mcitydoorframetex_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/doors/mcitydoorframetex_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/doors/mcitydoorframetex_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/doors/mcitydoorframetex_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.52
+    metalness_factor: 1
+    emissive_enabled: false
+    luma:
+      - polygon: 0.7211,0.6465 0.7844,0.6465 0.7844,0.8574 0.7211,0.8574
+        feather: 0
+        emissive_factor: 1
+        blend: cvar
+  - name: textures/base_floor/sflgrate2
+    texture_base: textures/upscaled/diffuse_map/base_floor/sflgrate2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/sflgrate2_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/sflgrate2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/sflgrate2_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: textures/mcity/mchangar12
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar12_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar12_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mchangar12_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar12_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.4
+    metalness_factor: 1
+  - name: textures/base_floor/sflgrate5
+    texture_base: textures/upscaled/diffuse_map/base_floor/sflgrate5_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/sflgrate5_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/sflgrate5_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/sflgrate5_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 1
+  - name: models/mapobjects/shipping_crates/shipping_crates
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/shipping_crates/shipping_crates_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/shipping_crates/shipping_crates_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/shipping_crates/shipping_crates_gloss.tga
+    roughness_override: 0.45
+    metalness_factor: 0.5
+  - name: textures/mcity/mchangar14
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar14_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar14_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mchangar14_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar14_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: textures/mcity/mcityc29
+    texture_normals: textures/mcity/mcityc29_local
+    texture_emissive: textures/mcity/mcityc29_add
+    texture_gloss: textures/mcity/mcityc29_s
+    is_light: true
+    light_styles: true
+    light_brightness: 0.5
+  - name: textures/mcity/mcityc26
+  - name: models/mapobjects/skmachines/skoverhang
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/skmachines/skoverhang_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/skmachines/skoverhang_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/skmachines/skoverhang_gloss.tga
+    roughness_override: 0.6
+    metalness_factor: 1
+  - name: textures/object/tecpipe3grn
+    texture_base: textures/upscaled/diffuse_map/object/tecpipe3grn_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/tecpipe3grn_normals.tga
+    texture_height: textures/upscaled/height_map/object/tecpipe3grn_height.tga
+    texture_gloss: textures/upscaled/gloss_map/object/tecpipe3grn_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.3
+    metalness_factor: 0.8
+  - name: textures/base_light/sterlightdecal
+    texture_normals: textures/base_light/sterlightdecal_local.tga
+    texture_emissive: textures/base_light/sterlightdecal_add.tga
+    texture_gloss: textures/base_light/sterlightdecal_s.tga
+    luma_blend: overlay
+    is_light: true
+    light_styles: true
+    light_brightness: 2
+    light_projector: true
+    light_shafts: true
+    light_shafts_power: 0.05
+    light_shafts_distance: 8
+    gloss_enabled: false
+  - name: textures/base_wall/sopanel19
+    texture_normals: textures/base_wall/sopanel19_local.tga
+    texture_emissive: textures/base_wall/sopanel19_add.tga
+    texture_gloss: textures/base_wall/sopanel19_s.tga
+    luma_blend: screen
+    base_factor: 0.46
+    is_light: true
+    light_styles: true
+    light_color: ff8a10
+    light_brightness: 0.3
+    light_focus: 90
+    light_focus_soft: 45
+    gloss_enabled: false
+  - name: models/mapobjects/doors/mcitydoorframeglow
+    texture_emissive: models/mapobjects/doors/mcitydoorframeglow
+    emissive_factor: 0.6
+    luma_blend: screen
+    base_factor: 0.5
+    is_light: true
+    light_styles: true
+    light_brightness: 0.25
+    light_focus: 90
+    light_focus_soft: 45
+  - name: textures/base_floor/stetile4sqlight
+    texture_normals: textures/base_floor/stetile4_local.tga
+    texture_emissive: textures/base_floor/stetile4sqlight_add.tga
+    texture_gloss: textures/base_floor/stetile4sqlight_s.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.51
+  - name: models/mapobjects/doors/doorlocklightg
+    texture_emissive: models/mapobjects/doors/doorlocklightg
+    luma_blend: hard light
+    base_factor: 0.38
+  - name: textures/base_light/striplight3
+    texture_normals: textures/base_light/striplight3_local.tga
+    texture_emissive: textures/base_light/striplight3_add.tga
+    texture_gloss: textures/base_light/striplight3_s.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.5
+    light_shafts: true
+    light_shafts_power: 0.06
+    light_shafts_distance: 4
+  - name: textures/base_light/striplight3_break
+    texture_emissive: textures/base_light/striplight3_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.52
+    light_min_area: 514.8
+  - name: textures/sfx/vpalphaglass
+    material_glass: true
+    glass_ior: 1.92
+    glass_thickness: 10
+  - name: textures/sfx/mc_medglass
+    material_glass: true
+    glass_thickness: 10
+  - name: textures/sfx/fridgeglass1
+    material_glass: true
+  - name: textures/base_door/doorlight
+    emissive_factor: 0.34
+    luma_blend: hard light
+    texture_normals: NONE
+    texture_emissive: NONE
+  - name: textures/base_door/doorlightdel
+    texture_emissive: textures/base_door/doorlightdel_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.5
+    light_focus: 86.4
+    light_focus_soft: 28.3
+    light_projector: true
+    light_min_area: 240.4
+    light_shafts: true
+    light_shafts_power: 0.01
+    light_shafts_distance: 8.41
+    light_shafts_falloff: 0.57
+  - name: textures/sfx/chiglass1blue
+    material_glass: true
+    glass_thickness: 4
+  - name: textures/glass/glass2
+    texture_base: textures/upscaled/diffuse_map/glass/glass2_upscaled.tga
+    texture_gloss: textures/upscaled/gloss_map/glass/glass2_gloss.tga
+    bump_scale: 0.01
+    material_glass: true
+    glass_ior: 2.5
+    glass_thickness: 4
+    transparency: 0.47
+    glass_color: 98eeff
+  - name: textures/object/modconsole1
+    texture_base: textures/upscaled/diffuse_map/object/modconsole1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/modconsole1_normals.tga
+    texture_emissive: textures/object/modconsole1_add.tga
+    texture_gloss: textures/upscaled/gloss_map/object/modconsole1_gloss.tga
+    roughness_override: 0.8
+    metalness_factor: 0.8
+    emissive_factor: 0.2
+  - name: textures/object/modconsole4
+    texture_emissive: textures/object/modconsole4_add.tga
+    emissive_factor: 0.2
+  - name: textures/object/modconsole2
+    texture_base: textures/upscaled/diffuse_map/object/modconsole2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/modconsole2_normals.tga
+    texture_emissive: textures/object/modconsole2_add.tga
+    roughness_override: 0.8
+    metalness_factor: 1
+    emissive_factor: 0.2
+  - name: textures/base_floor/sofloor1
+    texture_base: textures/upscaled/diffuse_map/base_floor/sofloor1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/sofloor1_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/sofloor1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/sofloor1_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.56
+    metalness_factor: 0.56
+  - name: textures/base_floor/ghotile3
+    texture_base: textures/upscaled/diffuse_map/base_floor/ghotile3_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/ghotile3_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/ghotile3_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/ghotile3_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.8
+    metalness_factor: 0.5
+  - name: textures/mcity/minwall4
+    texture_base: textures/upscaled/diffuse_map/mcity/minwall4_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/minwall4_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/minwall4_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/minwall4_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.7
+  - name: textures/mcity/stewall3b
+    texture_base: textures/upscaled/diffuse_map/mcity/stewall3b_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/stewall3b_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/stewall3b_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/stewall3b_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.5
+  - name: textures/rock/sharprock
+    texture_base: textures/upscaled/diffuse_map/rock/sharprock_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/rock/sharprock_normals.tga
+    texture_height: textures/upscaled/height_map/rock/sharprock_height.tga
+    texture_gloss: textures/upscaled/gloss_map/rock/sharprock_gloss.tga
+    parallax_scale: 0.03
+    roughness_override: 0.76
+  - name: textures/rock/skysandnew_sharprock
+    texture_base: textures/upscaled/diffuse_map/rock/skysandnew_sharprock_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/rock/skysandnew_sharprock_normals.tga
+    texture_height: textures/upscaled/height_map/rock/skysandnew_sharprock_height.tga
+    texture_gloss: textures/upscaled/gloss_map/rock/skysandnew_sharprock_gloss.tga
+    bump_scale: 0.19
+    parallax_scale: 0.01
+    roughness_override: 0.85
+    sss_enabled: false
+    sss_strength: 1
+  - name: textures/rock/skysandnew
+    texture_base: textures/upscaled/diffuse_map/rock/skysandnew_sharprock_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/rock/skysandnew_sharprock_normals.tga
+    texture_height: textures/upscaled/height_map/rock/skysandnew_sharprock_height.tga
+    texture_gloss: textures/upscaled/gloss_map/rock/skysandnew_sharprock_gloss.tga
+    bump_scale: 0.19
+    parallax_scale: 0.01
+    roughness_override: 0.85
+    sss_enabled: false
+    sss_strength: 1
+  - name: models/mapobjects/kiosk/infokiosk2fx
+    texture_emissive: models/mapobjects/kiosk/infokiosk2fx
+    luma_blend: screen
+    is_light: true
+    light_brightness: 0.1
+  - name: models/mapobjects/filler/sodamachine_add2
+    texture_emissive: textures/upscaled/diffuse_map/models/mapobjects/filler/sodamachine_add2_upscaled.tga
+    base_factor: 0.1
+    emissive_factor: 0.52
+  - name: models/mapobjects/filler/sodamachine_add
+    texture_emissive: textures/upscaled/diffuse_map/models/mapobjects/filler/sodamachine_add_upscaled.tga
+    base_factor: 0.1
+    emissive_factor: 0.5
+  - name: textures/base_light/gottubelight
+    texture_normals: textures/base_light/gottubelight_local.tga
+    texture_emissive: textures/base_light/gottubelight_add.tga
+    texture_gloss: textures/base_light/gottubelight_s.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.4
+  - name: textures/rock/lanrock1
+    texture_base: textures/upscaled/diffuse_map/rock/lanrock1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/rock/lanrock1_normals.tga
+    texture_height: textures/upscaled/height_map/rock/lanrock1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/rock/lanrock1_gloss.tga
+    parallax_scale: 0.006
+    roughness_override: 0.9
+    metalness_factor: 0.5
+  - name: textures/mcity/mchangar15
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar15_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar15_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mchangar15_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar15_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.7
+    metalness_factor: 0.8
+  - name: textures/mcity/mchangar3
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar3_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar3_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar3_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.6
+    metalness_factor: 0.8
+  - name: textures/mcity/mchangar2ns
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar2ns_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar2ns_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar2ns_gloss.tga
+    roughness_override: 0.7
+    metalness_factor: 0.6
+  - name: textures/decals/stainwall
+    texture_base: textures/upscaled/diffuse_map/decals/stainwall_upscaled.tga
+  - name: models/mapobjects/doors/mcitydoor2tex
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/doors/mcitydoor2tex_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/doors/mcitydoor2tex_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/doors/mcitydoor2tex_gloss.tga
+    bump_scale: 2
+    parallax_scale: 0.01
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: models/mapobjects/mcity/bioscanner/bioscanner
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/mcity/bioscanner/bioscanner_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/mcity/bioscanner/bioscanner_normals.tga
+    texture_emissive: models/mapobjects/mcity/bioscanner/bioscanner_add.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/mcity/bioscanner/bioscanner_gloss.tga
+    roughness_override: 0.5
+    metalness_factor: 0.7
+    emissive_factor: 2
+    luma_blend: color dodge
+    is_light: true
+    light_brightness: 5.08
+    light_focus_soft: 20
+    light_projector: true
+  - name: models/mapobjects/mcity/bioscanner/bioscannereye
+    texture_emissive: models/mapobjects/mcity/bioscanner/bioscannereye_add.tga
+    emissive_factor: 2
+    luma_blend: color dodge
+    is_light: true
+    light_brightness: 2
+    light_focus: 61.2
+    light_focus_soft: 10.8
+    light_projector: true
+  - name: textures/decals/scannersquare
+    texture_base: textures/upscaled/diffuse_map/decals/scannersquare_upscaled.tga
+  - name: textures/mcity/mcityc13
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc13_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc13_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc13_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc13_gloss.tga
+    parallax_scale: 0.02
+    roughness_override: 0.8
+    metalness_factor: 0.5
+  - name: textures/base_wall/superpipes
+    texture_base: textures/upscaled/diffuse_map/base_wall/superpipes_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/superpipes_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/superpipes_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/superpipes_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 1
+  - name: textures/base_floor/squaretile
+    texture_base: textures/upscaled/diffuse_map/base_floor/squaretile_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/squaretile_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/squaretile_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/squaretile_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.75
+    metalness_factor: 1
+  - name: textures/mcity/mcityc10
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc10_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc10_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc10_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc10_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.7
+  - name: textures/mcity/mcityc11
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc11_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc11_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc11_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc11_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.8
+    metalness_factor: 0.8
+  - name: textures/object/tecpipe1red
+    texture_base: textures/upscaled/diffuse_map/object/tecpipe1red_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/tecpipe1red_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/object/tecpipe1red_gloss.tga
+    roughness_override: 0.3
+    metalness_factor: 0.8
+  - name: textures/object/tecpipe1yel
+    texture_base: textures/upscaled/diffuse_map/object/tecpipe1yel_upscaled.tga
+  - name: textures/object/tecserver3
+    texture_base: textures/upscaled/diffuse_map/object/tecserver3_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/tecserver3_normals.tga
+    texture_height: textures/upscaled/height_map/object/tecserver3_height.tga
+    texture_gloss: textures/upscaled/gloss_map/object/tecserver3_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: textures/mcity/mcityc4
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc4_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc4_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc4_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc4_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.7
+    metalness_factor: 5
+  - name: models/mapobjects/doors/mcitydoorframetex_white
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/doors/mcitydoorframetex_white_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/doors/mcitydoorframetex_white_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/doors/mcitydoorframetex_white_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/doors/mcitydoorframetex_white_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.8
+    metalness_factor: 0.8
+  - name: textures/mcity/mcityc3
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc3_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc3_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc3_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc3_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.6
+    metalness_factor: 0.4
+  - name: models/mapobjects/doors/mcitydoortex
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/doors/mcitydoortex_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/doors/mcitydoortex_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/doors/mcitydoortex_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/doors/mcitydoortex_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/mcity/mcityc1
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc1_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc1_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/mcity/mcityc5
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc5_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc5_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc5_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc5_gloss.tga
+    parallax_scale: 0.02
+    roughness_override: 0.8
+    metalness_factor: 0.8
+  - name: textures/base_floor/stetile4
+    texture_base: textures/upscaled/diffuse_map/base_floor/stetile4_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/stetile4_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/stetile4_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/stetile4_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.8
+    metalness_factor: 0.8
+  - name: textures/object/modconsole5
+    texture_base: textures/upscaled/diffuse_map/object/modconsole5_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/modconsole5_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/object/modconsole5_gloss.tga
+    roughness_override: 0.8
+    metalness_factor: 1
+  - name: textures/mcity/minwall8
+    texture_base: textures/upscaled/diffuse_map/mcity/minwall8_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/minwall8_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/minwall8_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/minwall8_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.8
+  - name: textures/base_wall/skpanel4
+    texture_base: textures/upscaled/diffuse_map/base_wall/skpanel4_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/skpanel4_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/skpanel4_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/skpanel4_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.5
+    metalness_factor: 0.7
+  - name: textures/washroom/rfwallpanel02
+    texture_base: textures/upscaled/diffuse_map/washroom/rfwallpanel02_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/washroom/rfwallpanel02_normals.tga
+    texture_height: textures/upscaled/height_map/washroom/rfwallpanel02_height.tga
+    texture_gloss: textures/upscaled/gloss_map/washroom/rfwallpanel02_gloss.tga
+    parallax_scale: 0.02
+    roughness_override: 0.9
+    metalness_factor: 0.5
+  - name: textures/base_door/doorlamp2
+    texture_normals: textures/base_door/doorlamp2_local.tga
+    texture_emissive: textures/base_door/doorlamp2_add.tga
+    texture_gloss: textures/base_door/doorlamp2_s.tga
+    luma_blend: overlay
+    is_light: true
+  - name: models/mapobjects/lab/diamondbox/diamondboxtex
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/lab/diamondbox/diamondboxtex_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/lab/diamondbox/diamondboxtex_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/lab/diamondbox/diamondboxtex_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/lab/diamondbox/diamondboxtex_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 0.8
+    luma:
+      - polygon: 0.7896,0.4543 0.8124,0.4543 0.8130,0.4728 0.7898,0.4722
+        feather: 1
+        emissive_factor: 1
+        blend: cvar
+  - name: textures/decals/p_oppressive
+    texture_base: textures/upscaled/diffuse_map/decals/p_oppressive_upscaled.tga
+  - name: textures/decals/p_change_face
+    texture_base: textures/upscaled/diffuse_map/decals/p_change_face_upscaled.tga
+  - name: textures/object/offbindercomp1_side
+    texture_base: textures/upscaled/diffuse_map/object/offbindercomp1_side_upscaled.tga
+  - name: models/mapobjects/filler/tbox2
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/filler/tbox2_upscaled.tga
+  - name: textures/object/calendar1
+    texture_base: textures/upscaled/diffuse_map/object/calendar1_upscaled.tga
+  - name: models/mapobjects/filecabinet1
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/filecabinet1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/filecabinet1_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/filecabinet1_gloss.tga
+    roughness_override: 0.7
+    metalness_factor: 0.64
+  - name: textures/mcity/mcityc6
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc6_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc6_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc6_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc6_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/base_wall/sopanel21
+    texture_normals: textures/upscaled/normal_map/base_wall/sopanel21_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/sopanel21_height.tga
+    texture_overlay: textures/upscaled/diffuse_map/base_wall/sopanel21_upscaled.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/sopanel21_gloss.tga
+    parallax_scale: 0.02
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/base_wall/sopanel21_shadow
+    enabled: false
+  - name: textures/base_wall/sopanel20_shadow
+    enabled: false
+  - name: textures/base_wall/sopanel18_shadow
+    enabled: false
+  - name: textures/decals/hangingwires_shadow
+    enabled: false
+  - name: textures/base_wall/sopanel21_y
+    texture_normals: textures/upscaled/normal_map/base_wall/sopanel21_y_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/sopanel21_y_height.tga
+    texture_overlay: textures/upscaled/diffuse_map/base_wall/sopanel21_y_upscaled.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/sopanel21_y_gloss.tga
+    parallax_scale: 0.02
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/base_wall/sopanel20
+    texture_normals: textures/upscaled/normal_map/base_wall/sopanel20_normals.tga
+    texture_overlay: textures/upscaled/diffuse_map/base_wall/sopanel20_upscaled.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/sopanel20_gloss.tga
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/mcity/mcityc25
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc25_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc25_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc25_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc25_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/mcity/mcityc7
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc7_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc7_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc7_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc7_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/object/mag5
+    texture_base: textures/upscaled/diffuse_map/object/mag5_upscaled.tga
+  - name: textures/object/mag3
+    texture_base: textures/upscaled/diffuse_map/object/mag3_upscaled.tga
+  - name: textures/object/magback4
+    texture_base: textures/upscaled/diffuse_map/object/magback4_upscaled.tga
+  - name: textures/decals/p_inspirational
+    texture_base: textures/upscaled/diffuse_map/decals/p_inspirational_upscaled.tga
+  - name: textures/object/whiteboard
+    texture_base: textures/upscaled/diffuse_map/object/whiteboard_upscaled.tga
+  - name: textures/mcity/mcityc9
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc9_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc9_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc9_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc9_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/object/elec_box1
+    texture_base: textures/upscaled/diffuse_map/object/elec_box1_upscaled.tga
+    texture_normals: heightmap(textures/base_trim/elec_box1_bmp.tga, 2)
+    texture_height: textures/base_trim/elec_box1_bmp.tga
+    texture_emissive: textures/base_trim/elec_box1_add.tga
+    emissive_factor: 2.5
+    luma_blend: hard light
+    base_factor: 0.5
+  - name: textures/decals/p_oppressive3
+    texture_base: textures/upscaled/diffuse_map/decals/p_oppressive3_upscaled.tga
+    texture_normals: heightmap(textures/decals/p_poster_b.tga, 1)
+    texture_height: textures/decals/p_poster_b.tga
+    texture_gloss: textures/decals/p_poster_s.tga
+  - name: textures/lab/vent_spiral
+    texture_base: textures/upscaled/diffuse_map/lab/vent_spiral_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/lab/vent_spiral_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/lab/vent_spiral_gloss.tga
+    bump_scale: 0.1
+    roughness_override: 0.42
+    metalness_factor: 0.42
+  - name: textures/sfx/black
+    emissive_enabled: false
+    luma:
+      - color: ff0000
+        threshold: 0.02
+        feather: 0
+        emissive_factor: 1
+        blend: cvar
+  - name: textures/mcity/mcityc6_2
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc6_2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc6_2_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc6_2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc6_2_gloss.tga
+    parallax_scale: 0.01
+  - name: textures/mcity/mcityc2
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc2_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc2_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: models/mapobjects/lab/compcart/compcart
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/lab/compcart/compcart_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/lab/compcart/compcart_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/lab/compcart/compcart_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/lab/compcart/compcart_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.7
+  - name: textures/mcity/mcityc15
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc15_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc15_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc15_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc15_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.71
+    metalness_factor: 0.68
+  - name: textures/base_door/jumbodoor_hangar
+    texture_base: textures/upscaled/diffuse_map/base_door/jumbodoor_hangar_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_door/jumbodoor_hangar_normals.tga
+    texture_height: textures/upscaled/height_map/base_door/jumbodoor_hangar_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_door/jumbodoor_hangar_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.3
+    metalness_factor: 1
+  - name: textures/base_door/jumbofrm
+    texture_base: textures/upscaled/diffuse_map/base_door/jumbofrm_upscaled.tga
+    roughness_override: 0.4
+    metalness_factor: 1
+  - name: textures/base_light/striplight6_break
+    texture_emissive: textures/base_light/striplight6add.tga
+    emissive_factor: 0.43
+  - name: textures/object/conpanel4tec
+    texture_base: textures/upscaled/diffuse_map/object/conpanel4tec_upscaled.tga
+    texture_emissive: textures/object/conpanel4tec_add1.tga
+    emissive_factor: 0.25
+  - name: textures/mcity/stecolumn1a
+    texture_base: textures/upscaled/diffuse_map/mcity/stecolumn1a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/stecolumn1a_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/stecolumn1a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/stecolumn1a_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.5
+  - name: textures/base_wall/sopanel2b5
+    texture_base: textures/upscaled/diffuse_map/base_wall/sopanel2b5_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/sopanel2b5_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/sopanel2b5_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/sopanel2b5_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.5
+  - name: textures/mcity/minwall1
+    texture_base: textures/upscaled/diffuse_map/mcity/minwall1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/minwall1_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/minwall1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/minwall1_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/mcity/steribwall1
+    texture_base: textures/upscaled/diffuse_map/mcity/steribwall1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/steribwall1_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/steribwall1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/steribwall1_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.5
+  - name: textures/base_floor/sflpanel6
+    texture_base: textures/upscaled/diffuse_map/base_floor/sflpanel6_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/sflpanel6_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/sflpanel6_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/sflpanel6_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: models/mapobjects/cpu/comrack
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/cpu/comrack_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/cpu/comrack_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/cpu/comrack_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/cpu/comrack_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/mcity/minwall13
+    texture_base: textures/upscaled/diffuse_map/mcity/minwall13_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/minwall13_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/minwall13_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/minwall13_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/base_wall/skpanel8
+    texture_base: textures/upscaled/diffuse_map/base_wall/skpanel8_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/skpanel8_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/skpanel8_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/skpanel8_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/washroom/rffloorgrate01
+    texture_normals: textures/upscaled/normal_map/washroom/rffloorgrate01_normals.tga
+    texture_overlay: textures/upscaled/diffuse_map/washroom/rffloorgrate01_upscaled.tga
+    texture_gloss: textures/upscaled/gloss_map/washroom/rffloorgrate01_gloss.tga
+    roughness_override: 0.2
+    metalness_factor: 0.9
+  - name: textures/object/elec_box1s
+    texture_base: textures/upscaled/diffuse_map/object/elec_box1s_upscaled.tga
+  - name: textures/washroom/bpipe
+    texture_base: textures/upscaled/diffuse_map/washroom/bpipe_upscaled.tga
+  - name: textures/object/tecpipebraid2
+    texture_base: textures/upscaled/diffuse_map/object/tecpipebraid2_upscaled.tga
+  - name: textures/mcity/mcityc30b
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc30b_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc30b_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc30b_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc30b_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: models/mapobjects/storagecab/gunrack/gunracksides
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/storagecab/gunrack/gunracksides_upscaled.tga
+  - name: models/mapobjects/storagecab/gunrack/gunrackshelf
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/storagecab/gunrack/gunrackshelf_upscaled.tga
+  - name: textures/mcity/stewall4
+    texture_base: textures/upscaled/diffuse_map/mcity/stewall4_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/stewall4_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/stewall4_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/stewall4_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.5
+  - name: textures/base_trim/ridbeam
+    texture_base: textures/upscaled/diffuse_map/base_trim/ridbeam_upscaled.tga
+  - name: models/mapobjects/lab/cube1
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/lab/cube1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/lab/cube1_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/lab/cube1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/lab/cube1_gloss.tga
+    parallax_scale: 0.003
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/base_trim/stemettrim
+    texture_base: textures/upscaled/diffuse_map/base_trim/stemettrim_upscaled.tga
+  - name: textures/mcity/minwall11
+    texture_base: textures/upscaled/diffuse_map/mcity/minwall11_upscaled.tga
+  - name: textures/object/gotcablecage
+  - name: textures/object/paperdec1
+    texture_base: textures/upscaled/diffuse_map/object/paperdec1_upscaled.tga
+  - name: textures/object/tecpipebraid3
+    texture_base: textures/upscaled/diffuse_map/object/tecpipebraid3_upscaled.tga
+  - name: textures/object/hoser6
+    texture_base: textures/upscaled/diffuse_map/object/hoser6_upscaled.tga
+  - name: textures/base_door/deldoor1
+    texture_base: textures/upscaled/diffuse_map/base_door/deldoor1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_door/deldoor1_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/base_door/deldoor1_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.16
+    metalness_factor: 0.9
+  - name: textures/base_door/deldoor1frm
+    texture_base: textures/upscaled/diffuse_map/base_door/deldoor1frm_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_door/deldoor1frm_normals.tga
+    texture_height: textures/upscaled/height_map/base_door/deldoor1frm_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_door/deldoor1frm_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.5
+  - name: textures/base_door/deldoorgutter
+    texture_base: textures/upscaled/diffuse_map/base_door/deldoorgutter_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_door/deldoorgutter_normals.tga
+    texture_height: textures/upscaled/height_map/base_door/deldoorgutter_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_door/deldoorgutter_gloss.tga
+    parallax_scale: 0.005
+  - name: textures/mcity/stelabwafer2
+    texture_base: textures/upscaled/diffuse_map/mcity/stelabwafer2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/stelabwafer2_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/stelabwafer2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/stelabwafer2_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.5
+  - name: textures/chairs/chair3.tga
+    texture_base: models/mapobjects/base/chairs/chair3_d.tga
+    texture_normals: models/mapobjects/base/chairs/chair3_local.tga
+    texture_gloss: models/mapobjects/base/chairs/chair3_s.tga
+  - name: models/mapobjects/filler/monitor1
+    texture_emissive: models/mapobjects/filler/monitor_add.tga
+    emissive_factor: 2
+  - name: textures/enpro/enwall13b
+    texture_base: textures/upscaled/diffuse_map/enpro/enwall13b_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/enpro/enwall13b_normals.tga
+    texture_height: textures/upscaled/height_map/enpro/enwall13b_height.tga
+    texture_gloss: textures/upscaled/gloss_map/enpro/enwall13b_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: textures/mcity/mchangar10
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar10_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar10_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mchangar10_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar10_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: textures/mcity/mchangar4
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar4_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar4_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mchangar4_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar4_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.5
+    metalness_factor: 1
+  - name: textures/mcity/mchangar5
+    texture_base: textures/upscaled/diffuse_map/mcity/mchangar5_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mchangar5_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mchangar5_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mchangar5_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: textures/enpro/enwall20a
+    texture_base: textures/upscaled/diffuse_map/enpro/enwall20a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/enpro/enwall20a_normals.tga
+    texture_height: textures/upscaled/height_map/enpro/enwall20a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/enpro/enwall20a_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: textures/object/sopbox2a
+    texture_base: textures/upscaled/diffuse_map/object/sopbox2a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/sopbox2a_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/object/sopbox2a_gloss.tga
+    roughness_override: 0.4
+    metalness_factor: 0.5
+  - name: textures/base_floor/stectile1quad2
+    texture_base: textures/upscaled/diffuse_map/base_floor/stectile1quad2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/stectile1quad2_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/stectile1quad2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/stectile1quad2_gloss.tga
+    parallax_scale: 0.005
+    parallax_mode: bevel
+    roughness_override: 0.3
+    metalness_factor: 0.3
+  - name: textures/decals/stain01
+    roughness_override: 0.04
+    metalness_factor: 0.04
+    gloss_enabled: false
+  - name: textures/mcity/mcityc18a
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc18a_upscaled.tga
+  - name: textures/mcity/mcityc18c
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc18c_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc18c_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc18c_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc18c_gloss.tga
+    parallax_scale: 0.005
+  - name: textures/base_wall/lfwall2
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall2_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall2_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/base_wall/sopanel32
+    texture_normals: textures/upscaled/normal_map/base_wall/sopanel32_normals.tga
+    texture_overlay: textures/upscaled/diffuse_map/base_wall/sopanel32_upscaled.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/sopanel32_gloss.tga
+    roughness_override: 0.4
+    metalness_factor: 1
+  - name: textures/object/gohoser_y
+    texture_base: textures/upscaled/diffuse_map/object/gohoser_y_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/gohoser_y_normals.tga
+    texture_height: textures/upscaled/height_map/object/gohoser_y_height.tga
+    texture_gloss: textures/upscaled/gloss_map/object/gohoser_y_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.6
+    metalness_factor: 0.4
+  - name: textures/object/gohoser_b
+    texture_base: textures/upscaled/diffuse_map/object/gohoser_b_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/gohoser_b_normals.tga
+    texture_height: textures/upscaled/height_map/object/gohoser_b_height.tga
+    texture_gloss: textures/upscaled/gloss_map/object/gohoser_b_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.6
+    metalness_factor: 0.4
+  - name: textures/decals/military_logo
+    texture_base: textures/upscaled/diffuse_map/decals/military_logo_upscaled.tga
+    alpha_matte: black
+  - name: models/mapobjects/skmachines/skcube
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/skmachines/skcube_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/skmachines/skcube_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/skmachines/skcube_gloss.tga
+    roughness_override: 0.8
+    metalness_factor: 0.5
+  - name: models/mapobjects/kiosk/infokiosk2
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/kiosk/infokiosk2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/kiosk/infokiosk2_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/kiosk/infokiosk2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/kiosk/infokiosk2_gloss.tga
+    parallax_scale: 0.002
+    roughness_override: 0.6
+    metalness_factor: 0.4
+  - name: textures/mcity/mcitya5
+    texture_base: textures/upscaled/diffuse_map/mcity/mcitya5_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcitya5_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcitya5_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcitya5_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/mcity/mcityc7a
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc7a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc7a_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc7a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc7a_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.5
+    metalness_factor: 0.5
+  - name: textures/mcity/mcityc12
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc12_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc12_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc12_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc12_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/mcity/stecolumn2
+    texture_base: textures/upscaled/diffuse_map/mcity/stecolumn2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/stecolumn2_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/stecolumn2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/stecolumn2_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/base_wall/skpanel17cg
+    texture_base: textures/upscaled/diffuse_map/base_wall/skpanel17cg_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/skpanel17cg_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/skpanel17cg_gloss.tga
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/mcity/mcityc13a
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc13a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc13a_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc13a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc13a_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: models/mapobjects/deltakiosk/deltakiosk
+    texture_emissive: models/mapobjects/deltakiosk/deltakiosk_add.tga
+    is_light: true
+    light_brightness: 0.05
+    light_min_area: 512
+  - name: textures/mcity/mcityb20d
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityb20d_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityb20d_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityb20d_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityb20d_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: models/mapobjects/cpu/pullhandle
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/cpu/pullhandle_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/cpu/pullhandle_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/cpu/pullhandle_gloss.tga
+    roughness_override: 0.4
+    metalness_factor: 0.7
+  - name: textures/object/conmonitorxl1
+    texture_base: textures/upscaled/diffuse_map/object/conmonitorxl1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/conmonitorxl1_normals.tga
+    texture_emissive: textures/object/conmonitorxl1_add.tga
+    texture_gloss: textures/upscaled/gloss_map/object/conmonitorxl1_gloss.tga
+    roughness_override: 0.6
+    metalness_factor: 0.5
+  - name: models/mapobjects/com/platguistand/platguistand
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/com/platguistand/platguistand_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/com/platguistand/platguistand_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/com/platguistand/platguistand_gloss.tga
+    roughness_override: 0.6
+    metalness_factor: 0.4
+  - name: models/mapobjects/guiobjects/techdrpanel1/techdrpanel1
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/guiobjects/techdrpanel1/techdrpanel1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/guiobjects/techdrpanel1/techdrpanel1_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/guiobjects/techdrpanel1/techdrpanel1_gloss.tga
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/base_wall/lfwall13f3
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall13f3_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall13f3_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall13f3_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall13f3_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/base_wall/lfwall13a
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall13a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall13a_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall13a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall13a_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/enpro/enwall13a
+    texture_base: textures/upscaled/diffuse_map/enpro/enwall13a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/enpro/enwall13a_normals.tga
+    texture_height: textures/upscaled/height_map/enpro/enwall13a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/enpro/enwall13a_gloss.tga
+    parallax_scale: 0.015
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/decals/mixom1
+    texture_base: textures/upscaled/diffuse_map/decals/mixom1_upscaled.tga
+  - name: textures/base_wall/lfwall3a
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall3a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall3a_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall3a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall3a_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/base_wall/lfwall18a
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall18a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall18a_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall18a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall18a_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/mcity/minwall2
+    texture_base: textures/upscaled/diffuse_map/mcity/minwall2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/minwall2_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/minwall2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/minwall2_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/mcity/stelabwafer1
+    texture_base: textures/upscaled/diffuse_map/mcity/stelabwafer1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/stelabwafer1_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/stelabwafer1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/stelabwafer1_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/base_wall/lfwall22a
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall22a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall22a_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall22a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall22a_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: models/mapobjects/doors/accesshatch/accesshatchdoor
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/doors/accesshatch/accesshatchdoor_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/doors/accesshatch/accesshatchdoor_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/doors/accesshatch/accesshatchdoor_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/doors/accesshatch/accesshatchdoor_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 1
+  - name: models/mapobjects/doors/accesshatch/accesshatch
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/doors/accesshatch/accesshatch_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/doors/accesshatch/accesshatch_normals.tga
+    texture_emissive: models/mapobjects/doors/accesshatch/accesshatch_add.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/doors/accesshatch/accesshatch_gloss.tga
+    roughness_override: 0.5
+    metalness_factor: 0.9
+  - name: textures/base_wall/lfwall19
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall19_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall19_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall19_gloss.tga
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/base_wall/lfwall15a_alpha
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall15a_alpha_normals.tga
+    texture_overlay: textures/upscaled/diffuse_map/base_wall/lfwall15a_alpha_upscaled.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall15a_alpha_gloss.tga
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: textures/base_wall/a_superpipes_02
+    texture_base: textures/upscaled/diffuse_map/base_wall/a_superpipes_02_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/a_superpipes_02_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/a_superpipes_02_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/a_superpipes_02_gloss.tga
+    parallax_scale: 0.025
+    roughness_override: 0.4
+    metalness_factor: 1
+  - name: textures/mcity/mcityc32
+    texture_base: textures/upscaled/diffuse_map/mcity/mcityc32_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/mcity/mcityc32_normals.tga
+    texture_height: textures/upscaled/height_map/mcity/mcityc32_height.tga
+    texture_gloss: textures/upscaled/gloss_map/mcity/mcityc32_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/object/conpanel1tec
+    texture_base: textures/upscaled/diffuse_map/object/conpanel1tec_upscaled.tga
+    texture_normals: textures/object/conpanel1_local.tga
+    texture_emissive: textures/object/conpanel1tec_add1.tga
+    texture_gloss: textures/object/conpanel1_s.tga
+    luma_blend: screen
+  - name: textures/base_wall/lfwall13b
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall13b_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall13b_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall13b_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall13b_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/base_wall/lfwall13d
+    texture_base: textures/upscaled/diffuse_map/base_wall/lfwall13d_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_wall/lfwall13d_normals.tga
+    texture_height: textures/upscaled/height_map/base_wall/lfwall13d_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_wall/lfwall13d_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.7
+    metalness_factor: 0.5
+  - name: textures/object/tecpipe1blk
+    texture_base: textures/upscaled/diffuse_map/object/tecpipe1blk_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/object/tecpipe1red_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/object/tecpipe1red_gloss.tga
+    roughness_override: 0.3
+    metalness_factor: 0.8
+  - name: textures/base_wall/sopanel23
+    texture_base: textures/upscaled/diffuse_map/base_wall/sopanel23_upscaled.tga
+  - name: models/characters/male_npc/marine/marine
+    texture_base: textures/upscaled/diffuse_map/models/characters/male_npc/marine/marine_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/characters/male_npc/marine/marine_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/characters/male_npc/marine/marine_gloss.tga
+    roughness_override: 0.9
+    metalness_factor: 0.39
+  - name: models/characters/player/playerhead
+    texture_base: textures/upscaled/diffuse_map/models/characters/player/playerhead_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/characters/player/playerhead_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/characters/player/playerhead_gloss.tga
+    roughness_override: 0.8
+    metalness_factor: 0.5
+    sss_strength: 1
+  - name: models/weapons/pistol/pistol
+    texture_base: textures/upscaled/diffuse_map/models/weapons/pistol/pistol_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/pistol/pistol_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/pistol/pistol_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/pistol/pistol_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: models/characters/player/body2
+    texture_base: textures/upscaled/diffuse_map/models/characters/player/body2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/characters/player/body2_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/characters/player/body2_gloss.tga
+    roughness_override: 0.5
+    metalness_factor: 0.8
+    sss_enabled: false
+    sss_strength: 1
+  - name: models/characters/player/body
+    texture_base: textures/upscaled/diffuse_map/models/characters/player/body2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/characters/player/body2_normals.tga
+    roughness_override: 0.8
+    metalness_factor: 0.5
+    sss_enabled: false
+    texture_sss: textures/upscaled/gloss_map/models/characters/player/body2_gloss.tga
+    sss_strength: 1
+  - name: models/characters/player/arm2
+    texture_base: textures/upscaled/diffuse_map/models/characters/player/arm2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/characters/player/arm2_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/characters/player/arm2_gloss.tga
+    roughness_override: 0.7
+    metalness_factor: 0.5
+    sss_strength: 1
+  - name: textures/decals/splat5
+    texture_base: textures/upscaled/diffuse_map/decals/splat5_upscaled.tga
+  - name: textures/decals/splat14
+    texture_base: textures/upscaled/diffuse_map/decals/splat14_upscaled.tga
+    enabled: false
+  - name: models/mapobjects/lights/emerlight1/emerlight1
+    texture_emissive: models/mapobjects/lights/emerlight1/emerlight1_add.tga
+    emissive_factor: 3
+    luma_blend: hard light
+    is_light: true
+    light_styles: true
+    light_color: ff2b10
+    light_brightness: 0.1
+    light_min_area: 64
+  - name: textures/base_light/sterlightdecal_global
+    texture_emissive: textures/base_light/sterlightdecal_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_styles: true
+    light_brightness: 0.52
+    light_projector: true
+    light_min_area: 128
+    light_shafts: true
+  - name: textures/base_light/striplight3_delta1
+    texture_emissive: textures/base_light/striplight3_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_styles: true
+    light_brightness: 0.5
+    light_projector: true
+    light_min_area: 347.3
+  - name: textures/base_light/striplight_ed_global
+    texture_emissive: textures/base_light/striplightadd.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.49
+    light_focus: 82.3
+    light_projector: true
+    light_shafts: true
+    light_shafts_power: 0.01
+    light_shafts_distance: 12
+  - name: textures/base_wall/steribwall1blulight2
+    texture_emissive: textures/base_wall/steribwall1grnlight2_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.42
+    light_min_area: 320.2
+  - name: textures/decals/stainwallred
+    material_glass: true
+    disabled_stages: 1
+  - name: textures/glass/outdoor_glass1
+    material_glass: true
+  - name: textures/decals/splat8
+    texture_base: textures/upscaled/diffuse_map/decals/splat8_upscaled.tga
+  - name: textures/decals/splat7
+    texture_base: textures/upscaled/diffuse_map/decals/splat7_upscaled.tga
+  - name: textures/decals/splat4
+    texture_base: textures/upscaled/diffuse_map/decals/splat4_upscaled.tga
+  - name: textures/decals/splat6
+    texture_base: textures/upscaled/diffuse_map/decals/splat6_upscaled.tga
+  - name: textures/decals/splat3
+    texture_base: textures/upscaled/diffuse_map/decals/splat3_upscaled.tga
+  - name: textures/base_light/striplight2_break
+    texture_emissive: textures/base_light/striplight2break_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.6
+    light_projector: true
+    light_min_area: 16
+  - name: models/mapobjects/mcity/deskcomp/deskcompbase
+    texture_emissive: models/mapobjects/mcity/deskcomp/deskcompbase_add.tga
+  - name: textures/base_wall/skpanel3
+    texture_normals: textures/base_wall/skpanel3_local.tga
+    texture_emissive: textures/base_wall/skpanel3_add.tga
+    texture_gloss: textures/base_wall/skpanel3_s.tga
+    emissive_factor: 0.5
+    luma_blend: overlay
+  - name: textures/object/conpanel6tec
+    texture_emissive: textures/object/conpanel6_add.tga
+    emissive_factor: 1.32
+    luma_blend: overlay
+  - name: models/mapobjects/scannerbed
+    luma:
+      - polygon: 0.2955,0.6719 0.3335,0.6719 0.3335,0.6999 0.2955,0.6999
+        feather: 0
+        emissive_factor: 1
+        blend: cvar
+  - name: textures/base_light/stehalllight_global
+    texture_emissive: textures/base_light/stehalllight_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.29
+    light_projector: true
+    light_min_area: 256
+  - name: models/mapobjects/guiobjects/mc_constand/mc_constand
+    texture_emissive: models/mapobjects/guiobjects/mc_constand/mc_constand_add.tga
+    luma_blend: overlay
+  - name: textures/base_wall/steribwall1blulight
+    texture_emissive: textures/base_wall/steribwall1light_add.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.51
+    light_min_area: 174.5
+  - name: textures/base_door/doorlamp
+    texture_emissive: textures/base_door/doorlamp.tga
+    is_light: true
+    light_styles: true
+    light_brightness: 0.1
+  - name: textures/object/conpanel1
+    texture_emissive: textures/object/conpanel1_add.tga
+    emissive_enabled: false
+  - name: textures/base_light/blinkydec1
+    texture_normals: textures/base_light/blinkydec1_local.tga
+    texture_emissive: textures/base_light/blinkydec1_add.tga
+    texture_gloss: textures/base_light/sterlightdecal_s.tga
+    emissive_factor: 3.11
+    luma_blend: overlay
+    is_light: true
+    light_styles: true
+    light_color: ff190c
+    light_brightness: 0.1
+  - name: textures/base_light/a_reactorlight1_d1c
+    texture_emissive: textures/base_light/a_reactorlight1_add1c.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 2
+  - name: textures/decals/alphabet3
+  - name: textures/base_wall/lfwall4
+    texture_emissive: textures/base_wall/lfwall4_add
+    is_light: true
+    light_brightness: 0.1
+  - name: models/weapons/shotgun/shotgun2
+    texture_base: textures/upscaled/diffuse_map/models/weapons/shotgun/shotgun2_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/shotgun/shotgun2_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/shotgun/shotgun2_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/shotgun/shotgun2_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 1
+  - name: models/weapons/machinegun/machinegun
+    texture_base: textures/upscaled/diffuse_map/models/weapons/machinegun/machinegun_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/machinegun/machinegun_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/machinegun/machinegun_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/machinegun/machinegun_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.53
+    metalness_factor: 0.8
+  - name: models/weapons/machinegun/machinegun_mflash
+    enabled: false
+    texture_emissive: NONE
+    emissive_enabled: false
+  - name: models/weapons/machinegun/machinegun_mflash2
+    enabled: false
+    texture_emissive: NONE
+    emissive_enabled: false
+  - name: models/weapons/machinegun/machinegun_mflash2b
+    enabled: false
+    texture_emissive: NONE
+    emissive_enabled: false
+  - name: models/weapons/machinegun/machinegun_mflashb
+    enabled: false
+    texture_emissive: NONE
+    emissive_enabled: false
+  - name: textures/base_wall/gotbpanel2light
+    texture_normals: textures/base_wall/gotbpanel2light_local.tga
+    texture_emissive: textures/base_wall/gotbpanel2light_add.tga
+    texture_gloss: textures/base_wall/gotbpanel2light_s.tga
+    is_light: true
+  - name: textures/base_light/bluetex4a_ed
+    texture_normals: textures/base_light/bluetex4a_local.tga
+    texture_emissive: textures/base_light/bluetex4aadd.tga
+    texture_gloss: textures/base_light/bluetex4aspec.tga
+    is_light: true
+    light_styles: true
+    light_brightness: 0.29
+  - name: textures/base_light/a_trimlight_04_fin
+    texture_normals: addnormals(textures/base_light/a_trimlight_local.tga, heightmap(textures/base_light/a_trimlight_b04_fin.tga, 2))
+    texture_height: textures/base_light/a_trimlight_b04_fin.tga
+    texture_emissive: textures/base_light/trimlight_fx.tga
+    texture_gloss: textures/base_light/a_trimlight_s04_fin.tga
+    is_light: true
+    light_styles: true
+    light_brightness: 0.4
+  - name: textures/base_light/blinkydec1_g
+    texture_normals: textures/base_light/blinkydec1_local.tga
+    texture_emissive: textures/base_light/blinkydec1_g_add.tga
+    texture_gloss: textures/base_light/sterlightdecal_s.tga
+    emissive_factor: 0.34
+    luma_blend: hard light
+  - name: models/mapobjects/lights/klaxon/klaxon_red
+    is_light: true
+    light_styles: true
+    light_color: ff0000
+    light_brightness: 2
+    emissive_enabled: true
+  - name: textures/decals/ind_logo1a
+    alpha_matte: black
+    sss_enabled: false
+    sss_strength: 1
+  - name: textures/base_light/striplight2_ed_noshadow
+    texture_normals: textures/base_light/striplight2_local.tga
+    texture_emissive: textures/base_light/striplight2add.tga
+    texture_gloss: textures/base_light/striplight2spec.tga
+    luma_blend: overlay
+    is_light: true
+    light_brightness: 0.51
+    light_projector: true
+    light_shafts: true
+    gloss_enabled: false
+  - name: textures/base_light/stehalllight
+    texture_normals: textures/base_light/stehalllight_local.tga
+    texture_emissive: textures/base_light/stehalllight_add.tga
+    texture_gloss: textures/base_light/stehalllight_s.tga
+    luma_blend: hard light
+    is_light: true
+    light_brightness: 0.15
+    gloss_enabled: false
+  - name: textures/decals/lightgrate
+    texture_normals: textures/decals/lightgrate_local.tga
+    texture_gloss: textures/decals/lightgrate_s.tga
+    luma_blend: hard light
+    is_light: true
+    light_color: ffaf69
+    light_brightness: 0.04
+  - name: textures/glass/glass1_nvp
+    material_glass: true
+  - name: textures/base_wall/gotbflat3
+    texture_normals: textures/base_wall/gotbflat3_local.tga
+    texture_emissive: textures/base_wall/gotbflat3_add.tga
+    texture_gloss: textures/base_wall/gotbflat3_s.tga
+    emissive_factor: 0.5
+    luma_blend: screen
+  - name: textures/base_wall/skpanel7
+    texture_normals: textures/base_wall/skpanel7_local.tga
+    texture_emissive: textures/base_wall/skpanel7_add.tga
+    texture_gloss: textures/base_wall/skpanel7_s.tga
+    luma_blend: hard light
+  - name: textures/object/tecserver1
+    texture_normals: textures/object/tecserver1_local.tga
+    texture_emissive: textures/object/tecserver1_add.tga
+    texture_gloss: textures/object/tecserver1_s.tga
+    luma_blend: overlay
+  - name: textures/base_wall/steribwall1grnlight2
+    texture_normals: textures/base_wall/steribwall1grnlight2_local.tga
+    texture_emissive: textures/base_wall/steribwall1grnlight2_add.tga
+    texture_gloss: textures/base_wall/steribwall1grnlight2_s.tga
+    emissive_factor: 0.7
+    luma_blend: overlay
+  - name: textures/object/conmonitor1
+    texture_normals: textures/object/conmonitor1_local.tga
+    texture_emissive: textures/object/conmonitor1_add.tga
+    texture_gloss: textures/object/conmonitor1_s.tga
+    luma_blend: screen
+  - name: textures/object/tecserver2
+    texture_normals: textures/object/tecserver2_local.tga
+    texture_emissive: textures/object/tecserver2_add.tga
+    texture_gloss: textures/object/tecserver2_s.tga
+    luma_blend: overlay
+  - name: textures/glass/breakyglass1
+    material_glass: true
+  - name: textures/base_wall/skpanel3a
+    texture_normals: textures/base_wall/skpanel3_local.tga
+    texture_emissive: textures/base_wall/skpanel3a_add.tga
+    texture_gloss: textures/base_wall/skpanel3_s.tga
+    emissive_factor: 2
+    luma_blend: hard light
+  - name: textures/base_light/striplight2b_ed
+    texture_normals: textures/base_light/striplight2_local.tga
+    texture_emissive: textures/base_light/striplight2badd.tga
+    texture_gloss: textures/base_light/striplight2spec.tga
+    luma_blend: overlay
+  - name: textures/object/touchpadx
+    texture_normals: textures/object/touchpadx_local.tga
+    texture_emissive: textures/object/touchpad_fx.tga
+    texture_gloss: textures/object/touchpad_s.tga
+    emissive_factor: 2
+    luma_blend: screen
+  - name: models/mapobjects/doors/techdoor1/techdr1frame
+    texture_normals: models/mapobjects/doors/techdoor1/techdr1frame_local.tga
+    texture_gloss: models/mapobjects/doors/techdoor1/techdr1frame_s.tga
+    is_light: true
+    light_brightness: 0.5
+    luma:
+      - polygon: 0.3398,0.0329 0.5778,0.0329 0.5778,0.0497 0.3398,0.0497
+        feather: 0
+        emissive_factor: 1
+        blend: overlay
+  - name: textures/object/conmonitor2
+    texture_normals: textures/object/conmonitor1_local.tga
+    texture_emissive: textures/object/conmonitor2_add.tga
+    texture_gloss: textures/object/conmonitor1_s.tga
+    emissive_factor: 0.2
+    luma_blend: screen
+  - name: models/mapobjects/lab/alphaarm/alphaarm
+    texture_normals: addnormals(models/mapobjects/lab/alphaarm/alphaarm_local.tga, heightmap(models/mapobjects/lab/alphaarm/alphaarm_bmp.tga, 3))
+    texture_height: models/mapobjects/lab/alphaarm/alphaarm_bmp.tga
+    texture_emissive: models/mapobjects/lab/alphaarm/alphaarm_add.tga
+    texture_gloss: models/mapobjects/lab/alphaarm/alphaarm_s.tga
+    emissive_factor: 0.5
+    luma_blend: overlay
+  - name: models/mapobjects/doors/techdoor2/techdr2frame
+    texture_normals: models/mapobjects/doors/techdoor2/techdr2frame_local.tga
+    texture_gloss: models/mapobjects/doors/techdoor2/techdr2frame_s.tga
+    is_light: true
+    light_brightness: 0.4
+    luma:
+      - polygon: 0.4289,0.0520 0.5835,0.0523 0.5917,0.0883 0.4413,0.0883
+        feather: 1
+        emissive_factor: 1
+        blend: overlay
+  - name: textures/object/conpanel3tec
+    texture_normals: textures/object/conpanel3_local.tga
+    texture_emissive: textures/object/conpanel3tec_add1.tga
+    texture_gloss: textures/object/conpanel3_s.tga
+    emissive_factor: 1.5
+    luma_blend: screen
+  - name: textures/base_wall/mintechrect1
+    texture_normals: textures/base_wall/mintechrect1_local.tga
+    texture_emissive: textures/base_wall/mintechrect1_add.tga
+    texture_gloss: textures/base_wall/mintechrect1_s.tga
+    luma_blend: overlay
+  - name: textures/base_door/smdoor1a
+    texture_base: textures/upscaled/diffuse_map/base_door/smdoor1a_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_door/smdoor1a_normals.tga
+    texture_height: textures/upscaled/height_map/base_door/smdoor1a_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_door/smdoor1a_gloss.tga
+    parallax_scale: 0.02
+    roughness_override: 0.4
+    metalness_factor: 0.8
+  - name: models/mapobjects/elevators/elevator
+    texture_base: textures/upscaled/diffuse_map/models/mapobjects/elevators/elevator_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/mapobjects/elevators/elevator_normals.tga
+    texture_height: textures/upscaled/height_map/models/mapobjects/elevators/elevator_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/mapobjects/elevators/elevator_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.8
+    metalness_factor: 1
+  - name: textures/base_door/delelev1
+    texture_base: textures/upscaled/diffuse_map/base_door/delelev1_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_door/delelev1_normals.tga
+    texture_height: textures/upscaled/height_map/base_door/delelev1_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_door/delelev1_gloss.tga
+    parallax_scale: 0.01
+    roughness_override: 0.6
+    metalness_factor: 0.8
+  - name: textures/decals/splat10
+    texture_base: textures/upscaled/diffuse_map/decals/splat10_upscaled.tga
+  - name: models/monsters/pinky/pinky_metal
+    texture_base: textures/upscaled/diffuse_map/models/monsters/pinky/pinky_metal_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/monsters/pinky/pinky_metal_normals.tga
+    texture_height: textures/upscaled/height_map/models/monsters/pinky/pinky_metal_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/monsters/pinky/pinky_metal_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.7
+    metalness_factor: 1
+  - name: models/characters/male_npc/labcoat/dlabcoat
+    texture_base: textures/upscaled/diffuse_map/models/characters/male_npc/labcoat/dlabcoat_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/characters/male_npc/labcoat/dlabcoat_normals.tga
+    texture_gloss: textures/upscaled/gloss_map/models/characters/male_npc/labcoat/dlabcoat_gloss.tga
+    texture_height: NONE
+  - name: models/weapons/chaingun/chaingun
+    texture_base: textures/upscaled/diffuse_map/models/weapons/chaingun/chaingun_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/chaingun/chaingun_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/chaingun/chaingun_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/chaingun/chaingun_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.5
+    metalness_factor: 0.8
+  - name: models/weapons/chaingun/barrel
+    texture_base: textures/upscaled/diffuse_map/models/weapons/chaingun/barrel_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/chaingun/barrel_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/chaingun/barrel_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/chaingun/barrel_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.3
+    metalness_factor: 1
+  - name: models/weapons/grenades/grenades3
+    texture_base: textures/upscaled/diffuse_map/models/weapons/grenades/grenades3_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/grenades/grenades3_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/grenades/grenades3_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/grenades/grenades3_gloss.tga
+    parallax_scale: 0.001
+    roughness_override: 0.6
+    metalness_factor: 0.8
+  - name: models/weapons/rocketlauncher/rocketlauncher
+    texture_base: textures/upscaled/diffuse_map/models/weapons/rocketlauncher/rocketlauncher_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/rocketlauncher/rocketlauncher_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/rocketlauncher/rocketlauncher_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/rocketlauncher/rocketlauncher_gloss.tga
+    parallax_scale: 0.001
+    roughness_override: 0.52
+    metalness_factor: 0.9
+  - name: models/weapons/rocketlauncher/rocketlauncher_fx
+    texture_emissive: models/weapons/rocketlauncher/rocketlauncher_fx.tga
+    luma_blend: overlay
+    is_light: true
+  - name: models/weapons/rocketlauncher/rocketlauncher_mflash
+    texture_emissive: textures/particles/rocketlauncher_mflash_strip2.tga
+    luma_blend: overlay
+  - name: textures/decals/splat2
+    enabled: false
+  - name: textures/decals/smear01
+    texture_base: textures/upscaled/diffuse_map/decals/smear01_upscaled.tga
+    force_rasterize: true
+  - name: textures/base_floor/sflpanel7
+    texture_base: textures/upscaled/diffuse_map/base_floor/sflpanel7_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/base_floor/sflpanel7_normals.tga
+    texture_height: textures/upscaled/height_map/base_floor/sflpanel7_height.tga
+    texture_gloss: textures/upscaled/gloss_map/base_floor/sflpanel7_gloss.tga
+    parallax_scale: 0.005
+    roughness_override: 0.6
+    metalness_factor: 0.8
+  - name: models/weapons/bfg/bfg
+    texture_base: textures/upscaled/diffuse_map/models/weapons/bfg/bfg_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/bfg/bfg_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/bfg/bfg_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/bfg/bfg_gloss.tga
+    parallax_scale: 0.002
+    roughness_override: 0.55
+    metalness_factor: 0.9
+  - name: models/weapons/bfg/bfg_flare1
+    texture_emissive: models/weapons/bfg/bfg_flare1
+    emissive_factor: 3
+    luma_blend: screen
+    is_light: true
+  - name: models/weapons/bfg/bfgblast1
+    emissive_factor: 3
+    luma_blend: screen
+  - name: models/weapons/bfg/bfgblast2
+    texture_emissive: models/weapons/bfg/bfgblast2
+    emissive_factor: 3
+    luma_blend: screen
+  - name: models/weapons/plasmagun/plasmagun
+    texture_base: textures/upscaled/diffuse_map/models/weapons/plasmagun/plasmagun_upscaled.tga
+    texture_normals: textures/upscaled/normal_map/models/weapons/plasmagun/plasmagun_normals.tga
+    texture_height: textures/upscaled/height_map/models/weapons/plasmagun/plasmagun_height.tga
+    texture_gloss: textures/upscaled/gloss_map/models/weapons/plasmagun/plasmagun_gloss.tga
+    parallax_scale: 0.003
+    roughness_override: 0.35
+    metalness_factor: 0.8
+  - name: models/weapons/plasmagun/plasmagun_ventglow
+    texture_emissive: models/weapons/plasmagun/plasmagun_ventglow.tga
+    emissive_factor: 3
+    luma_blend: overlay
+  - name: models/weapons/plasmagun/plasmagun_mflash
+    texture_emissive: textures/particles/plasma_mflash_strip.tga
+    emissive_factor: 3
+    luma_blend: overlay
+  - name: models/weapons/plasmagun/plasmagun_mflash2
+    texture_emissive: textures/particles/plasmaflame_strip.tga
+    luma_blend: overlay
+  - name: textures/particles/plasma2
+    texture_emissive: textures/particles/plasma2.tga
+    emissive_factor: 3
+    luma_blend: overlay
+  - name: textures/particles/plasma
+    texture_emissive: textures/particles/plasma.tga
+    emissive_factor: 3
+    luma_blend: overlay
+    is_light: true
