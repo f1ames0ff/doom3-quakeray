@@ -114,6 +114,7 @@ struct FxMatMeta
     float fxEmissiveScale = 1.0f;
     bool hasCinematicStage = false;
     bool isTracedOpaqueGlassWaterMirror = false;
+    bool promotedByAuthored = false;
     bool isDecalOrOverlay = false;
     bool isSmoke = false;
     bool isParticleOrSpriteMat = false;
@@ -1492,12 +1493,19 @@ bool UploadEffectDrawSurf(QrInstance inst, const viewDef_t *vd, const drawSurf_t
                         srcBlend = QR_BLEND_FACTOR_SRC_ALPHA;
                         dstBlend = QR_BLEND_FACTOR_ONE;
                     }
-                    useStageScreenEmission = useAuthoredScreenEmission && !isGuiSurface && !isDecal &&
-                                             isAdditiveBlend && !isEnvMap && !isDarkenBlend;
+                    const bool effectiveAdditive =
+                        isAdditiveBlend ||
+                        (dstBlend == QR_BLEND_FACTOR_ONE &&
+                         (srcBlend == QR_BLEND_FACTOR_ONE ||
+                          srcBlend == QR_BLEND_FACTOR_SRC_ALPHA ||
+                          srcBlend == QR_BLEND_FACTOR_SRC_COLOR));
+                    useStageScreenEmission = QrayEffects::ShouldUseFxStageScreenEmission(
+                        useAuthoredScreenEmission, isGuiSurface, effectiveAdditive, isEnvMap,
+                        isDarkenBlend, stageAlphaTested);
                     const bool useCleanAdditive =
-                        !isDarkenBlend && !isEnvMap &&
-                        ((isEffectSprite && (isAdditiveBlend || !hasAlpha)) ||
-                         (isDecal && !isGuiSurface && isAdditiveBlend));
+                        !isDarkenBlend && !isEnvMap && !stageAlphaTested &&
+                        ((isEffectSprite && (effectiveAdditive || !hasAlpha)) ||
+                         (!isGuiSurface && effectiveAdditive));
                     qrMat = useStageScreenEmission
                                 ? EnsureScreenEmissiveAdditiveMaterial(inst, img)
                                 : (useCleanAdditive ? EnsureCleanAdditiveMaterial(inst, img)
@@ -1888,16 +1896,16 @@ FxMatMeta BuildFxMatMeta(const idMaterial *mat, const D3MaterialLibrary *matLib)
     bool fxAuthored = false;
     const EditorMaterialParams *fxParams = ResolveAuthoredFxMaterialParams(meta.normName, &fxAuthored);
     meta.fxAllowed =
-        fxParams->enabled &&
-        !((meta.d3Def && meta.d3Def->IsOverlayOnly()) && (fxParams->disabledStagesMask & 1u) != 0u);
+        !IsD3DynamicMaterialHiddenByEditor(fxParams->enabled, fxParams->disabledStagesMask);
     meta.fxColorScale = std::max(0.0f, fxParams->baseFactor);
     meta.fxScreenEmission =
-        fxAuthored && fxParams->emissiveEnabled &&
-        (!fxParams->emissiveTexture.empty() || fxParams->luma);
+        QrayEffects::ShouldUseAuthoredFxScreenEmission(fxAuthored, fxParams->emissiveEnabled);
     meta.fxEmissiveScale = std::max(0.0f, fxParams->emissiveFactor);
-
+    meta.promotedByAuthored =
+        fxAuthored && EditorMaterialPromotesOverlayToTraced(*fxParams) &&
+        !(fxParams->type == EditorMaterialType::Water && fxParams->waterKeepOverlays);
     meta.isTracedOpaqueGlassWaterMirror =
-        IsTracedOpaqueGlassWaterMirror(mat, meta.d3Def, meta.normName);
+        meta.promotedByAuthored || IsTracedOpaqueGlassWaterMirror(mat, meta.d3Def, meta.normName);
     meta.isDecalOrOverlay = IsDecalOrOverlayMaterial(mat, meta.d3Def, meta.normName);
     meta.isSmoke = IsSmokeMaterial(meta.normName);
     const deform_t deform = mat->Deform();
@@ -2109,7 +2117,8 @@ void ClassifyViewDrawSurfs(QrInstance inst, const viewDef_t *vd, D3CullingStats 
         }
 
         bool isTraced = meta.isTracedOpaqueGlassWaterMirror;
-        if (meta.d3Def && meta.d3Def->isLightFixtureNoShadow)
+        if (meta.d3Def && meta.d3Def->isLightFixtureNoShadow && !meta.d3Def->IsOverlayOnly() &&
+            !meta.promotedByAuthored)
         {
             isTraced = QrayScene_MaterialUsesAuthoredDtal(normName);
         }

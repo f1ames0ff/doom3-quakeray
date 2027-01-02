@@ -271,133 +271,66 @@ bool IsFallbackTranslucentGlassName(const std::string &normName)
     return ContainsAsciiLower(normName, "glass") || ContainsAsciiLower(normName, "window");
 }
 
-bool AuthoredOverridePromotesDynamicSurface(const std::string &normName,
-                                           QrGeometryPassThroughType &outPassThrough)
-{
-    EditorMaterialParams authored;
-    const bool hasAuthored = QrayScene_GetAuthoredMaterialOverride(normName, authored);
-    const bool hasDtal = QrayScene_MaterialUsesAuthoredDtal(normName);
-    if (!hasAuthored && !hasDtal)
-    {
-        return false;
-    }
-    if (hasAuthored)
-    {
-        if (authored.type == EditorMaterialType::Glass)
-        {
-            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
-            return true;
-        }
-        if (authored.mirror)
-        {
-            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR;
-            return true;
-        }
-        if (authored.type == EditorMaterialType::Water)
-        {
-            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
-            return true;
-        }
-        if (authored.luma || authored.emissiveEnabled || !authored.emissiveBlocks.empty() ||
-            !authored.baseTexture.empty() || !authored.normalTexture.empty() ||
-            !authored.heightTexture.empty() || !authored.glossTexture.empty())
-        {
-            outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-            return true;
-        }
-    }
-    if (hasDtal)
-    {
-        outPassThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        return true;
-    }
-    return false;
-}
-
 QrGeometryPassThroughType ClassifyDynamicPassThrough(const idMaterial *mat,
                                                       const D3MaterialDef *d3Def,
                                                       const std::string &normName,
                                                       const float *shaderRegisters,
-                                                      bool &outShouldSkipAsOverlay)
+                                                      bool &outShouldSkipAsOverlay,
+                                                      bool &outHiddenByEditor)
 {
     outShouldSkipAsOverlay = false;
+    outHiddenByEditor = false;
 
+    EditorMaterialParams authored;
+    const bool hasAuthored = QrayScene_GetAuthoredMaterialOverride(normName, authored);
     if (mat && mat->Deform() == DFRM_EYEBALL)
     {
+        if (hasAuthored &&
+            IsD3DynamicMaterialHiddenByEditor(authored.enabled, authored.disabledStagesMask))
+        {
+            outShouldSkipAsOverlay = true;
+            outHiddenByEditor = true;
+            return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        }
         return QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
     }
 
-    QrGeometryPassThroughType authoredPt = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-    const bool authoredOverride = AuthoredOverridePromotesDynamicSurface(normName, authoredPt);
-
+    const materialCoverage_t cov = mat ? mat->Coverage() : MC_OPAQUE;
+    D3DynamicSurfacePolicyInput in{};
     if (d3Def)
     {
-        if (d3Def->IsHelperNoDraw())
-        {
-            outShouldSkipAsOverlay = true;
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        }
-        if (authoredOverride && authoredPt != QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
-        {
-            return authoredPt;
-        }
-        if (d3Def->isLightFixtureNoShadow && !authoredOverride)
-        {
-            outShouldSkipAsOverlay = true;
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        }
-        if (d3Def->isWater)
-        {
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
-        }
-        if (d3Def->isGlass)
-        {
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
-        }
-        if (d3Def->isMirror)
-        {
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR;
-        }
-        if (d3Def->IsLitDiffuseCutoutDecal())
-        {
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
-        }
-        if (d3Def->IsOverlayOnly() && !authoredOverride)
-        {
-            outShouldSkipAsOverlay = true;
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-        }
+        in.isHelperNoDraw = d3Def->IsHelperNoDraw();
+        in.isLightFixtureNoShadow = d3Def->isLightFixtureNoShadow;
+        in.isOverlayOnly = d3Def->IsOverlayOnly();
+        in.isWater = d3Def->isWater;
+        in.isGlass = d3Def->isGlass;
+        in.isMirror = d3Def->isMirror;
+        in.isLitDiffuseCutoutDecal = d3Def->IsLitDiffuseCutoutDecal();
     }
-    else if (authoredOverride && authoredPt != QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE)
+    in.isPerforated = (cov == MC_PERFORATED);
+    in.hasActiveAlphaTestStage =
+        in.isPerforated && HasActiveAlphaTestStage(mat, d3Def, shaderRegisters);
+    in.isTranslucent = (cov == MC_TRANSLUCENT);
+    in.isFallbackTranslucentWater =
+        in.isTranslucent &&
+        (ContainsAsciiLower(normName, "/water") || ContainsAsciiLower(normName, "slime"));
+    in.isFallbackTranslucentGlass = in.isTranslucent && IsFallbackTranslucentGlassName(normName);
+    in.hasAuthoredOverride = hasAuthored;
+    if (hasAuthored)
     {
-        return authoredPt;
+        in.authoredEnabled = authored.enabled;
+        in.authoredDisabledStagesMask = authored.disabledStagesMask;
+        in.authoredGlass = (authored.type == EditorMaterialType::Glass);
+        in.authoredWater = (authored.type == EditorMaterialType::Water);
+        in.authoredMirror = authored.mirror;
+        in.authoredWaterKeepOverlays = authored.waterKeepOverlays;
     }
+    in.authoredUsesDtal = QrayScene_MaterialUsesAuthoredDtal(normName);
 
-    const materialCoverage_t cov = mat->Coverage();
-    if (cov == MC_PERFORATED)
-    {
-        return HasActiveAlphaTestStage(mat, d3Def, shaderRegisters)
-                   ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
-                   : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-    }
-    if (cov == MC_TRANSLUCENT)
-    {
-        if (authoredOverride)
-        {
-            return authoredPt;
-        }
-        if (ContainsAsciiLower(normName, "/water") || ContainsAsciiLower(normName, "slime"))
-        {
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
-        }
-        if (IsFallbackTranslucentGlassName(normName))
-        {
-            return QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
-        }
-        outShouldSkipAsOverlay = true;
-        return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-    }
-    return QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    const D3DynamicSurfacePolicyResult res = EvaluateD3DynamicSurfacePolicy(in);
+    outShouldSkipAsOverlay = res.skipAsOverlay;
+    outHiddenByEditor = res.hiddenByEditor;
+    return res.passThrough;
 }
 
 bool IsPlaceholderTexture4x4(const EditorTexture &tex)
@@ -1664,10 +1597,15 @@ bool PrepareDynamicSurfaceTask(
     const D3MaterialDef *d3Def = matMeta.d3Def;
     const bool isEyeball = !isDynamicSky && (mat->Deform() == DFRM_EYEBALL);
     bool skipOverlay = false;
+    bool hiddenByEditor = false;
     const QrGeometryPassThroughType passThrough =
-        isDynamicSky
-            ? QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE
-            : ClassifyDynamicPassThrough(mat, d3Def, normName, directShaderRegs, skipOverlay);
+        isDynamicSky ? QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE
+                     : ClassifyDynamicPassThrough(mat, d3Def, normName, directShaderRegs,
+                                                  skipOverlay, hiddenByEditor);
+    if (hiddenByEditor)
+    {
+        return false;
+    }
     const bool emitOverlayDtalOnly =
         !isDynamicSky && skipOverlay && d3Def != nullptr && !d3Def->IsHelperNoDraw() &&
         d3Def->IsOverlayOnly() && QrayScene_MaterialUsesAuthoredDtal(normName);
@@ -1761,7 +1699,9 @@ bool PrepareDynamicSurfaceTask(
         outTask.resolved = ResolveMaterialForDynamicSurface(
             inst, runtime, assets, d3Def, mat, normName, entDef, directShaderRegs, fallbackMat,
             wetMeatCap);
-        if (outTask.resolved.hasEditorParams && !outTask.resolved.editorParams.enabled)
+        if (outTask.resolved.hasEditorParams &&
+            IsD3DynamicMaterialHiddenByEditor(outTask.resolved.editorParams.enabled,
+                                              outTask.resolved.editorParams.disabledStagesMask))
         {
             return false;
         }
@@ -2612,9 +2552,11 @@ void UploadQrayPhysicsChunks(
             const float *shaderRegisters =
                 EvaluateDynamicSurfaceRegisters(remappedMat, ownerDef, vd, regsScratch);
             bool skipOverlay = false;
+            bool hiddenByEditor = false;
             const QrGeometryPassThroughType passThrough = ClassifyDynamicPassThrough(
-                remappedMat, matMeta.d3Def, matMeta.normName, shaderRegisters, skipOverlay);
-            if (skipOverlay)
+                remappedMat, matMeta.d3Def, matMeta.normName, shaderRegisters, skipOverlay,
+                hiddenByEditor);
+            if (hiddenByEditor || skipOverlay)
             {
                 continue;
             }
@@ -2627,7 +2569,9 @@ void UploadQrayPhysicsChunks(
             const ResolvedDynamicMaterial resolved = ResolveMaterialForDynamicSurface(
                 inst, runtime, assets, matMeta.d3Def, remappedMat, matMeta.normName, ownerDef,
                 shaderRegisters, fallbackMat, surf.meatCap);
-            if (resolved.hasEditorParams && !resolved.editorParams.enabled)
+            if (resolved.hasEditorParams &&
+                IsD3DynamicMaterialHiddenByEditor(resolved.editorParams.enabled,
+                                                  resolved.editorParams.disabledStagesMask))
             {
                 continue;
             }
