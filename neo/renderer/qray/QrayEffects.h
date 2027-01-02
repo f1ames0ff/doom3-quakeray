@@ -176,6 +176,19 @@ inline uint32_t SelfLitCluster(void)
     return QR_CLUSTER_NONE;
 }
 
+inline bool ShouldUseAuthoredFxScreenEmission(bool fxAuthored, bool emissiveEnabled)
+{
+    return fxAuthored && emissiveEnabled;
+}
+
+inline bool ShouldUseFxStageScreenEmission(bool useAuthoredScreenEmission, bool isGuiSurface,
+                                           bool effectiveAdditive, bool isEnvMap,
+                                           bool isDarkenBlend, bool stageAlphaTested)
+{
+    return useAuthoredScreenEmission && !isGuiSurface && effectiveAdditive && !isEnvMap &&
+           !isDarkenBlend && !stageAlphaTested;
+}
+
 // FX-05: additive blend pairs accepted by SDK CaptureParticleProxies (SRC_ALPHA/ONE or
 // SRC_COLOR/ONE). Doom 3 ONE/ONE must be converted to SRC_ALPHA/ONE so behind-glass
 // particles are not rejected and double-rendered.

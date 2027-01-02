@@ -13481,6 +13481,156 @@ nodes { 1
     Expect(hasFlareOverlay, "swinglight1b.lwo flare section has usesOverlay=true + stages");
 }
 
+void RunDynamicOverlayPolicyPromotionChecks()
+{
+    D3DynamicSurfacePolicyInput fx{};
+    fx.isOverlayOnly = true;
+    fx.isTranslucent = true;
+    fx.hasAuthoredOverride = true;
+    fx.authoredUsesDtal = true;
+    const D3DynamicSurfacePolicyResult fxRes = EvaluateD3DynamicSurfacePolicy(fx);
+    Expect(fxRes.skipAsOverlay && !fxRes.hiddenByEditor && !fxRes.promotedOverlayToTraced,
+           "overlay-only material with authored emissive/luma/PBR/DTAL stays raster overlay");
+
+    D3DynamicSurfacePolicyInput fallbackTrans{};
+    fallbackTrans.isTranslucent = true;
+    fallbackTrans.hasAuthoredOverride = true;
+    const D3DynamicSurfacePolicyResult fbRes = EvaluateD3DynamicSurfacePolicy(fallbackTrans);
+    Expect(fbRes.skipAsOverlay && !fbRes.hiddenByEditor && !fbRes.promotedOverlayToTraced,
+           "fallback MC_TRANSLUCENT material with authored override stays raster overlay");
+
+    D3DynamicSurfacePolicyInput glass = fx;
+    glass.authoredGlass = true;
+    const D3DynamicSurfacePolicyResult glassRes = EvaluateD3DynamicSurfacePolicy(glass);
+    Expect(!glassRes.skipAsOverlay && glassRes.promotedOverlayToTraced &&
+               glassRes.passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT,
+           "explicit authored Glass promotes overlay-only material to traced glass");
+
+    D3DynamicSurfacePolicyInput water = fx;
+    water.authoredWater = true;
+    const D3DynamicSurfacePolicyResult waterRes = EvaluateD3DynamicSurfacePolicy(water);
+    Expect(!waterRes.skipAsOverlay && waterRes.promotedOverlayToTraced &&
+               waterRes.passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT,
+           "explicit authored Water promotes overlay-only material to traced water");
+
+    D3DynamicSurfacePolicyInput waterKeep = water;
+    waterKeep.authoredWaterKeepOverlays = true;
+    const D3DynamicSurfacePolicyResult waterKeepRes = EvaluateD3DynamicSurfacePolicy(waterKeep);
+    Expect(!waterKeepRes.skipAsOverlay && !waterKeepRes.promotedOverlayToTraced &&
+               waterKeepRes.passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT,
+           "authored Water with waterKeepOverlays clears promotedOverlayToTraced");
+
+    D3DynamicSurfacePolicyInput mirror = fx;
+    mirror.authoredMirror = true;
+    const D3DynamicSurfacePolicyResult mirrorRes = EvaluateD3DynamicSurfacePolicy(mirror);
+    Expect(!mirrorRes.skipAsOverlay && mirrorRes.promotedOverlayToTraced &&
+               mirrorRes.passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR,
+           "explicit authored Mirror promotes overlay-only material to traced mirror");
+
+    D3DynamicSurfacePolicyInput perf{};
+    perf.isPerforated = true;
+    perf.hasActiveAlphaTestStage = true;
+    perf.hasAuthoredOverride = true;
+    const D3DynamicSurfacePolicyResult perfRes = EvaluateD3DynamicSurfacePolicy(perf);
+    Expect(!perfRes.skipAsOverlay &&
+               perfRes.passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED,
+           "MC_PERFORATED with active alpha-test stays ALPHA_TESTED with authored override");
+}
+
+void RunDynamicOverlayStageMaskAndFixtureChecks()
+{
+    Expect(!IsD3DynamicMaterialHiddenByEditor(true, 0u) &&
+               IsD3DynamicMaterialHiddenByEditor(false, 0u) &&
+               IsD3DynamicMaterialHiddenByEditor(true, 1u) &&
+               !IsD3DynamicMaterialHiddenByEditor(true, 2u),
+           "IsD3DynamicMaterialHiddenByEditor hides when disabled or stage 0 masked");
+
+    D3DynamicSurfacePolicyInput hiddenStage{};
+    hiddenStage.isOverlayOnly = true;
+    hiddenStage.hasAuthoredOverride = true;
+    hiddenStage.authoredDisabledStagesMask = 1u;
+    const D3DynamicSurfacePolicyResult hiddenOvRes = EvaluateD3DynamicSurfacePolicy(hiddenStage);
+    Expect(hiddenOvRes.skipAsOverlay && hiddenOvRes.hiddenByEditor,
+           "overlay-only surface with disabledStagesMask=1 is hiddenByEditor");
+
+    D3DynamicSurfacePolicyInput hiddenTraced{};
+    hiddenTraced.hasAuthoredOverride = true;
+    hiddenTraced.authoredEnabled = false;
+    const D3DynamicSurfacePolicyResult hiddenTrRes = EvaluateD3DynamicSurfacePolicy(hiddenTraced);
+    Expect(hiddenTrRes.skipAsOverlay && hiddenTrRes.hiddenByEditor,
+           "traced surface with enabled=false is hiddenByEditor");
+
+    D3DynamicSurfacePolicyInput fixtureOpaque{};
+    fixtureOpaque.isLightFixtureNoShadow = true;
+    const D3DynamicSurfacePolicyResult fixNoDtal = EvaluateD3DynamicSurfacePolicy(fixtureOpaque);
+    Expect(fixNoDtal.skipAsOverlay && !fixNoDtal.hiddenByEditor,
+           "opaque isLightFixtureNoShadow without DTAL stays skipped as overlay");
+
+    fixtureOpaque.authoredUsesDtal = true;
+    const D3DynamicSurfacePolicyResult fixDtal = EvaluateD3DynamicSurfacePolicy(fixtureOpaque);
+    Expect(!fixDtal.skipAsOverlay && fixDtal.passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+           "opaque isLightFixtureNoShadow with DTAL becomes traced OPAQUE");
+
+    D3DynamicSurfacePolicyInput fixtureOv = fixtureOpaque;
+    fixtureOv.isOverlayOnly = true;
+    const D3DynamicSurfacePolicyResult fixOvDtal = EvaluateD3DynamicSurfacePolicy(fixtureOv);
+    Expect(fixOvDtal.skipAsOverlay && !fixOvDtal.hiddenByEditor,
+           "overlay-only isLightFixtureNoShadow stays skipped even with DTAL");
+}
+
+void RunDynamicOverlayTransparencyAndStageMaskTests()
+{
+    std::cout << "=== Dynamic Overlay Transparency & Stage Mask Tests ===\n";
+    RunDynamicOverlayPolicyPromotionChecks();
+    RunDynamicOverlayStageMaskAndFixtureChecks();
+
+    Expect(QrayEffects::ShouldUseAuthoredFxScreenEmission(true, true) &&
+               !QrayEffects::ShouldUseAuthoredFxScreenEmission(false, true) &&
+               !QrayEffects::ShouldUseAuthoredFxScreenEmission(true, false),
+           "ShouldUseAuthoredFxScreenEmission matches authored && emissiveEnabled");
+    Expect(QrayEffects::ShouldUseFxStageScreenEmission(true, false, true, false, false, false) &&
+               !QrayEffects::ShouldUseFxStageScreenEmission(false, false, true, false, false, false) &&
+               !QrayEffects::ShouldUseFxStageScreenEmission(true, true, true, false, false, false) &&
+               !QrayEffects::ShouldUseFxStageScreenEmission(true, false, false, false, false, false) &&
+               !QrayEffects::ShouldUseFxStageScreenEmission(true, false, true, true, false, false) &&
+               !QrayEffects::ShouldUseFxStageScreenEmission(true, false, true, false, true, false) &&
+               !QrayEffects::ShouldUseFxStageScreenEmission(true, false, true, false, false, true),
+           "ShouldUseFxStageScreenEmission gates GUI/env/darken/alpha-tested/non-additive stages");
+
+    const std::filesystem::path d3Base = "/home/user/Games/Doom 3/base";
+    if (!std::filesystem::exists(d3Base / "pak000.pk4"))
+    {
+        return;
+    }
+    EditorAssetSource d3Assets;
+    MountEditorGameDirectory(d3Assets, d3Base.string());
+    const auto matLib = GetCachedD3MaterialLibrary(&d3Assets);
+    const D3MaterialDef *fxDef =
+        matLib ? matLib->Find("models/weapons/rocketlauncher/rocketlauncher_fx") : nullptr;
+    Expect(fxDef != nullptr && fxDef->IsOverlayOnly(),
+           "real rocketlauncher_fx parses with IsOverlayOnly()==true");
+    if (fxDef != nullptr)
+    {
+        D3DynamicSurfacePolicyInput rl{};
+        rl.isHelperNoDraw = fxDef->IsHelperNoDraw();
+        rl.isLightFixtureNoShadow = fxDef->isLightFixtureNoShadow;
+        rl.isOverlayOnly = fxDef->IsOverlayOnly();
+        rl.isWater = fxDef->isWater;
+        rl.isGlass = fxDef->isGlass;
+        rl.isMirror = fxDef->isMirror;
+        rl.isLitDiffuseCutoutDecal = fxDef->IsLitDiffuseCutoutDecal();
+        rl.isTranslucent = fxDef->translucent;
+        rl.hasAuthoredOverride = true;
+        const D3DynamicSurfacePolicyResult rlRes = EvaluateD3DynamicSurfacePolicy(rl);
+        Expect(rlRes.skipAsOverlay && !rlRes.hiddenByEditor && !rlRes.promotedOverlayToTraced,
+               "real rocketlauncher_fx stays raster overlay when authored emissive is enabled");
+        rl.authoredDisabledStagesMask = 1u;
+        const D3DynamicSurfacePolicyResult rlHidden = EvaluateD3DynamicSurfacePolicy(rl);
+        Expect(rlHidden.skipAsOverlay && rlHidden.hiddenByEditor,
+               "real rocketlauncher_fx is hiddenByEditor when stage 0 is disabled");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -13525,6 +13675,7 @@ int main(int argc, char **argv)
     RunSpatialAudioComplianceTests();
     RunRenderInterpolationCoreTests();
     RunLevelEntitiesAndDynamicLightsParityTests();
+    RunDynamicOverlayTransparencyAndStageMaskTests();
 
     if (gFailures == 0)
     {

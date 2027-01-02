@@ -516,6 +516,130 @@ inline bool ShouldSetD3DynamicEmissionRayOnly(const D3DynamicEmissionPolicyInput
     return true;
 }
 
+inline bool IsD3DynamicMaterialHiddenByEditor(bool enabled, uint32_t disabledStagesMask)
+{
+    return !enabled || (disabledStagesMask & 1u) != 0u;
+}
+
+struct D3DynamicSurfacePolicyInput
+{
+    bool isHelperNoDraw = false;
+    bool isLightFixtureNoShadow = false;
+    bool isOverlayOnly = false;
+    bool isWater = false;
+    bool isGlass = false;
+    bool isMirror = false;
+    bool isLitDiffuseCutoutDecal = false;
+    bool isPerforated = false;
+    bool hasActiveAlphaTestStage = false;
+    bool isTranslucent = false;
+    bool isFallbackTranslucentWater = false;
+    bool isFallbackTranslucentGlass = false;
+    bool hasAuthoredOverride = false;
+    bool authoredEnabled = true;
+    uint32_t authoredDisabledStagesMask = 0u;
+    bool authoredGlass = false;
+    bool authoredWater = false;
+    bool authoredMirror = false;
+    bool authoredWaterKeepOverlays = false;
+    bool authoredUsesDtal = false;
+};
+
+struct D3DynamicSurfacePolicyResult
+{
+    QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    bool skipAsOverlay = false;
+    bool hiddenByEditor = false;
+    bool promotedOverlayToTraced = false;
+};
+
+inline D3DynamicSurfacePolicyResult EvaluateD3DynamicSurfacePolicy(
+    const D3DynamicSurfacePolicyInput &in)
+{
+    D3DynamicSurfacePolicyResult out{};
+    if (in.hasAuthoredOverride &&
+        IsD3DynamicMaterialHiddenByEditor(in.authoredEnabled, in.authoredDisabledStagesMask))
+    {
+        out.skipAsOverlay = true;
+        out.hiddenByEditor = true;
+        return out;
+    }
+    if (in.isHelperNoDraw)
+    {
+        out.skipAsOverlay = true;
+        return out;
+    }
+
+    const bool explicitGlass = in.hasAuthoredOverride && in.authoredGlass;
+    const bool explicitWater = in.hasAuthoredOverride && !explicitGlass && in.authoredWater;
+    const bool explicitMirror =
+        in.hasAuthoredOverride && !explicitGlass && !explicitWater && in.authoredMirror;
+    if (explicitGlass || explicitWater || explicitMirror)
+    {
+        out.passThrough = explicitGlass ? QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT
+                          : explicitWater ? QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT
+                                          : QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR;
+        out.promotedOverlayToTraced =
+            (in.isOverlayOnly || in.isTranslucent) &&
+            !(explicitWater && in.authoredWaterKeepOverlays);
+        return out;
+    }
+
+    if (in.isLightFixtureNoShadow && (in.isOverlayOnly || !in.authoredUsesDtal))
+    {
+        out.skipAsOverlay = true;
+        return out;
+    }
+    if (in.isWater)
+    {
+        out.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+        return out;
+    }
+    if (in.isGlass)
+    {
+        out.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
+        return out;
+    }
+    if (in.isMirror)
+    {
+        out.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR;
+        return out;
+    }
+    if (in.isLitDiffuseCutoutDecal)
+    {
+        out.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED;
+        return out;
+    }
+    if (in.isOverlayOnly)
+    {
+        out.skipAsOverlay = true;
+        return out;
+    }
+    if (in.isPerforated)
+    {
+        out.passThrough = in.hasActiveAlphaTestStage
+                              ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
+                              : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        return out;
+    }
+    if (in.isTranslucent)
+    {
+        if (in.isFallbackTranslucentWater)
+        {
+            out.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+            return out;
+        }
+        if (in.isFallbackTranslucentGlass)
+        {
+            out.passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT;
+            return out;
+        }
+        out.skipAsOverlay = true;
+        return out;
+    }
+    return out;
+}
+
 inline float ComputeD3ModelMatrixDet(const float modelMatrix[16])
 {
     if (!modelMatrix)
